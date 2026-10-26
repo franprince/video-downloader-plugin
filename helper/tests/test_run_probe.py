@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.probe import run_probe
+from bvd.probe import run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
@@ -70,6 +70,24 @@ class RunProbeTest(unittest.TestCase):
         self.assertEqual(self.run_probe("hang", req(), timeout=1),
                          {"ok": False, "error": "Timed out while checking this video", "drm": False})
 
+    def test_reports_the_url_that_worked(self):
+        reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1", referer="https://blog/x"))
+        self.assertEqual((reply["info"]["url"], reply["info"]["referer"]), ("https://vimeo.com/1", "https://blog/x"))
+
+    def test_vimeo_page_falls_back_to_player_url(self):
+        reply = self.run_probe("probe-vimeo", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["url"], "https://player.vimeo.com/video/76979871")
+        self.assertEqual(reply["info"]["referer"], "https://vimeo.com/76979871")
+        calls = self.calls()
+        self.assertEqual([c[-1] for c in calls], ["https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"])
+        self.assertIn("https://vimeo.com/76979871", calls[1])  # sent as --referer
+
+    def test_vimeo_fallback_failure_reports_first_error(self):
+        reply = self.run_probe("probe-drm", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
+        self.assertEqual(reply["error"], "[generic] x: This video is DRM protected")
+        self.assertEqual(len(self.calls()), 2)
+
     def test_hls_live_detected(self):
         stream = req(kind="stream", streamKind="hls", extractor=None, url="https://c/master.m3u8", title="Tab")
         with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
@@ -77,6 +95,22 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["info"]["live"])
         self.assertEqual(reply["info"]["title"], "Tab")
         self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
+
+
+class VimeoPlayerUrlTest(unittest.TestCase):
+    def test_rewrites(self):
+        cases = {
+            "https://vimeo.com/76979871": "https://player.vimeo.com/video/76979871",
+            "https://www.vimeo.com/123?share=copy": "https://player.vimeo.com/video/123",
+            "https://vimeo.com/123456/abcdef1234": "https://player.vimeo.com/video/123456?h=abcdef1234",
+            "https://vimeo.com/channels/staffpicks/76979871": "https://player.vimeo.com/video/76979871",
+            "https://player.vimeo.com/video/1": None,
+            "https://vimeo.com/channels/staffpicks": None,
+            "https://www.youtube.com/watch?v=abc": None,
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(vimeo_player_url(url), expected)
 
 
 if __name__ == "__main__":

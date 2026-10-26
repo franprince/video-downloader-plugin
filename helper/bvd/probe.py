@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 _LOGIN = re.compile(r"Sign in|Private video|members-only|This video is private", re.IGNORECASE)
 _DRM = re.compile(r"\bDRM\b")
 _MAX_ERROR = 300
+_VIMEO_PAGE = re.compile(r"^https?://(?:www\.)?vimeo\.com/(?:channels/[\w-]+/)?(\d+)(?:/([\da-f]+))?/?(?:[?#].*)?$")
 
 
 def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dict:
@@ -57,6 +58,15 @@ def short_error(output: str) -> str:
     return text if len(text) <= _MAX_ERROR else text[:_MAX_ERROR - 1] + "…"
 
 
+def vimeo_player_url(url: str) -> str | None:
+    """The embed-player URL for a vimeo.com video page, or None."""
+    m = _VIMEO_PAGE.match(url)
+    if not m:
+        return None
+    video_id, unlisted_hash = m.groups()
+    return f"https://player.vimeo.com/video/{video_id}" + (f"?h={unlisted_hash}" if unlisted_hash else "")
+
+
 class _Timeout(Exception):
     pass
 
@@ -88,11 +98,23 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         if info is None and youtube and cookie_path and needs_login(output):
             use_cookies = True
             info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout)
+        used = req
+        player_url = vimeo_player_url(req["url"]) if info is None else None
+        if player_url:
+            # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
+            # but public videos still work through the embed player.
+            player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
+            player_info, _ = _ytdlp_json(build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
+                                         timeout)
+            if player_info is not None:
+                info, used = player_info, player_req
         if info is None:
             return {"ok": False, "error": short_error(output), "drm": is_drm_error(output)}
 
         summary = parse_probe(info, req.get("kind", "site"), req.get("title"))
         summary["useCookies"] = use_cookies
+        summary["url"] = used["url"]  # downloads must use the URL and Referer that worked
+        summary["referer"] = used.get("referer")
         if req.get("streamKind") == "hls":
             _add_hls_details(summary, req, cookie_path if use_cookies else None)
         return {"ok": True, "info": summary}

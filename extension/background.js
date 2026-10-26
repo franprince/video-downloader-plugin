@@ -1,1 +1,298 @@
-// Service worker. Wired up in a later step.
+// Service worker: finds videos (path A: yt-dlp extractor match, path B: stream sniffing),
+// keeps the badge up to date, and relays between the popup and the native helper.
+
+import { DownloadStore } from "./lib/downloads.js";
+import { HOST_NAME, HelperClient } from "./lib/helper.js";
+import { classifyRequest } from "./lib/media.js";
+import { readPageMeta } from "./lib/pagemeta.js";
+import { cookieUrls, pickReplayHeaders, wireCookies } from "./lib/request.js";
+import { TabStore } from "./lib/tabs.js";
+
+const HELPER_STOPPED = "The helper stopped, so this download stopped.";
+const BADGE_COLOR = "#e5533d";
+const MAX_TRACKED_REQUESTS = 2000;
+const MAX_MATCH_CACHE = 500;
+const ALL_URLS = { urls: ["<all_urls>"] };
+
+const tabs = new TabStore();
+const downloads = new DownloadStore({ storage: chrome.storage.local });
+const helper = new HelperClient({
+  connect: () => chrome.runtime.connectNative(HOST_NAME),
+  lastError: () => chrome.runtime.lastError?.message,
+});
+globalThis.bvd = { tabs, downloads, helper }; // for debugging from the service worker console
+
+// ---------------------------------------------------------------- helper
+
+function startHelper() {
+  helper.start().catch((e) => console.warn("helper did not start:", e.message));
+}
+
+helper.onEvent((event) => downloads.apply(event));
+helper.onStatus((status) => {
+  if (status.status === "ok") {
+    reprobeAll();
+    checkOpenTabs();
+  } else {
+    downloads.failActive(HELPER_STOPPED);
+  }
+  broadcast();
+});
+
+// ---------------------------------------------------------------- path B: stream sniffing
+
+const requestHeaders = new Map(); // requestId -> request headers, until the response arrives
+
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (d) => {
+    if (d.tabId < 0) return;
+    requestHeaders.set(d.requestId, d.requestHeaders);
+    if (requestHeaders.size > MAX_TRACKED_REQUESTS) requestHeaders.delete(requestHeaders.keys().next().value);
+  },
+  ALL_URLS,
+  ["requestHeaders", "extraHeaders"],
+);
+
+const forgetRequest = (d) => requestHeaders.delete(d.requestId);
+chrome.webRequest.onCompleted.addListener(forgetRequest, ALL_URLS);
+chrome.webRequest.onErrorOccurred.addListener(forgetRequest, ALL_URLS);
+
+chrome.webRequest.onHeadersReceived.addListener(
+  (d) => {
+    if (d.tabId < 0) return;
+    const sent = requestHeaders.get(d.requestId);
+    const media = classifyRequest({
+      url: d.url, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
+    });
+    if (media) onStreamFound(d.tabId, media, sent);
+  },
+  ALL_URLS,
+  ["responseHeaders", "extraHeaders"],
+);
+
+async function onStreamFound(tabId, media, sent) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  const item = tabs.addStream(tabId, {
+    kind: media.kind, url: media.url, size: media.size, headers: pickReplayHeaders(sent), pageUrl: tab.url,
+  });
+  if (!item) return;
+  await updatePageMeta(tabId, tab.title);
+  probe(tabId, item);
+}
+
+async function updatePageMeta(tabId, title) {
+  let thumbnail = null;
+  try {
+    const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
+    thumbnail = frame?.result?.thumbnail ?? null;
+  } catch {
+    // Some pages can't be scripted; the popup shows a placeholder instead.
+  }
+  tabs.setPageMeta(tabId, { title, thumbnail });
+}
+
+// ---------------------------------------------------------------- path A: sites yt-dlp knows
+
+const matchCache = new Map(); // url -> extractor name or null
+
+async function matchUrl(url) {
+  if (matchCache.has(url)) return matchCache.get(url);
+  const { extractor } = await helper.request("match", { url });
+  if (matchCache.size >= MAX_MATCH_CACHE) matchCache.delete(matchCache.keys().next().value);
+  matchCache.set(url, extractor);
+  return extractor;
+}
+
+async function checkSite(tabId, frameId, url) {
+  if (!/^https?:/.test(url)) return;
+  let extractor;
+  try {
+    extractor = await matchUrl(url);
+  } catch {
+    return; // helper not available; checkOpenTabs() runs again once it is
+  }
+  if (!extractor) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  // An embedded player (e.g. player.vimeo.com in an iframe) needs the embedding page as Referer.
+  const item = tabs.addSite(tabId, {
+    url, pageUrl: frameId === 0 ? url : tab.url, referer: frameId === 0 ? null : tab.url, extractor,
+  });
+  if (item) probe(tabId, item);
+}
+
+async function checkOpenTabs() {
+  for (const tab of await chrome.tabs.query({})) if (tab.id >= 0 && tab.url) checkSite(tab.id, 0, tab.url);
+}
+
+chrome.webNavigation.onCommitted.addListener((d) => {
+  if (d.frameId === 0) tabs.reset(d.tabId);
+  checkSite(d.tabId, d.frameId, d.url);
+});
+
+// Same-document navigations (YouTube moving between videos without a page load).
+chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
+  if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
+  if (d.frameId === 0) tabs.resetSite(d.tabId);
+  checkSite(d.tabId, d.frameId, d.url);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => tabs.removeTab(tabId));
+
+// ---------------------------------------------------------------- probing
+
+function requestFields(item) {
+  return {
+    url: item.url,
+    kind: item.source,
+    streamKind: item.source === "stream" ? item.kind : null,
+    extractor: item.extractor,
+    referer: item.referer,
+    headers: item.headers,
+  };
+}
+
+async function collectCookies(urls) {
+  const lists = await Promise.all(cookieUrls(urls).map((url) => chrome.cookies.getAll({ url }).catch(() => [])));
+  return wireCookies(lists.flat());
+}
+
+async function probe(tabId, item) {
+  try {
+    const cookies = await collectCookies([item.pageUrl, item.url]);
+    const reply = await helper.request("probe", {
+      ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null,
+    });
+    tabs.setProbe(tabId, item.key, { ok: true, info: reply.info });
+  } catch (err) {
+    tabs.setProbe(tabId, item.key, { ok: false, error: err.message, drm: !!err.reply?.drm });
+  }
+}
+
+function reprobeAll() {
+  for (const [tabId, item] of tabs.allItems()) {
+    if (item.status === "ready") continue;
+    tabs.setProbing(tabId, item.key);
+    probe(tabId, item);
+  }
+}
+
+// ---------------------------------------------------------------- badge
+
+chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR });
+
+tabs.onChange((tabId) => {
+  const count = tabs.count(tabId);
+  chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {}); // tab may be gone
+  broadcast();
+});
+
+// ---------------------------------------------------------------- downloads
+
+function startDownload(tabId, key, height) {
+  const item = tabs.get(tabId, key);
+  if (!item?.info) return;
+  const request = {
+    downloadId: crypto.randomUUID(),
+    ...requestFields(item),
+    // The probe may have switched URL (e.g. vimeo.com page -> embed player); download what worked.
+    url: item.info.url || item.url,
+    referer: item.info.referer ?? item.referer,
+    title: item.info.title || item.title,
+    height: height ?? null,
+    useCookies: !!item.info.useCookies,
+    pageUrl: item.pageUrl,
+  };
+  downloads.create({ item, tabId, height: request.height, request });
+  launch(request);
+}
+
+async function launch(request) {
+  try {
+    const cookies = request.useCookies ? await collectCookies([request.pageUrl, request.url]) : [];
+    await helper.request("download", { ...request, cookies });
+  } catch (err) {
+    downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
+  }
+}
+
+function retry(downloadId) {
+  const old = downloads.get(downloadId);
+  if (!old) return;
+  const request = { ...old.request, downloadId: crypto.randomUUID() };
+  downloads.dismiss(downloadId);
+  const item = {
+    key: old.itemKey, title: old.title, thumbnail: old.thumbnail,
+    info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
+  };
+  downloads.create({ item, tabId: old.tabId, height: old.height, request });
+  launch(request);
+}
+
+downloads.onChange(broadcast);
+
+// ---------------------------------------------------------------- popup
+
+const popups = new Map(); // port -> subscribed tabId
+
+function stateFor(tabId) {
+  return { type: "state", helper: helper.status, items: tabs.items(tabId), downloads: downloads.list() };
+}
+
+function broadcast() {
+  for (const [port, tabId] of popups) {
+    if (tabId === null) continue;
+    try {
+      port.postMessage(stateFor(tabId));
+    } catch {
+      popups.delete(port);
+    }
+  }
+}
+
+function handlePopup(port, msg) {
+  switch (msg.type) {
+    case "subscribe":
+      popups.set(port, msg.tabId);
+      port.postMessage(stateFor(msg.tabId));
+      break;
+    case "download":
+      startDownload(msg.tabId, msg.key, msg.height);
+      break;
+    case "cancel":
+      helper.request("cancel", { downloadId: msg.downloadId }).catch(() => {});
+      break;
+    case "retry":
+      retry(msg.downloadId);
+      break;
+    case "reprobe": {
+      const item = tabs.get(msg.tabId, msg.key);
+      if (!item) break;
+      tabs.setProbing(msg.tabId, msg.key);
+      probe(msg.tabId, item);
+      break;
+    }
+    case "reveal":
+      helper.request("reveal", { path: msg.path }).catch((e) => console.warn("reveal failed:", e.message));
+      break;
+    case "dismiss":
+      downloads.dismiss(msg.downloadId);
+      break;
+    case "reconnect":
+      startHelper();
+      break;
+  }
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "popup") return;
+  popups.set(port, null);
+  port.onDisconnect.addListener(() => popups.delete(port));
+  port.onMessage.addListener((msg) => handlePopup(port, msg));
+});
+
+// ---------------------------------------------------------------- start
+
+downloads.load().catch((e) => console.error("loading downloads failed", e));
+startHelper();

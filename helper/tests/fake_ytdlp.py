@@ -58,6 +58,11 @@ def main():
             sys.stderr.write("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video\n")
             return 1
         print(json.dumps(INFO))
+    elif mode == "probe-vimeo":
+        if not args[-1].startswith("https://player.vimeo.com/"):
+            sys.stderr.write("ERROR: [vimeo] 76979871: The web client only works when logged-in\n")
+            return 1
+        print(json.dumps(INFO))
     elif mode == "probe-drm":
         sys.stderr.write("ERROR: [generic] x: This video is DRM protected\n")
         return 1
