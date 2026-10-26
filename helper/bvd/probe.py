@@ -1,6 +1,17 @@
 """Probe a URL with yt-dlp -J and summarize it for the popup."""
 
+import json
+import logging
 import re
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from .commands import build_probe_cmd
+from .cookiefile import write_cookie_file
+from .hls import fetch_text, hls_summary
+
+log = logging.getLogger(__name__)
 
 _LOGIN = re.compile(r"Sign in|Private video|members-only|This video is private", re.IGNORECASE)
 _DRM = re.compile(r"\bDRM\b")
@@ -44,3 +55,61 @@ def short_error(output: str) -> str:
     else:
         return "yt-dlp failed"
     return text if len(text) <= _MAX_ERROR else text[:_MAX_ERROR - 1] + "…"
+
+
+class _Timeout(Exception):
+    pass
+
+
+def _ytdlp_json(cmd: list[str], timeout: float) -> tuple[dict | None, str]:
+    """Run a probe command. Returns (info, "") on success, (None, output) on failure."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise _Timeout from e
+    if result.returncode != 0:
+        return None, result.stderr + result.stdout
+    try:
+        return json.loads(result.stdout), ""
+    except ValueError:
+        return None, "ERROR: yt-dlp returned unreadable output"
+
+
+def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 90) -> dict:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
+    try:
+        youtube = (req.get("extractor") or "").startswith("Youtube")
+        # yt-dlp warns that account cookies can get a YouTube account flagged, so
+        # YouTube goes without them unless the video needs a login.
+        use_cookies = cookie_path is not None and not youtube
+        info, output = _ytdlp_json(build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd), timeout)
+        if info is None and youtube and cookie_path and needs_login(output):
+            use_cookies = True
+            info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout)
+        if info is None:
+            return {"ok": False, "error": short_error(output), "drm": is_drm_error(output)}
+
+        summary = parse_probe(info, req.get("kind", "site"), req.get("title"))
+        summary["useCookies"] = use_cookies
+        if req.get("streamKind") == "hls":
+            _add_hls_details(summary, req, cookie_path if use_cookies else None)
+        return {"ok": True, "info": summary}
+    except _Timeout:
+        return {"ok": False, "error": "Timed out while checking this video", "drm": False}
+    finally:
+        if cookie_path:
+            cookie_path.unlink(missing_ok=True)
+
+
+def _add_hls_details(summary: dict, req: dict, cookie_path: Path | None) -> None:
+    """yt-dlp's generic extractor doesn't report live status or duration for HLS; read a media playlist."""
+    url = (summary["childUrls"] or [req["url"]])[0]
+    try:
+        hls = hls_summary(fetch_text(url, req.get("headers") or {}, cookie_path))
+    except Exception as e:  # The probe result is still useful without these details.
+        log.warning("could not read HLS playlist %s: %s", url, e)
+        return
+    summary["live"] = summary["live"] or hls["live"]
+    summary["duration"] = summary["duration"] or hls["duration"]
