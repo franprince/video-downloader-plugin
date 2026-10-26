@@ -2,6 +2,7 @@
 
 import http.cookiejar
 import re
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -18,6 +19,10 @@ def hls_summary(text: str) -> dict:
 
 
 def fetch_text(url: str, headers: dict, cookie_path: Path | None, timeout: float = 15) -> str:
+    # The URL can come from a remote playlist, so only plain web fetches are allowed:
+    # no file:, ftp: or data: URLs, not even through a redirect.
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError(f"refusing to fetch non-HTTP URL: {url[:100]}")
     if cookie_path:
         from yt_dlp.cookies import YoutubeDLCookieJar  # handles #HttpOnly_ lines and 0 = session
 
@@ -25,7 +30,11 @@ def fetch_text(url: str, headers: dict, cookie_path: Path | None, timeout: float
         jar.load()
     else:
         jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+                    urllib.request.HTTPRedirectHandler(), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPErrorProcessor(), urllib.request.HTTPCookieProcessor(jar)):
+        opener.add_handler(handler)
     request = urllib.request.Request(url, headers=dict(headers or {}))
     with opener.open(request, timeout=timeout) as response:
         return response.read(_MAX_BYTES).decode("utf-8", "replace")
