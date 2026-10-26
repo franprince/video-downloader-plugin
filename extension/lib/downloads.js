@@ -1,0 +1,116 @@
+// Download rows (Download shape: see the plan's Shared contracts). The helper owns the
+// running downloads; this mirrors their state for the popup and remembers finished ones.
+
+const STORAGE_KEY = "downloads";
+const KEEP_FINISHED = 20;
+const FINISHED = new Set(["done", "error"]);
+
+export class DownloadStore {
+  constructor({ storage, now = Date.now }) {
+    this._storage = storage;
+    this._now = now;
+    this._downloads = new Map();
+    this._listeners = [];
+  }
+
+  onChange(fn) {
+    this._listeners.push(fn);
+  }
+
+  async load() {
+    const saved = (await this._storage.get(STORAGE_KEY))[STORAGE_KEY] || [];
+    for (const d of saved) if (!this._downloads.has(d.downloadId)) this._downloads.set(d.downloadId, d);
+    this._changed();
+  }
+
+  create({ item, tabId, height, request }) {
+    const info = item.info || {};
+    const download = {
+      downloadId: request.downloadId,
+      itemKey: item.key,
+      tabId,
+      title: info.title || item.title,
+      tag: "",
+      thumbnail: info.thumbnail || item.thumbnail || null,
+      duration: info.duration ?? null,
+      height,
+      state: "downloading",
+      percent: 0,
+      speed: null,
+      eta: null,
+      path: null,
+      error: null,
+      request,
+      createdAt: this._now(),
+      finishedAt: null,
+    };
+    this._downloads.set(download.downloadId, download);
+    this._changed();
+    return download;
+  }
+
+  get(downloadId) {
+    return this._downloads.get(downloadId);
+  }
+
+  list() {
+    return [...this._downloads.values()].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  apply(event) {
+    const d = this._downloads.get(event.downloadId);
+    if (!d) return;
+    switch (event.event) {
+      case "progress":
+        Object.assign(d, { state: "downloading", percent: event.percent, speed: event.speed, eta: event.eta });
+        break;
+      case "merging":
+        d.state = "merging";
+        break;
+      case "done":
+        Object.assign(d, { state: "done", path: event.path, percent: 100, finishedAt: this._now() });
+        break;
+      case "error":
+        Object.assign(d, { state: "error", error: event.message, finishedAt: this._now() });
+        break;
+      case "cancelled":
+        this._downloads.delete(d.downloadId);
+        break;
+      default:
+        return;
+    }
+    if (event.event !== "progress" && event.event !== "merging") this._persist();
+    this._changed();
+  }
+
+  dismiss(downloadId) {
+    if (!this._downloads.delete(downloadId)) return;
+    this._persist();
+    this._changed();
+  }
+
+  failActive(message) {
+    let changed = false;
+    for (const d of this._downloads.values()) {
+      if (d.state === "downloading" || d.state === "merging") {
+        Object.assign(d, { state: "error", error: message, finishedAt: this._now() });
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this._persist();
+    this._changed();
+  }
+
+  _persist() {
+    const finished = [...this._downloads.values()]
+      .filter((d) => FINISHED.has(d.state))
+      .sort((a, b) => b.finishedAt - a.finishedAt);
+    for (const old of finished.slice(KEEP_FINISHED)) this._downloads.delete(old.downloadId);
+    this._storage.set({ [STORAGE_KEY]: finished.slice(0, KEEP_FINISHED) }).catch((e) => console.error("saving downloads failed", e));
+  }
+
+  _changed() {
+    this._listeners.forEach((fn) => fn());
+  }
+}
