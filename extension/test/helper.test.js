@@ -102,7 +102,7 @@ test("host not found", async () => {
   setError("Specified native messaging host not found.");
   ports[0].drop();
   await assert.rejects(hello);
-  assert.match(client.status.message, /Specified native messaging host not found\./);
+  assert.equal(client.status.message, "The helper isn't installed or didn't start (Specified native messaging host not found).");
 });
 
 test("request without a connection rejects", async () => {

@@ -98,7 +98,7 @@ export class HelperClient {
     this._rejectAll(`Helper stopped: ${reason}`);
     this._setStatus({
       status: "missing",
-      message: `The helper isn't installed or didn't start (${reason}).`,
+      message: `The helper isn't installed or didn't start (${reason.replace(/\.$/, "")}).`,
       fix: "./install.sh",
     });
   }
