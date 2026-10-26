@@ -2,9 +2,6 @@
 
 const REPLAY_HEADERS = { referer: "Referer", origin: "Origin", "user-agent": "User-Agent" };
 
-// Second-level labels under two-letter country TLDs, e.g. example.co.jp.
-const SECOND_LEVEL = new Set(["co", "com", "ne", "or", "ac", "go", "net", "org", "gov", "edu"]);
-
 export function pickReplayHeaders(requestHeaders) {
   const picked = {};
   for (const { name, value } of requestHeaders || []) {
@@ -14,19 +11,11 @@ export function pickReplayHeaders(requestHeaders) {
   return picked;
 }
 
-function baseDomain(hostname) {
-  if (/^[\d.]+$/.test(hostname) || hostname.includes(":")) return hostname; // IPv4 / IPv6
-  const labels = hostname.split(".");
-  if (labels.length <= 2) return hostname;
-  const tld = labels.at(-1);
-  const keep = tld.length === 2 && SECOND_LEVEL.has(labels.at(-2)) ? 3 : 2;
-  return labels.slice(-keep).join(".");
-}
-
-// Domains to ask chrome.cookies.getAll for. Over-collecting is harmless: yt-dlp
-// only sends a cookie to the domains it matches.
-export function cookieDomains(urls) {
-  const domains = new Set();
+// URLs to ask chrome.cookies.getAll({url}) about: the page and the media. That yields
+// exactly the cookies Brave itself would send there, including parent-domain login
+// cookies such as .bitfan.net, and nothing for unrelated sites.
+export function cookieUrls(urls) {
+  const out = new Set();
   for (const url of urls) {
     let parsed;
     try {
@@ -35,9 +24,10 @@ export function cookieDomains(urls) {
       continue;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
-    domains.add(baseDomain(parsed.hostname.replace(/^\[|\]$/g, "")));
+    parsed.hash = "";
+    out.add(parsed.href);
   }
-  return [...domains].sort();
+  return [...out];
 }
 
 export function wireCookies(chromeCookies) {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cookieDomains, pickReplayHeaders, wireCookies } from "../lib/request.js";
+import { cookieUrls, pickReplayHeaders, wireCookies } from "../lib/request.js";
 
 test("pickReplayHeaders keeps Referer, Origin and User-Agent", () => {
   assert.deepEqual(
@@ -14,18 +14,19 @@ test("pickReplayHeaders keeps Referer, Origin and User-Agent", () => {
   );
 });
 
-test("cookieDomains", () => {
+test("cookieUrls keeps unique http(s) URLs only", () => {
   assert.deepEqual(
-    cookieDomains([
-      "https://www.bitfan.net/live/1",
+    cookieUrls([
+      "https://www.bitfan.net/live/1#top",
       "https://cdn2.bitfan-cdn.jp/x.m3u8",
-      "https://www.example.co.jp/",
+      "https://www.bitfan.net/live/1",
       "http://192.168.1.10/x",
-      "http://localhost:8080/",
       "about:blank",
       "blob:https://x/1",
+      "not a url",
+      null,
     ]),
-    ["192.168.1.10", "bitfan-cdn.jp", "bitfan.net", "example.co.jp", "localhost"],
+    ["https://www.bitfan.net/live/1", "https://cdn2.bitfan-cdn.jp/x.m3u8", "http://192.168.1.10/x"],
   );
 });
 
