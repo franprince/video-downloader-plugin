@@ -1,0 +1,138 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { TabStore } from "../lib/tabs.js";
+
+const PAGE = "https://bitfan.net/live/1";
+const MASTER = "https://cdn.bitfan.net/live/master.m3u8";
+const MEDIA = "https://cdn.bitfan.net/live/720.m3u8";
+
+function info(extra = {}) {
+  return { isPlaylist: false, title: "T", thumbnail: null, duration: null, extractor: "Generic", live: false,
+    drm: false, heights: [720], childUrls: [], useCookies: false, ...extra };
+}
+
+function stream(store, url, tabId = 1) {
+  return store.addStream(tabId, { kind: "hls", url, size: null, headers: { Referer: PAGE }, pageUrl: PAGE });
+}
+
+test("new stream item shape", () => {
+  const item = stream(new TabStore(), MASTER);
+  assert.equal(item.key, MASTER);
+  assert.equal(item.source, "stream");
+  assert.equal(item.kind, "hls");
+  assert.equal(item.status, "probing");
+  assert.deepEqual(item.headers, { Referer: PAGE });
+});
+
+test("duplicate stream ignored", () => {
+  const store = new TabStore();
+  stream(store, MASTER);
+  assert.equal(stream(store, MASTER), null);
+  assert.equal(store.count(1), 1);
+});
+
+test("site hides streams", () => {
+  const store = new TabStore();
+  stream(store, MASTER);
+  store.addSite(1, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
+  assert.deepEqual(store.items(1).map((i) => i.source), ["site"]);
+});
+
+test("master hides its media playlists", () => {
+  const store = new TabStore();
+  stream(store, MASTER);
+  stream(store, MEDIA);
+  store.setProbe(1, MASTER, { ok: true, info: info({ childUrls: [MEDIA] }) });
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+});
+
+test("media playlist alone stays visible even though it lists itself", () => {
+  const store = new TabStore();
+  stream(store, MEDIA);
+  store.setProbe(1, MEDIA, { ok: true, info: info({ childUrls: [MEDIA] }) });
+  assert.deepEqual(store.items(1).map((i) => i.url), [MEDIA]);
+});
+
+test("site title comes from probe", () => {
+  const store = new TabStore();
+  const url = "https://vimeo.com/1";
+  assert.equal(store.addSite(1, { url, pageUrl: url, referer: null, extractor: "Vimeo" }).title, url);
+  store.setProbe(1, url, { ok: true, info: info({ title: "My clip", thumbnail: "https://i/t.jpg" }) });
+  assert.equal(store.get(1, url).title, "My clip");
+  assert.equal(store.get(1, url).thumbnail, "https://i/t.jpg");
+  assert.equal(store.get(1, url).status, "ready");
+});
+
+test("playlist probe removes item", () => {
+  const store = new TabStore();
+  const url = "https://www.youtube.com/@x/videos";
+  store.addSite(1, { url, pageUrl: url, referer: null, extractor: "YoutubeTab" });
+  store.setProbe(1, url, { ok: true, info: info({ isPlaylist: true }) });
+  assert.equal(store.count(1), 0);
+});
+
+test("failed probe keeps error and drm", () => {
+  const store = new TabStore();
+  stream(store, MASTER);
+  store.setProbe(1, MASTER, { ok: false, error: "DRM protected", drm: true });
+  const item = store.get(1, MASTER);
+  assert.equal(item.status, "failed");
+  assert.equal(item.error, "DRM protected");
+  assert.equal(item.drm, true);
+  store.setProbing(1, MASTER);
+  assert.equal(store.get(1, MASTER).status, "probing");
+});
+
+test("resetSite keeps streams", () => {
+  const store = new TabStore();
+  stream(store, MASTER);
+  store.addSite(1, { url: "https://www.youtube.com/watch?v=a", pageUrl: "x", referer: null, extractor: "Youtube" });
+  store.resetSite(1);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+  store.reset(1);
+  assert.equal(store.count(1), 0);
+});
+
+test("tabs isolated", () => {
+  const store = new TabStore();
+  stream(store, MASTER, 1);
+  assert.equal(store.count(2), 0);
+  assert.equal(stream(store, MASTER, 2).key, MASTER);
+  store.removeTab(1);
+  assert.equal(store.count(1), 0);
+  assert.equal(store.count(2), 1);
+});
+
+test("a stream keeps the title it was found with, even after an SPA navigation", () => {
+  const store = new TabStore();
+  store.addStream(1, { kind: "hls", url: MASTER, size: null, headers: {}, pageUrl: PAGE, title: "Archive A" });
+  store.resetSite(1);
+  store.addStream(1, { kind: "hls", url: "https://cdn/b.m3u8", size: null, headers: {}, pageUrl: PAGE, title: "Archive B" });
+  assert.deepEqual(store.allItems().map(([, i]) => i.title), ["Archive A", "Archive B"]);
+});
+
+test("setItemMeta changes only that item", () => {
+  const store = new TabStore();
+  stream(store, MASTER);
+  stream(store, MEDIA);
+  store.setItemMeta(1, MEDIA, { thumbnail: "https://bitfan.net/og.jpg" });
+  assert.equal(store.get(1, MASTER).thumbnail, null);
+  assert.equal(store.get(1, MEDIA).thumbnail, "https://bitfan.net/og.jpg");
+});
+
+test("onChange fires with tabId", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+  stream(store, MASTER, 7);
+  store.setProbe(7, MASTER, { ok: true, info: info() });
+  store.reset(7);
+  assert.deepEqual(changed, [7, 7, 7]);
+});
+
+test("allItems lists every tab", () => {
+  const store = new TabStore();
+  stream(store, MASTER, 1);
+  stream(store, MEDIA, 2);
+  assert.deepEqual(store.allItems().map(([tabId, item]) => [tabId, item.url]), [[1, MASTER], [2, MEDIA]]);
+});

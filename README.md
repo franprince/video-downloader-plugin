@@ -4,11 +4,45 @@ A personal Video DownloadHelper replacement for Brave on Fedora: click the icon,
 
 ## Status (2026-10-26)
 
-Design written, nothing built yet.
+v1 is built. Automated tests pass, and most of the end-to-end checklist passed in a headless Brave. The cases that need your logins or your desktop are still open: see [`docs/manual-test-checklist.md`](docs/manual-test-checklist.md).
 
-**Start here:** [`docs/superpowers/specs/2026-10-26-brave-video-downloader-design.md`](docs/superpowers/specs/2026-10-26-brave-video-downloader-design.md)
+- Design: [`docs/superpowers/specs/2026-10-26-brave-video-downloader-design.md`](docs/superpowers/specs/2026-10-26-brave-video-downloader-design.md)
+- Implementation plan: [`docs/superpowers/plans/2026-10-26-brave-video-downloader.md`](docs/superpowers/plans/2026-10-26-brave-video-downloader.md)
 
-Next steps:
-1. Read the design. Check the "Claude's calls" list at the bottom, then approve or change it.
-2. Write the implementation plan with `superpowers:writing-plans`.
-3. Build it.
+## Install
+
+```bash
+./install.sh
+```
+
+The script checks for `python3`, `yt-dlp` and `ffmpeg` and prints the `dnf` line if any is missing. It registers the helper with Brave by writing one file under `~/.config`, so no sudo is needed. Then:
+
+1. Open `brave://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and pick the `extension/` folder.
+
+The extension ID is always `ighfmliadocnhmlklegpoghakpacgfnf`, because the key is fixed in `manifest.json`. The helper runs straight from this repo, so edits take effect without reinstalling: reload the extension in `brave://extensions` to restart the helper.
+
+## Use
+
+Open a page with a video. The toolbar badge shows how many videos were found. Click the icon, then **Download**. Use **▾** for a smaller quality. Files go to your Downloads folder (`xdg-user-dir DOWNLOAD`) as MP4 and never overwrite an existing file.
+
+## Layout
+
+```
+extension/   MV3 extension, plain JS, no build step
+  background.js   service worker: detection, badge, relay to the helper
+  popup/          the popup
+  lib/            pure modules (unit-tested with node --test)
+helper/      Python native messaging host, standard library only
+  bvd_host.py     entry point Brave starts
+  bvd/            framing, probing, downloads, matching, …
+install.sh   registers the helper with Brave
+docs/        design, plan, manual checklist
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s helper/tests -t helper -v
+node --test 'extension/test/*.test.js'
+```

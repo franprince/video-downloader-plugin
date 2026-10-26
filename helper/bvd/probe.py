@@ -1,0 +1,148 @@
+"""Probe a URL with yt-dlp -J and summarize it for the popup."""
+
+import json
+import logging
+import re
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from .commands import build_probe_cmd
+from .cookiefile import write_cookie_file
+from .hls import fetch_text, hls_summary
+
+log = logging.getLogger(__name__)
+
+_LOGIN = re.compile(r"Sign in|Private video|members-only|This video is private", re.IGNORECASE)
+_DRM = re.compile(r"\bDRM\b")
+_MAX_ERROR = 300
+_VIMEO_PAGE = re.compile(r"^https?://(?:www\.)?vimeo\.com/(?:channels/[\w-]+/)?(\d+)(?:/([\da-f]+))?/?(?:[?#].*)?$")
+
+
+def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dict:
+    formats = info.get("formats") or []
+    clear = [f for f in formats if not f.get("has_drm")]
+    heights = sorted({f["height"] for f in clear if f.get("height") and f.get("vcodec") != "none"}, reverse=True)
+    title = (fallback_title or info.get("title") or "") if kind == "stream" else (info.get("title") or "")
+    return {
+        "isPlaylist": info.get("_type") == "playlist",
+        "title": title,
+        "thumbnail": info.get("thumbnail") or None,
+        "duration": info.get("duration") or None,
+        "extractor": info.get("extractor_key") or info.get("extractor") or "",
+        "live": bool(info.get("is_live")) or info.get("live_status") in ("is_live", "is_upcoming"),
+        "drm": bool(formats) and not clear,
+        "heights": heights,
+        "childUrls": [f["url"] for f in formats if (f.get("protocol") or "").startswith("m3u8") and f.get("url")],
+        "useCookies": False,
+    }
+
+
+def needs_login(output: str) -> bool:
+    return bool(_LOGIN.search(output))
+
+
+def is_drm_error(output: str) -> bool:
+    return bool(_DRM.search(output))
+
+
+def short_error(output: str) -> str:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("ERROR:")]
+    if errors:
+        text = errors[-1][len("ERROR:"):].strip()
+    elif lines:
+        text = lines[-1]
+    else:
+        return "yt-dlp failed"
+    return text if len(text) <= _MAX_ERROR else text[:_MAX_ERROR - 1] + "…"
+
+
+def vimeo_player_url(url: str) -> str | None:
+    """The embed-player URL for a vimeo.com video page, or None."""
+    m = _VIMEO_PAGE.match(url)
+    if not m:
+        return None
+    video_id, unlisted_hash = m.groups()
+    return f"https://player.vimeo.com/video/{video_id}" + (f"?h={unlisted_hash}" if unlisted_hash else "")
+
+
+class _Timeout(Exception):
+    pass
+
+
+def _ytdlp_json(cmd: list[str], timeout: float) -> tuple[dict | None, str]:
+    """Run a probe command. Returns (info, "") on success, (None, output) on failure."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise _Timeout from e
+    if result.returncode != 0:
+        return None, result.stderr + result.stdout
+    try:
+        return json.loads(result.stdout), ""
+    except ValueError:
+        return None, "ERROR: yt-dlp returned unreadable output"
+
+
+def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 90) -> dict:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
+    try:
+        youtube = (req.get("extractor") or "").startswith("Youtube")
+        # yt-dlp warns that account cookies can get a YouTube account flagged, so
+        # YouTube goes without them unless the video needs a login.
+        use_cookies = cookie_path is not None and not youtube
+        info, output = _ytdlp_json(build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd), timeout)
+        if info is None and youtube and cookie_path and needs_login(output):
+            use_cookies = True
+            info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout)
+        used = req
+        player_url = vimeo_player_url(req["url"]) if info is None else None
+        if player_url:
+            # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
+            # but public videos still work through the embed player.
+            player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
+            player_info, _ = _ytdlp_json(build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
+                                         timeout)
+            if player_info is not None:
+                info, used = player_info, player_req
+        if info is None:
+            return {"ok": False, "error": short_error(output), "drm": is_drm_error(output)}
+
+        summary = parse_probe(info, req.get("kind", "site"), req.get("title"))
+        summary["useCookies"] = use_cookies
+        summary["url"] = used["url"]  # downloads must use the URL and Referer that worked
+        summary["referer"] = used.get("referer")
+        if summary["childUrls"] or req.get("streamKind") == "hls":
+            _add_hls_details(summary, info, used, cookie_path if use_cookies else None)
+        return {"ok": True, "info": summary}
+    except _Timeout:
+        return {"ok": False, "error": "Timed out while checking this video", "drm": False}
+    finally:
+        if cookie_path:
+            cookie_path.unlink(missing_ok=True)
+
+
+def _add_hls_details(summary: dict, info: dict, req: dict, cookie_path: Path | None) -> None:
+    """Read one media playlist. yt-dlp's master-playlist view misses live status and duration
+    (generic HLS) and DRM that's only declared in media playlists (e.g. Vimeo's FairPlay streams)."""
+    formats = info.get("formats") or []
+    video = [f for f in formats if f.get("vcodec") != "none" and f.get("height")]
+    hls_video = [f for f in video if (f.get("protocol") or "").startswith("m3u8") and f.get("url")]
+    url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
+    headers = dict(req.get("headers") or {})
+    if req.get("referer") and not any(k.lower() == "referer" for k in headers):
+        headers["Referer"] = req["referer"]
+    try:
+        hls = hls_summary(fetch_text(url, headers, cookie_path))
+    except Exception as e:  # The probe result is still useful without these details.
+        log.warning("could not read HLS playlist %s: %s", url, e)
+        return
+    if req.get("kind") == "stream":
+        summary["live"] = summary["live"] or hls["live"]
+        summary["duration"] = summary["duration"] or hls["duration"]
+    # Only call it DRM when there's no clear non-HLS video to fall back on.
+    if hls["drm"] and len(hls_video) == len(video):
+        summary["drm"] = True

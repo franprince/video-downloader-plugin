@@ -1,0 +1,100 @@
+"""Test double for yt-dlp. Behaviour is chosen by FAKE_YTDLP_MODE."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+INFO = {"title": "Clip", "extractor_key": "Youtube", "thumbnail": "https://i.ytimg.com/vi/x/maxres.jpg",
+        "duration": 60, "formats": [{"format_id": "hls-720", "height": 720, "vcodec": "avc1",
+                                     "protocol": "m3u8_native", "url": "https://c/720.m3u8"}]}
+
+
+def paths(args):
+    """(home dir, temp dir, final file) from yt-dlp's -P and -o arguments."""
+    home = temp = output = None
+    for flag, value in zip(args, args[1:]):
+        if flag == "-P" and value.startswith("home:"):
+            home = Path(value[5:])
+        elif flag == "-P" and value.startswith("temp:"):
+            temp = Path(value[5:])
+        elif flag == "-o":
+            output = value.replace("%(ext)s", "mp4").replace("%%", "%")
+    temp.mkdir(parents=True, exist_ok=True)
+    return home, temp, home / output
+
+
+def progress(fid, status, done, total):
+    p = {"status": status, "downloaded_bytes": done, "total_bytes": total, "speed": 1000.0, "eta": 1}
+    print(f"BVD-PROGRESS {json.dumps(fid)} {json.dumps(p)}", flush=True)
+
+
+def download(args):
+    home, _, final = paths(args)
+    print('BVD-PARTS "1+2" [{"format_id": "1", "filesize": 100, "filesize_approx": 100}, '
+          '{"format_id": "2", "filesize": 50, "filesize_approx": 50}]', flush=True)
+    for fid, total in (("1", 100), ("2", 50)):
+        progress(fid, "downloading", total // 2, total)
+        progress(fid, "downloading", total, total)
+        progress(fid, "finished", total, total)
+    final.write_bytes(b"video")
+    print(f"BVD-DONE {json.dumps(str(final))}", flush=True)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    log = os.environ.get("FAKE_YTDLP_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(args) + "\n")
+    mode = os.environ.get("FAKE_YTDLP_MODE", "probe-ok")
+
+    if mode == "probe-ok":
+        print(json.dumps(INFO))
+    elif mode == "probe-login":
+        if "--cookies" not in args:
+            sys.stderr.write("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video\n")
+            return 1
+        print(json.dumps(INFO))
+    elif mode == "probe-vimeo":
+        if not args[-1].startswith("https://player.vimeo.com/"):
+            sys.stderr.write("ERROR: [vimeo] 76979871: The web client only works when logged-in\n")
+            return 1
+        print(json.dumps(INFO))
+    elif mode == "probe-drm":
+        sys.stderr.write("ERROR: [generic] x: This video is DRM protected\n")
+        return 1
+    elif mode == "hang":
+        time.sleep(30)
+    elif mode == "dl-ok":
+        return download(args)
+    elif mode == "dl-subs-fail":
+        if "--embed-subs" in args:
+            print("ERROR: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests", flush=True)
+            return 1
+        return download(args)
+    elif mode == "dl-fail":
+        print("ERROR: [vimeo] 123: HTTP Error 403: Forbidden", flush=True)
+        return 1
+    elif mode == "dl-drm":
+        print("ERROR: This format is DRM protected; Try selecting another format with --format or add "
+              "--check-formats to automatically fallback to the next best format", flush=True)
+        return 1
+    elif mode == "dl-slow":
+        if os.environ.get("FAKE_YTDLP_PIDFILE"):
+            Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))
+        _, temp, _ = paths(args)
+        print('BVD-PARTS "1" []', flush=True)
+        progress("1", "downloading", 10, 100)
+        (temp / "x.part").write_bytes(b"partial")
+        time.sleep(30)
+    else:
+        sys.stderr.write(f"fake_ytdlp: unknown mode {mode}\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

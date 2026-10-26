@@ -1,0 +1,98 @@
+import unittest
+from pathlib import Path
+
+from bvd.commands import DONE_PRINT, PARTS_PRINT, PROGRESS_TEMPLATE, build_download_cmd, build_probe_cmd
+
+URL = "https://vimeo.com/76979871"
+
+
+def site(**kw):
+    return {"url": URL, "kind": "site", "streamKind": None, "extractor": "Vimeo", "referer": None,
+            "headers": {}, "height": None, **kw}
+
+
+def adjacent(cmd, a, b):
+    return any(cmd[i] == a and cmd[i + 1] == b for i in range(len(cmd) - 1))
+
+
+class ProbeCmdTest(unittest.TestCase):
+    def test_probe_site_no_cookies(self):
+        cmd = build_probe_cmd(site(), None)
+        self.assertEqual(cmd[:4], ["yt-dlp", "--ignore-config", "--js-runtimes", "node"])
+        self.assertIn("-J", cmd)
+        self.assertIn("--flat-playlist", cmd)
+        self.assertIn("--no-playlist", cmd)
+        self.assertEqual(cmd[-2:], ["--", URL])
+        self.assertNotIn("--cookies", cmd)
+        self.assertNotIn("--force-generic-extractor", cmd)
+
+    def test_probe_stream_headers(self):
+        req = site(kind="stream", streamKind="hls", url="https://cdn/master.m3u8", headers={
+            "Referer": "https://bitfan.net/live/1", "Origin": "https://bitfan.net", "User-Agent": "UA"})
+        cmd = build_probe_cmd(req, None)
+        self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/live/1"))
+        self.assertTrue(adjacent(cmd, "--add-headers", "Origin:https://bitfan.net"))
+        self.assertTrue(adjacent(cmd, "--add-headers", "User-Agent:UA"))
+        self.assertIn("--force-generic-extractor", cmd)
+
+    def test_embed_referer(self):
+        cmd = build_probe_cmd(site(referer="https://blog.example/post"), None)
+        self.assertTrue(adjacent(cmd, "--referer", "https://blog.example/post"))
+
+    def test_cookies(self):
+        cmd = build_probe_cmd(site(), Path("/w/c.txt"))
+        self.assertTrue(adjacent(cmd, "--cookies", "/w/c.txt"))
+
+    def test_custom_ytdlp_cmd(self):
+        self.assertEqual(build_probe_cmd(site(), None, ["python3", "fake.py"])[:3],
+                         ["python3", "fake.py", "--ignore-config"])
+
+
+class DownloadCmdTest(unittest.TestCase):
+    def cmd(self, req=None, subs=True):
+        return build_download_cmd(req or site(), None, Path("/tmp/x"), subs)
+
+    def test_output_never_contains_the_title(self):
+        # yt-dlp expands $VARS and ~ in -o, and its temp names add long format ids; so the
+        # title never goes to yt-dlp. Checked with yt-dlp's real filename logic.
+        from yt_dlp import YoutubeDL
+
+        cmd = build_download_cmd(site(title="$HOME ${USER} ~ 100%"), None, Path("/tmp/x"), True)
+        outtmpl = cmd[cmd.index("-o") + 1]
+        paths = dict(cmd[i + 1].split(":", 1) for i, a in enumerate(cmd) if a == "-P")
+        with YoutubeDL({"outtmpl": outtmpl, "paths": paths, "quiet": True}) as ydl:
+            name = ydl.prepare_filename({"id": "x", "ext": "mp4", "title": "$HOME"})
+        self.assertEqual(name, "/tmp/x/video.mp4")
+
+    def test_download_best(self):
+        cmd = self.cmd()
+        self.assertTrue(adjacent(cmd, "-S", "res,fps,vcodec:h264,acodec:aac"))
+        self.assertTrue(adjacent(cmd, "-f", "bv*+ba/b"))
+        self.assertTrue(adjacent(cmd, "--merge-output-format", "mp4"))
+        self.assertTrue(adjacent(cmd, "--remux-video", "mp4"))
+        self.assertTrue(adjacent(cmd, "-N", "8"))
+        for flag in ("--no-overwrites", "--no-mtime", "--embed-metadata", "--no-simulate", "--newline"):
+            self.assertIn(flag, cmd)
+        self.assertTrue(adjacent(cmd, "-P", "home:/tmp/x"))
+        self.assertTrue(adjacent(cmd, "-P", "temp:/tmp/x/parts"))
+        self.assertTrue(adjacent(cmd, "-o", "video.%(ext)s"))
+        self.assertTrue(adjacent(cmd, "--progress-template", PROGRESS_TEMPLATE))
+        self.assertTrue(adjacent(cmd, "--print", PARTS_PRINT))
+        self.assertTrue(adjacent(cmd, "--print", DONE_PRINT))
+        self.assertEqual(cmd[-2:], ["--", URL])
+
+    def test_download_height(self):
+        self.assertTrue(adjacent(self.cmd(site(height=1080)), "-S", "res:1080,fps,vcodec:h264,acodec:aac"))
+
+    def test_download_subs_toggle(self):
+        on = self.cmd(subs=True)
+        self.assertIn("--embed-subs", on)
+        self.assertTrue(adjacent(on, "--sub-langs", "all,-live_chat"))
+        self.assertNotIn("--write-auto-subs", on)
+        off = self.cmd(subs=False)
+        self.assertNotIn("--embed-subs", off)
+        self.assertNotIn("--sub-langs", off)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,129 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bvd.probe import run_probe, vimeo_player_url
+
+FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
+COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
+          "httpOnly": False, "hostOnly": False}
+LIVE_PLAYLIST = "#EXTM3U\n#EXTINF:6.0,\na.ts\n"
+
+
+def req(**kw):
+    return {"url": "https://www.youtube.com/watch?v=abc", "kind": "site", "streamKind": None, "extractor": "Youtube",
+            "referer": None, "headers": {}, "cookies": [COOKIE], "title": None, **kw}
+
+
+class RunProbeTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name) / "work"
+        self.work.mkdir()
+        self.log = Path(self._tmp.name) / "calls.log"
+        # No real network in unit tests; tests that need a playlist patch fetch_text themselves.
+        offline = mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests"))
+        offline.start()
+        self.addCleanup(offline.stop)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_probe(self, mode, request, **kw):
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": mode, "FAKE_YTDLP_LOG": str(self.log)}):
+            return run_probe(request, self.work, FAKE, **kw)
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_youtube_tries_without_cookies_first(self):
+        reply = self.run_probe("probe-login", req())
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["useCookies"])
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--cookies", calls[0])
+        self.assertIn("--cookies", calls[1])
+
+    def test_youtube_public_skips_cookies(self):
+        reply = self.run_probe("probe-ok", req())
+        self.assertFalse(reply["info"]["useCookies"])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertNotIn("--cookies", self.calls()[0])
+
+    def test_other_sites_use_cookies(self):
+        reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
+        self.assertTrue(reply["info"]["useCookies"])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("--cookies", self.calls()[0])
+
+    def test_cookie_file_deleted(self):
+        self.run_probe("probe-login", req())
+        self.run_probe("probe-ok", req(extractor="Vimeo"))
+        self.assertEqual(list(self.work.glob("cookies-*")), [])
+
+    def test_drm_error_flagged(self):
+        self.assertEqual(self.run_probe("probe-drm", req(extractor="Vimeo")),
+                         {"ok": False, "error": "[generic] x: This video is DRM protected", "drm": True})
+
+    def test_probe_timeout(self):
+        self.assertEqual(self.run_probe("hang", req(), timeout=1),
+                         {"ok": False, "error": "Timed out while checking this video", "drm": False})
+
+    def test_reports_the_url_that_worked(self):
+        reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1", referer="https://blog/x"))
+        self.assertEqual((reply["info"]["url"], reply["info"]["referer"]), ("https://vimeo.com/1", "https://blog/x"))
+
+    def test_vimeo_page_falls_back_to_player_url(self):
+        reply = self.run_probe("probe-vimeo", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["url"], "https://player.vimeo.com/video/76979871")
+        self.assertEqual(reply["info"]["referer"], "https://vimeo.com/76979871")
+        calls = self.calls()
+        self.assertEqual([c[-1] for c in calls], ["https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"])
+        self.assertIn("https://vimeo.com/76979871", calls[1])  # sent as --referer
+
+    def test_vimeo_fallback_failure_reports_first_error(self):
+        reply = self.run_probe("probe-drm", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
+        self.assertEqual(reply["error"], "[generic] x: This video is DRM protected")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_site_with_drm_hls_is_flagged(self):
+        drm_playlist = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://drm",KEYFORMAT="com.apple.streamingkeydelivery"\n#EXTINF:6.0,\na.mp4\n#EXT-X-ENDLIST\n'
+        with mock.patch("bvd.probe.fetch_text", return_value=drm_playlist) as fetch:
+            reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
+        self.assertTrue(reply["info"]["drm"])
+        self.assertFalse(reply["info"]["live"])
+        self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
+
+    def test_hls_live_detected(self):
+        stream = req(kind="stream", streamKind="hls", extractor=None, url="https://c/master.m3u8", title="Tab")
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            reply = self.run_probe("probe-ok", stream)
+        self.assertTrue(reply["info"]["live"])
+        self.assertEqual(reply["info"]["title"], "Tab")
+        self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
+
+
+class VimeoPlayerUrlTest(unittest.TestCase):
+    def test_rewrites(self):
+        cases = {
+            "https://vimeo.com/76979871": "https://player.vimeo.com/video/76979871",
+            "https://www.vimeo.com/123?share=copy": "https://player.vimeo.com/video/123",
+            "https://vimeo.com/123456/abcdef1234": "https://player.vimeo.com/video/123456?h=abcdef1234",
+            "https://vimeo.com/channels/staffpicks/76979871": "https://player.vimeo.com/video/76979871",
+            "https://player.vimeo.com/video/1": None,
+            "https://vimeo.com/channels/staffpicks": None,
+            "https://www.youtube.com/watch?v=abc": None,
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(vimeo_player_url(url), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
