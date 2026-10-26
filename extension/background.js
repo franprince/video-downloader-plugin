@@ -75,21 +75,20 @@ async function onStreamFound(tabId, media, sent) {
   if (!tab) return;
   const item = tabs.addStream(tabId, {
     kind: media.kind, url: media.url, size: media.size, headers: pickReplayHeaders(sent), pageUrl: tab.url,
+    title: tab.title,
   });
   if (!item) return;
-  await updatePageMeta(tabId, tab.title);
+  await addThumbnail(tabId, item.key);
   probe(tabId, item);
 }
 
-async function updatePageMeta(tabId, title) {
-  let thumbnail = null;
+async function addThumbnail(tabId, key) {
   try {
     const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
-    thumbnail = frame?.result?.thumbnail ?? null;
+    tabs.setItemMeta(tabId, key, { thumbnail: frame?.result?.thumbnail ?? null });
   } catch {
     // Some pages can't be scripted; the popup shows a placeholder instead.
   }
-  tabs.setPageMeta(tabId, { title, thumbnail });
 }
 
 // ---------------------------------------------------------------- path A: sites yt-dlp knows

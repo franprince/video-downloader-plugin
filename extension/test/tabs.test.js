@@ -103,14 +103,21 @@ test("tabs isolated", () => {
   assert.equal(store.count(2), 1);
 });
 
-test("page meta applies to existing and new stream items", () => {
+test("a stream keeps the title it was found with, even after an SPA navigation", () => {
+  const store = new TabStore();
+  store.addStream(1, { kind: "hls", url: MASTER, size: null, headers: {}, pageUrl: PAGE, title: "Archive A" });
+  store.resetSite(1);
+  store.addStream(1, { kind: "hls", url: "https://cdn/b.m3u8", size: null, headers: {}, pageUrl: PAGE, title: "Archive B" });
+  assert.deepEqual(store.allItems().map(([, i]) => i.title), ["Archive A", "Archive B"]);
+});
+
+test("setItemMeta changes only that item", () => {
   const store = new TabStore();
   stream(store, MASTER);
-  store.setPageMeta(1, { title: "Fan club live", thumbnail: "https://bitfan.net/og.jpg" });
-  assert.equal(store.get(1, MASTER).title, "Fan club live");
-  const later = stream(store, "https://cdn.bitfan.net/other.m3u8");
-  assert.equal(later.title, "Fan club live");
-  assert.equal(later.thumbnail, "https://bitfan.net/og.jpg");
+  stream(store, MEDIA);
+  store.setItemMeta(1, MEDIA, { thumbnail: "https://bitfan.net/og.jpg" });
+  assert.equal(store.get(1, MASTER).thumbnail, null);
+  assert.equal(store.get(1, MEDIA).thumbnail, "https://bitfan.net/og.jpg");
 });
 
 test("onChange fires with tabId", () => {

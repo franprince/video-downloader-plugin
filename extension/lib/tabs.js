@@ -21,7 +21,7 @@ function baseItem(fields) {
 
 export class TabStore {
   constructor() {
-    this._tabs = new Map(); // tabId -> {items: Map<key, Item>, meta: {title, thumbnail}}
+    this._tabs = new Map(); // tabId -> {items: Map<key, Item>}
     this._listeners = [];
   }
 
@@ -32,7 +32,7 @@ export class TabStore {
   _tab(tabId) {
     let tab = this._tabs.get(tabId);
     if (!tab) {
-      tab = { items: new Map(), meta: { title: "", thumbnail: null } };
+      tab = { items: new Map() };
       this._tabs.set(tabId, tab);
     }
     return tab;
@@ -50,12 +50,9 @@ export class TabStore {
     return item;
   }
 
-  addStream(tabId, { kind, url, size, headers, pageUrl }) {
-    const { meta } = this._tab(tabId);
-    return this._add(tabId, baseItem({
-      key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {},
-      title: meta.title, thumbnail: meta.thumbnail,
-    }));
+  // `title` is the tab title when the stream was found: an SPA can change it later.
+  addStream(tabId, { kind, url, size, headers, pageUrl, title }) {
+    return this._add(tabId, baseItem({ key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "" }));
   }
 
   addSite(tabId, { url, pageUrl, referer, extractor }) {
@@ -90,12 +87,10 @@ export class TabStore {
     this._changed(tabId);
   }
 
-  setPageMeta(tabId, { title, thumbnail }) {
-    const tab = this._tab(tabId);
-    tab.meta = { title: title || "", thumbnail: thumbnail || null };
-    for (const item of tab.items.values()) {
-      if (item.source === "stream") Object.assign(item, { title: tab.meta.title, thumbnail: tab.meta.thumbnail });
-    }
+  setItemMeta(tabId, key, { thumbnail }) {
+    const item = this.get(tabId, key);
+    if (!item) return;
+    item.thumbnail = thumbnail || null;
     this._changed(tabId);
   }
 
