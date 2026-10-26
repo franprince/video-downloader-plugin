@@ -83,6 +83,8 @@ def main():
               "--check-formats to automatically fallback to the next best format", flush=True)
         return 1
     elif mode == "dl-slow":
+        if os.environ.get("FAKE_YTDLP_PIDFILE"):
+            Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))
         _, temp, _ = paths(args)
         print('BVD-PARTS "1" []', flush=True)
         progress("1", "downloading", 10, 100)

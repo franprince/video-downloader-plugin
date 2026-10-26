@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import shutil
+import signal
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +12,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
-from .downloads import DownloadManager
+from .downloads import DownloadManager, sweep_stale_work_dirs
 from .env import cache_dir, downloads_dir, find_tools
 from .framing import FramingError, MessageTooLarge, read_message, write_message
 from .matching import match_url
@@ -38,17 +40,24 @@ class Host:
         self._background: dict[str, Callable[[dict], dict]] = {"probe": self._probe, "reveal": self._reveal}
 
     def run(self) -> int:
-        while True:
-            try:
-                msg = read_message(self._in)
-            except (FramingError, ValueError) as e:
-                log.error("bad message from the browser, stopping: %s", e)
-                break
-            if msg is None:
-                break
-            self._dispatch(msg)
-        self._manager.cancel_all()
-        self._pool.shutdown(wait=True, cancel_futures=True)
+        try:
+            while True:
+                try:
+                    msg = read_message(self._in)
+                except (FramingError, ValueError) as e:
+                    log.error("bad message from the browser, stopping: %s", e)
+                    break
+                if msg is None:
+                    break
+                if isinstance(msg, dict):
+                    self._dispatch(msg)
+                else:
+                    log.error("ignoring a message that isn't a JSON object")
+        finally:
+            # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
+            self._manager.cancel_all()
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
     def _send(self, obj: dict) -> None:
@@ -108,5 +117,9 @@ def main() -> int:
     ytdlp_cmd = json.loads(os.environ.get("BVD_YTDLP_CMD") or '["yt-dlp"]')
     target = Path(os.environ["BVD_DOWNLOAD_DIR"]) if os.environ.get("BVD_DOWNLOAD_DIR") else downloads_dir()
     target.mkdir(parents=True, exist_ok=True)
-    host = Host(sys.stdin.buffer, out, ytdlp_cmd=ytdlp_cmd, downloads_dir=target, work_dir=cache_dir() / "work")
+    work_base = cache_dir() / "work"
+    sweep_stale_work_dirs(work_base)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # unwinds through Host.run's cleanup
+    host = Host(sys.stdin.buffer, out, ytdlp_cmd=ytdlp_cmd, downloads_dir=target,
+                work_dir=work_base / str(os.getpid()))
     return host.run()

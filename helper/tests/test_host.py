@@ -1,5 +1,7 @@
 import json
 import os
+import signal
+import time
 import subprocess
 import sys
 import tempfile
@@ -82,6 +84,36 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.reply(frames, 5), {"id": 5, "ok": True})
         done = next(f for f in frames if f.get("event") == "done")
         self.assertEqual(done, {"event": "done", "downloadId": "d1", "path": str(self.dl / "Clip.mp4")})
+
+    def test_sigterm_stops_downloads_and_cleans_up(self):
+        pidfile = Path(self._tmp.name) / "ytdlp.pid"
+        self.env.update({"FAKE_YTDLP_MODE": "dl-slow", "FAKE_YTDLP_PIDFILE": str(pidfile)})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://x/1",
+                                       "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
+                                       "title": "Clip", "height": None})
+            while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":
+                pass
+            ytdlp_pid = int(pidfile.read_text())
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(ytdlp_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("yt-dlp still running after the helper got SIGTERM")
+            work = Path(self.env["XDG_CACHE_HOME"]) / "brave-video-downloader" / "work"
+            self.assertEqual(list(work.iterdir()) if work.exists() else [], [])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
 
     def test_stdout_is_only_frames(self):
         self.converse([{"id": 1, "type": "hello"}, {"id": 2, "type": "match", "url": "https://vimeo.com/1"},
