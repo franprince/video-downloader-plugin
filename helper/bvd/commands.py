@@ -1,0 +1,58 @@
+"""yt-dlp command lines for probing and downloading."""
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from .filenames import escape_template
+
+# These three produce the lines ProgressTracker parses.
+PROGRESS_TEMPLATE = ("download:BVD-PROGRESS %(info.format_id)j "
+                     "%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,"
+                     "fragment_index,fragment_count})j")
+PARTS_PRINT = "before_dl:BVD-PARTS %(format_id)j %(requested_formats.:.{format_id,filesize,filesize_approx})j"
+DONE_PRINT = "after_move:BVD-DONE %(filepath)j"
+
+# Highest resolution first; at equal resolution prefer H.264 + AAC.
+_SORT_TAIL = "fps,vcodec:h264,acodec:aac"
+
+
+def _base_args(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str]) -> list[str]:
+    args = [*ytdlp_cmd, "--ignore-config", "--js-runtimes", "node", "--no-playlist", "--no-warnings"]
+    if cookie_path:
+        args += ["--cookies", str(cookie_path)]
+    referer = req.get("referer")
+    for name, value in (req.get("headers") or {}).items():
+        if name.lower() == "referer":
+            referer = value
+        else:
+            args += ["--add-headers", f"{name}:{value}"]
+    if referer:
+        args += ["--referer", referer]
+    if req.get("kind") == "stream":
+        args.append("--force-generic-extractor")
+    return args
+
+
+def build_probe_cmd(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str] = ("yt-dlp",)) -> list[str]:
+    return [*_base_args(req, cookie_path, ytdlp_cmd), "-J", "--flat-playlist", "--", req["url"]]
+
+
+def build_download_cmd(req: dict, cookie_path: Path | None, home: Path, temp: Path, stem: str, subs: bool,
+                       ytdlp_cmd: Sequence[str] = ("yt-dlp",)) -> list[str]:
+    height = req.get("height")
+    sort = f"res:{height},{_SORT_TAIL}" if height else f"res,{_SORT_TAIL}"
+    args = _base_args(req, cookie_path, ytdlp_cmd) + [
+        "-f", "bv*+ba/b", "-S", sort,
+        "--merge-output-format", "mp4", "--remux-video", "mp4",
+        "-N", "8", "--embed-metadata",
+        "--no-overwrites", "--no-mtime", "--no-simulate",
+        "--newline", "--quiet", "--progress", "--progress-delta", "0.5",
+        "--progress-template", PROGRESS_TEMPLATE,
+        "--print", PARTS_PRINT, "--print", DONE_PRINT,
+        "-P", f"home:{home}", "-P", f"temp:{temp}",
+        "-o", f"{escape_template(stem)}.%(ext)s",
+    ]
+    if subs:
+        # Real subtitles only: --write-auto-subs is deliberately absent.
+        args += ["--embed-subs", "--sub-langs", "all,-live_chat"]
+    return [*args, "--", req["url"]]
