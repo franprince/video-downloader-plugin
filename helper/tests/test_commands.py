@@ -49,8 +49,20 @@ class ProbeCmdTest(unittest.TestCase):
 
 
 class DownloadCmdTest(unittest.TestCase):
-    def cmd(self, req=None, subs=True, stem="100% real"):
-        return build_download_cmd(req or site(), None, Path("/dl"), Path("/tmp/x"), stem, subs)
+    def cmd(self, req=None, subs=True):
+        return build_download_cmd(req or site(), None, Path("/tmp/x"), subs)
+
+    def test_output_never_contains_the_title(self):
+        # yt-dlp expands $VARS and ~ in -o, and its temp names add long format ids; so the
+        # title never goes to yt-dlp. Checked with yt-dlp's real filename logic.
+        from yt_dlp import YoutubeDL
+
+        cmd = build_download_cmd(site(title="$HOME ${USER} ~ 100%"), None, Path("/tmp/x"), True)
+        outtmpl = cmd[cmd.index("-o") + 1]
+        paths = dict(cmd[i + 1].split(":", 1) for i, a in enumerate(cmd) if a == "-P")
+        with YoutubeDL({"outtmpl": outtmpl, "paths": paths, "quiet": True}) as ydl:
+            name = ydl.prepare_filename({"id": "x", "ext": "mp4", "title": "$HOME"})
+        self.assertEqual(name, "/tmp/x/video.mp4")
 
     def test_download_best(self):
         cmd = self.cmd()
@@ -61,9 +73,9 @@ class DownloadCmdTest(unittest.TestCase):
         self.assertTrue(adjacent(cmd, "-N", "8"))
         for flag in ("--no-overwrites", "--no-mtime", "--embed-metadata", "--no-simulate", "--newline"):
             self.assertIn(flag, cmd)
-        self.assertTrue(adjacent(cmd, "-P", "home:/dl"))
-        self.assertTrue(adjacent(cmd, "-P", "temp:/tmp/x"))
-        self.assertTrue(adjacent(cmd, "-o", "100%% real.%(ext)s"))
+        self.assertTrue(adjacent(cmd, "-P", "home:/tmp/x"))
+        self.assertTrue(adjacent(cmd, "-P", "temp:/tmp/x/parts"))
+        self.assertTrue(adjacent(cmd, "-o", "video.%(ext)s"))
         self.assertTrue(adjacent(cmd, "--progress-template", PROGRESS_TEMPLATE))
         self.assertTrue(adjacent(cmd, "--print", PARTS_PRINT))
         self.assertTrue(adjacent(cmd, "--print", DONE_PRINT))

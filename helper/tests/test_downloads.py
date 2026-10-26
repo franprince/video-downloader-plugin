@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.downloads import DownloadManager
+from bvd.downloads import DownloadManager, sweep_stale_work_dirs
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 
@@ -66,6 +66,33 @@ class DownloadManagerTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertFalse((self.work / "d1").exists())
 
+    def test_title_with_env_vars_and_long_japanese_text(self):
+        title = "$HOME ${USER} " + "会員限定ライブ" * 20
+        self.start("dl-ok", title=title)
+        path = Path(wait_for(self.events, "done")[-1]["path"])
+        self.assertEqual(path.parent, self.dl)
+        self.assertTrue(path.name.startswith("$HOME ${USER} 会員限定"))
+        self.assertLessEqual(len(path.name.encode()), 255)
+        self.assertTrue(path.exists())
+
+    def test_falls_back_to_copy_across_filesystems(self):
+        import errno
+        real_link = os.link
+        calls = []
+
+        def link(src, dst):
+            calls.append(dst)
+            if len(calls) == 1:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=link):
+            self.start("dl-ok")
+            done = wait_for(self.events, "done")[-1]
+        self.assertEqual(done["path"], str(self.dl / "Clip.mp4"))
+        self.assertEqual((self.dl / "Clip.mp4").read_bytes(), b"video")
+        self.assertEqual(sorted(p.name for p in self.dl.iterdir()), ["Clip.mp4"])
+
     def test_existing_file_not_overwritten(self):
         (self.dl / "Clip.mp4").write_bytes(b"old")
         self.start("dl-ok")
@@ -104,6 +131,20 @@ class DownloadManagerTest(unittest.TestCase):
         self.start("dl-ok", "b")
         paths = {wait_for(self.events, "done")[-1]["path"], wait_for(self.events, "done")[-1]["path"]}
         self.assertEqual(paths, {str(self.dl / "Clip.mp4"), str(self.dl / "Clip (1).mp4")})
+
+
+class SweepTest(unittest.TestCase):
+    def test_sweep_keeps_only_live_helpers_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ("999999999", str(os.getpid()), "0f1e2d3c-old-layout"):
+                (base / name / "x").mkdir(parents=True)
+            (base / "cookies-stray.txt").write_text("")
+            sweep_stale_work_dirs(base)
+            self.assertEqual(sorted(p.name for p in base.iterdir()), [str(os.getpid())])
+
+    def test_sweep_missing_base_is_fine(self):
+        sweep_stale_work_dirs(Path("/nonexistent/bvd-work"))
 
 
 if __name__ == "__main__":

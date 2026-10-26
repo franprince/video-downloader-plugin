@@ -1,5 +1,6 @@
 """Run yt-dlp downloads, report progress, and support cancelling."""
 
+import errno
 import logging
 import os
 import shutil
@@ -23,9 +24,8 @@ DRM_MESSAGE = "DRM-protected — can't be downloaded"
 
 
 class _Download:
-    def __init__(self, req: dict, final: Path, temp: Path):
+    def __init__(self, req: dict, temp: Path):
         self.req = req
-        self.final = final
         self.temp = temp
         self.process: subprocess.Popen | None = None
         self.cancelled = False
@@ -44,10 +44,7 @@ class DownloadManager:
     def start(self, req: dict) -> None:
         download_id = req["downloadId"]
         with self._lock:
-            # Reserve the name so two downloads of the same title can't pick the same file.
-            reserved = {d.final for d in self._active.values()}
-            final = unique_path(self._downloads_dir, sanitize_title(req.get("title")), reserved)
-            download = _Download(req, final, self._work_dir / download_id)
+            download = _Download(req, self._work_dir / download_id)
             self._active[download_id] = download
         threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
@@ -84,6 +81,9 @@ class DownloadManager:
                 self._send(download, {"event": "cancelled"})
             elif not ok:
                 self._send(download, {"event": "error", "message": DRM_MESSAGE if is_drm_error(output) else output})
+            else:
+                final = place_file(Path(output), self._downloads_dir, sanitize_title(download.req.get("title")))
+                self._send(download, {"event": "done", "path": str(final)})
         except Exception as e:
             log.exception("download %s crashed", download.req.get("downloadId"))
             self._send(download, {"event": "error", "message": f"Helper error: {e}"})
@@ -93,12 +93,11 @@ class DownloadManager:
                 self._active.pop(download.req["downloadId"], None)
 
     def _attempt(self, download: _Download, cookie_path: Path | None, subs: bool) -> tuple[bool, str]:
-        """Run yt-dlp once. Returns (succeeded, error message)."""
-        cmd = build_download_cmd(download.req, cookie_path, self._downloads_dir, download.temp,
-                                 download.final.stem, subs, self._ytdlp_cmd)
+        """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
+        cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
         tracker = ProgressTracker()
         other_lines: deque[str] = deque(maxlen=50)
-        done = False
+        done_path = None
         with self._lock:
             if download.cancelled:
                 return False, ""
@@ -112,15 +111,67 @@ class DownloadManager:
                 if event is None:
                     other_lines.append(line)
                     continue
-                done = done or event["event"] == "done"
-                if not download.cancelled:
+                if event["event"] == "done":
+                    done_path = event["path"]  # still in the temp dir; reported once it's placed
+                elif not download.cancelled:
                     self._send(download, event)
         code = download.process.wait()
-        if code == 0 and done:
-            return True, ""
+        if code == 0 and done_path:
+            return True, done_path
         if code == 0:
             return False, "yt-dlp finished without producing a file"
         return False, short_error("".join(other_lines))
+
+
+def place_file(src: Path, directory: Path, stem: str) -> Path:
+    """Move src into directory as "<stem>.mp4" (or "<stem> (N).mp4"), never overwriting anything.
+
+    os.link fails if the target exists, so picking a free name and claiming it is atomic.
+    """
+    while True:
+        target = unique_path(directory, stem)
+        try:
+            os.link(src, target)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            # ~/.cache and Downloads are on different filesystems: copy next to the target first.
+            partial = directory / f".{target.name}.bvd-partial"
+            try:
+                shutil.copyfile(src, partial)
+                os.link(partial, target)
+            except FileExistsError:
+                continue
+            finally:
+                partial.unlink(missing_ok=True)
+        src.unlink(missing_ok=True)
+        return target
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def sweep_stale_work_dirs(base: Path) -> None:
+    """Remove leftovers of helpers that died mid-download. Each helper works in base/<its pid>."""
+    if not base.is_dir():
+        return
+    for child in base.iterdir():
+        if child.is_dir() and child.name.isdigit() and _pid_alive(int(child.name)):
+            continue
+        log.info("removing stale work files %s", child)
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
 
 
 def _kill_group(process: subprocess.Popen) -> None:

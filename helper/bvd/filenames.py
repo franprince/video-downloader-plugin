@@ -4,8 +4,8 @@ import re
 from collections.abc import Collection
 from pathlib import Path
 
-# ext4 allows 255 bytes per name. 200 leaves room for " (99)", ".mp4" and
-# yt-dlp's temp suffixes such as ".f299.mp4.part-Frag123.part".
+# ext4 allows 255 bytes per name. 200 leaves room for " (99)", ".mp4" and the
+# ".<name>.bvd-partial" copy used when moving across filesystems.
 DEFAULT_MAX_BYTES = 200
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -32,7 +32,3 @@ def unique_path(directory: Path, stem: str, reserved: Collection[Path] = ()) -> 
         n += 1
     return candidate
 
-
-def escape_template(stem: str) -> str:
-    """Escape a literal stem for yt-dlp's -o output template."""
-    return stem.replace("%", "%%")

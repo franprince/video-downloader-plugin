@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bvd.filenames import escape_template, sanitize_title, unique_path
+from bvd.filenames import sanitize_title, unique_path
 
 
 class SanitizeTitleTest(unittest.TestCase):
@@ -24,9 +24,6 @@ class SanitizeTitleTest(unittest.TestCase):
         out = sanitize_title("あ" * 100)
         self.assertEqual(out, "あ" * 66)  # 198 bytes
         self.assertLessEqual(len(out.encode()), 200)
-
-    def test_escape_template(self):
-        self.assertEqual(escape_template("100% real"), "100%% real")
 
 
 class UniquePathTest(unittest.TestCase):

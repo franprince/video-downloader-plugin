@@ -3,8 +3,6 @@
 from collections.abc import Sequence
 from pathlib import Path
 
-from .filenames import escape_template
-
 # These three produce the lines ProgressTracker parses.
 PROGRESS_TEMPLATE = ("download:BVD-PROGRESS %(info.format_id)j "
                      "%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,"
@@ -37,8 +35,13 @@ def build_probe_cmd(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str
     return [*_base_args(req, cookie_path, ytdlp_cmd), "-J", "--flat-playlist", "--", req["url"]]
 
 
-def build_download_cmd(req: dict, cookie_path: Path | None, home: Path, temp: Path, stem: str, subs: bool,
+def build_download_cmd(req: dict, cookie_path: Path | None, work: Path, subs: bool,
                        ytdlp_cmd: Sequence[str] = ("yt-dlp",)) -> list[str]:
+    """yt-dlp writes `work/video.mp4`; the caller moves it into Downloads under the real title.
+
+    The title never goes into -o: yt-dlp expands $VARS and ~ there, and its temp names
+    (<stem>.f<format_id>.mp4.part-Frag<N>.part) could overflow 255 bytes with long titles.
+    """
     height = req.get("height")
     sort = f"res:{height},{_SORT_TAIL}" if height else f"res,{_SORT_TAIL}"
     args = _base_args(req, cookie_path, ytdlp_cmd) + [
@@ -49,8 +52,8 @@ def build_download_cmd(req: dict, cookie_path: Path | None, home: Path, temp: Pa
         "--newline", "--quiet", "--progress", "--progress-delta", "0.5",
         "--progress-template", PROGRESS_TEMPLATE,
         "--print", PARTS_PRINT, "--print", DONE_PRINT,
-        "-P", f"home:{home}", "-P", f"temp:{temp}",
-        "-o", f"{escape_template(stem)}.%(ext)s",
+        "-P", f"home:{work}", "-P", f"temp:{work / 'parts'}",
+        "-o", "video.%(ext)s",
     ]
     if subs:
         # Real subtitles only: --write-auto-subs is deliberately absent.
