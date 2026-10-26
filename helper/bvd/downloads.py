@@ -13,12 +13,13 @@ from pathlib import Path
 from .commands import build_download_cmd
 from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
-from .probe import short_error
+from .probe import is_drm_error, short_error
 from .progress import ProgressTracker
 
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+DRM_MESSAGE = "DRM-protected — can't be downloaded"
 
 
 class _Download:
@@ -82,7 +83,7 @@ class DownloadManager:
             if download.cancelled:
                 self._send(download, {"event": "cancelled"})
             elif not ok:
-                self._send(download, {"event": "error", "message": output})
+                self._send(download, {"event": "error", "message": DRM_MESSAGE if is_drm_error(output) else output})
         except Exception as e:
             log.exception("download %s crashed", download.req.get("downloadId"))
             self._send(download, {"event": "error", "message": f"Helper error: {e}"})

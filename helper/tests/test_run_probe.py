@@ -25,6 +25,10 @@ class RunProbeTest(unittest.TestCase):
         self.work = Path(self._tmp.name) / "work"
         self.work.mkdir()
         self.log = Path(self._tmp.name) / "calls.log"
+        # No real network in unit tests; tests that need a playlist patch fetch_text themselves.
+        offline = mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests"))
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -87,6 +91,14 @@ class RunProbeTest(unittest.TestCase):
         reply = self.run_probe("probe-drm", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
         self.assertEqual(reply["error"], "[generic] x: This video is DRM protected")
         self.assertEqual(len(self.calls()), 2)
+
+    def test_site_with_drm_hls_is_flagged(self):
+        drm_playlist = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://drm",KEYFORMAT="com.apple.streamingkeydelivery"\n#EXTINF:6.0,\na.mp4\n#EXT-X-ENDLIST\n'
+        with mock.patch("bvd.probe.fetch_text", return_value=drm_playlist) as fetch:
+            reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
+        self.assertTrue(reply["info"]["drm"])
+        self.assertFalse(reply["info"]["live"])
+        self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
 
     def test_hls_live_detected(self):
         stream = req(kind="stream", streamKind="hls", extractor=None, url="https://c/master.m3u8", title="Tab")

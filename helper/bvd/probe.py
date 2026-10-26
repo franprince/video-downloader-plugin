@@ -115,8 +115,8 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         summary["useCookies"] = use_cookies
         summary["url"] = used["url"]  # downloads must use the URL and Referer that worked
         summary["referer"] = used.get("referer")
-        if req.get("streamKind") == "hls":
-            _add_hls_details(summary, req, cookie_path if use_cookies else None)
+        if summary["childUrls"] or req.get("streamKind") == "hls":
+            _add_hls_details(summary, info, used, cookie_path if use_cookies else None)
         return {"ok": True, "info": summary}
     except _Timeout:
         return {"ok": False, "error": "Timed out while checking this video", "drm": False}
@@ -125,13 +125,24 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             cookie_path.unlink(missing_ok=True)
 
 
-def _add_hls_details(summary: dict, req: dict, cookie_path: Path | None) -> None:
-    """yt-dlp's generic extractor doesn't report live status or duration for HLS; read a media playlist."""
-    url = (summary["childUrls"] or [req["url"]])[0]
+def _add_hls_details(summary: dict, info: dict, req: dict, cookie_path: Path | None) -> None:
+    """Read one media playlist. yt-dlp's master-playlist view misses live status and duration
+    (generic HLS) and DRM that's only declared in media playlists (e.g. Vimeo's FairPlay streams)."""
+    formats = info.get("formats") or []
+    video = [f for f in formats if f.get("vcodec") != "none" and f.get("height")]
+    hls_video = [f for f in video if (f.get("protocol") or "").startswith("m3u8") and f.get("url")]
+    url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
+    headers = dict(req.get("headers") or {})
+    if req.get("referer") and not any(k.lower() == "referer" for k in headers):
+        headers["Referer"] = req["referer"]
     try:
-        hls = hls_summary(fetch_text(url, req.get("headers") or {}, cookie_path))
+        hls = hls_summary(fetch_text(url, headers, cookie_path))
     except Exception as e:  # The probe result is still useful without these details.
         log.warning("could not read HLS playlist %s: %s", url, e)
         return
-    summary["live"] = summary["live"] or hls["live"]
-    summary["duration"] = summary["duration"] or hls["duration"]
+    if req.get("kind") == "stream":
+        summary["live"] = summary["live"] or hls["live"]
+        summary["duration"] = summary["duration"] or hls["duration"]
+    # Only call it DRM when there's no clear non-HLS video to fall back on.
+    if hls["drm"] and len(hls_video) == len(video):
+        summary["drm"] = True

@@ -86,6 +86,10 @@ class DownloadManagerTest(unittest.TestCase):
                          {"event": "error", "downloadId": "d1", "message": "[vimeo] 123: HTTP Error 403: Forbidden"})
         self.assertEqual(list(self.dl.iterdir()), [])
 
+    def test_drm_failure_message(self):
+        self.start("dl-drm")
+        self.assertEqual(wait_for(self.events, "error")[-1]["message"], "DRM-protected — can't be downloaded")
+
     def test_cancel_kills_and_cleans(self):
         self.start("dl-slow")
         wait_for(self.events, "progress")

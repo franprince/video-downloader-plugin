@@ -78,6 +78,10 @@ def main():
     elif mode == "dl-fail":
         print("ERROR: [vimeo] 123: HTTP Error 403: Forbidden", flush=True)
         return 1
+    elif mode == "dl-drm":
+        print("ERROR: This format is DRM protected; Try selecting another format with --format or add "
+              "--check-formats to automatically fallback to the next best format", flush=True)
+        return 1
     elif mode == "dl-slow":
         _, temp, _ = paths(args)
         print('BVD-PARTS "1" []', flush=True)
