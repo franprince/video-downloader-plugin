@@ -136,3 +136,12 @@ test("onChange fires", () => {
   store.apply({ event: "progress", downloadId: "d1", percent: 1, speed: null, eta: null });
   assert.equal(calls, 2);
 });
+
+test("cookies are never kept in the stored request", async () => {
+  const { storage, create } = setup();
+  const d = create({ cookies: [{ name: "sid", value: "secret" }] });
+  assert.equal("cookies" in d.request, false);
+  assert.equal(d.request.url, ITEM.url);
+  await flush();
+  assert.equal(JSON.stringify(storage.data).includes("secret"), false);
+});

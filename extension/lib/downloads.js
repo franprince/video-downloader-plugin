@@ -23,7 +23,8 @@ export class DownloadStore {
     this._changed();
   }
 
-  create({ item, tabId, height, request }) {
+  create({ item, tabId, height, request: { cookies, ...request } }) {
+    // Cookies are collected fresh for each launch and never stored.
     const info = item.info || {};
     const download = {
       downloadId: request.downloadId,
