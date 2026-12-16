@@ -1,4 +1,3 @@
-import contextlib
 import errno
 import http.server
 import socket
@@ -24,6 +23,7 @@ from bvd.netguard import (
     clear_failed_addr_cache,
     validate_public_url,
 )
+from tests._http_harness import patch_loopback_connect, start_http_server, start_route_server
 
 MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n#EXTINF:6.0,\nc.ts\n#EXTINF:4.5,\nd.ts\n"
 
@@ -120,12 +120,7 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        canary = http.server.HTTPServer(("127.0.0.1", 0), CanaryHandler)
-        canary_port = canary.server_address[1]
-        canary_thread = threading.Thread(target=canary.serve_forever, daemon=True)
-        canary_thread.start()
-        self.addCleanup(canary.shutdown)
-        self.addCleanup(canary.server_close)
+        canary_port = start_http_server(self, CanaryHandler)
 
         status_holder = {"code": 302}
 
@@ -138,20 +133,9 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        redirector = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
-        redir_port = redirector.server_address[1]
-        redir_thread = threading.Thread(target=redirector.serve_forever, daemon=True)
-        redir_thread.start()
-        self.addCleanup(redirector.shutdown)
-        self.addCleanup(redirector.server_close)
+        redir_port = start_http_server(self, RedirectHandler)
 
-        real_create_connection = socket.create_connection
         real_getaddrinfo = socket.getaddrinfo
-
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", redir_port):
-                return real_create_connection(("127.0.0.1", redir_port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
 
         def fake_getaddrinfo(host, port, *args, **kwargs):
             if host == "public.example":
@@ -159,7 +143,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, port, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             patch_loopback_connect(redir_port):
             for code in (301, 302, 307, 308):
                 status_holder["code"] = code
                 with self.subTest(status=code), self.assertRaises(ValueError):
@@ -181,23 +165,10 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        port = start_http_server(self, OkHandler)
 
-        real_create_connection = socket.create_connection
         real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
-
-        def fake_create_connection(address, *args, **kwargs):
-            connected_addrs.append(address)
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
         getaddrinfo_calls = []
 
         def fake_getaddrinfo(host, p, *args, **kwargs):
@@ -209,7 +180,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, p, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             patch_loopback_connect(port, recorded_addrs=connected_addrs):
             body = fetch_text(f"http://cdn.example:{port}/media.m3u8", {}, None)
 
         self.assertEqual(body, "#EXTM3U\n#EXT-X-ENDLIST\n")
@@ -231,14 +202,8 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        port = start_http_server(self, OkHandler)
 
-        real_create_connection = socket.create_connection
         real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         wrapped_hostnames = []
@@ -253,12 +218,6 @@ class FetchTextTest(unittest.TestCase):
                 wrapped_hostnames.append(server_hostname)
                 return sock
 
-        def fake_create_connection(address, *args, **kwargs):
-            connected_addrs.append(address)
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
         getaddrinfo_calls = []
 
         def fake_getaddrinfo(host, p, *args, **kwargs):
@@ -269,7 +228,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, p, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
+             patch_loopback_connect(port, recorded_addrs=connected_addrs), \
              mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()):
             body = fetch_text(f"https://cdn.example:{port}/media.m3u8", {}, None)
@@ -293,23 +252,11 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        port = start_http_server(self, OkHandler)
 
-        real_create_connection = socket.create_connection
         real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         hostname_lookups = []
-
-        def fake_create_connection(address, *args, **kwargs):
-            connected_addrs.append(address)
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
 
         def fake_getaddrinfo(host, p, *args, **kwargs):
             if host == "cdn.example":
@@ -317,7 +264,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, p, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             patch_loopback_connect(port, recorded_addrs=connected_addrs):
             body = fetch_text(
                 f"http://cdn.example:{port}/media.m3u8",
                 {},
@@ -356,22 +303,10 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-
-        real_create_connection = socket.create_connection
-
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
+        port = start_http_server(self, OkHandler)
 
         with mock.patch("bvd.http_fetch.urllib.request.OpenerDirector") as opener_cls, \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             patch_loopback_connect(port):
             self.assertEqual(fetch_text(f"http://cdn.example:{port}/a.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
             self.assertEqual(fetch_text(f"http://cdn.example:{port}/b.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
 
@@ -390,12 +325,7 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        canary = http.server.HTTPServer(("127.0.0.1", 0), CanaryHandler)
-        canary_port = canary.server_address[1]
-        canary_thread = threading.Thread(target=canary.serve_forever, daemon=True)
-        canary_thread.start()
-        self.addCleanup(canary.shutdown)
-        self.addCleanup(canary.server_close)
+        canary_port = start_http_server(self, CanaryHandler)
 
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -406,21 +336,9 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        redirector = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
-        redir_port = redirector.server_address[1]
-        redir_thread = threading.Thread(target=redirector.serve_forever, daemon=True)
-        redir_thread.start()
-        self.addCleanup(redirector.shutdown)
-        self.addCleanup(redirector.server_close)
+        redir_port = start_http_server(self, RedirectHandler)
 
-        real_create_connection = socket.create_connection
-
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", redir_port):
-                return real_create_connection(("127.0.0.1", redir_port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+        with patch_loopback_connect(redir_port):
             with self.assertRaises(ValueError):
                 fetch_text(
                     f"http://public.example:{redir_port}/playlist.m3u8",
@@ -472,14 +390,6 @@ class FetchTextTest(unittest.TestCase):
                 self.addCleanup(release.set)
                 self.addCleanup(srv.close)
 
-                from bvd import netguard as netguard_mod
-                real_create = netguard_mod._create_nonblocking_socket
-
-                def fake_create_nonblocking(addr, target_port, source_address=None):
-                    if (addr, target_port) == ("93.184.216.34", port):
-                        return real_create("127.0.0.1", port, source_address)
-                    return real_create(addr, target_port, source_address)
-
                 cancel = threading.Event()
                 outcome = {}
 
@@ -496,7 +406,7 @@ class FetchTextTest(unittest.TestCase):
                     except BaseException as exc:
                         outcome["exc"] = exc
 
-                with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
+                with patch_loopback_connect(port):
                     worker = threading.Thread(target=run_fetch)
                     worker.start()
                     self.assertTrue(accepted.wait(timeout=2.0), "server did not accept connection")
@@ -564,12 +474,7 @@ class FetchTextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        port = start_http_server(self, OkHandler)
 
         cleanup_peers: list[socket.socket] = []
         self.addCleanup(lambda: [s.close() for s in cleanup_peers])
@@ -807,64 +712,14 @@ class ProbeHlsTest(unittest.TestCase):
         self.addCleanup(clear_dns_cache)
         self.addCleanup(clear_failed_addr_cache)
 
-    def _start_server(self, routes: dict[str, tuple[int, dict[str, str], bytes]]):
-        hits: list[str] = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                hits.append(self.path)
-                status, headers, body = routes.get(self.path, (404, {}, b"not found"))
-                self.send_response(status)
-                for k, v in headers.items():
-                    self.send_header(k, v)
-                self.end_headers()
-                if body:
-                    self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-        return port, hits
-
-    def _patch_loopback_connect(self, port: int):
-        real_create_connection = socket.create_connection
-
-        def fake_create_connection(address, *args, **kwargs):
-            if address in (("93.184.216.34", port), ("93.184.216.35", port)):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
-        import bvd.netguard as _netguard
-
-        real_create_nonblocking = _netguard._create_nonblocking_socket
-
-        def fake_create_nonblocking(addr, target_port, source_address=None):
-            # Racing and cancellable connects dial with non-blocking sockets instead.
-            if (addr, target_port) in (("93.184.216.34", port), ("93.184.216.35", port)):
-                return real_create_nonblocking("127.0.0.1", target_port, source_address)
-            return real_create_nonblocking(addr, target_port, source_address)
-
-        stack = contextlib.ExitStack()
-        stack.enter_context(
-            mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection))
-        stack.enter_context(
-            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking))
-        return stack
-
     def test_fetch_text_with_url_returns_final_post_redirect_url(self):
         routes: dict[str, tuple[int, dict[str, str], bytes]] = {
             "/v2/master.m3u8": (200, {}, b"#EXTM3U\n#EXT-X-ENDLIST\n"),
         }
-        port, hits = self._start_server(routes)
+        port, hits = start_route_server(self, routes)
         routes["/start.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
 
-        with self._patch_loopback_connect(port):
+        with patch_loopback_connect(port):
             text, final_url = fetch_text_with_url(
                 f"http://93.184.216.34:{port}/start.m3u8",
                 {},
@@ -877,9 +732,9 @@ class ProbeHlsTest(unittest.TestCase):
 
     def test_direct_media_playlist_single_request(self):
         routes = {"/media.m3u8": (200, {}, (MEDIA + "#EXT-X-ENDLIST\n").encode())}
-        port, hits = self._start_server(routes)
+        port, hits = start_route_server(self, routes)
         url = f"http://93.184.216.34:{port}/media.m3u8"
-        with self._patch_loopback_connect(port):
+        with patch_loopback_connect(port):
             res = probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",))
         self.assertEqual(res, {
             "live": False,
@@ -899,13 +754,13 @@ class ProbeHlsTest(unittest.TestCase):
             "1080.m3u8\n"
         ).encode()
         routes = {}
-        port, hits = self._start_server(routes)
+        port, hits = start_route_server(self, routes)
         routes["/redir.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
         routes["/v2/master.m3u8"] = (200, {}, master_body)
         routes["/v2/1080.m3u8"] = (200, {}, MEDIA.encode())
 
         url = f"http://93.184.216.34:{port}/redir.m3u8"
-        with self._patch_loopback_connect(port):
+        with patch_loopback_connect(port):
             res = probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",))
         self.assertEqual(res, {
             "live": True,
@@ -927,8 +782,8 @@ class ProbeHlsTest(unittest.TestCase):
             "/outer.m3u8": (200, {}, nested_master),
             "/inner.m3u8": (200, {}, nested_master),
         }
-        port, _hits = self._start_server(routes)
-        with self._patch_loopback_connect(port):
+        port, _hits = start_route_server(self, routes)
+        with patch_loopback_connect(port):
             for path in ("/html.m3u8", "/forbidden.m3u8", "/outer.m3u8"):
                 with self.subTest(path=path):
                     res = probe_hls(
@@ -946,8 +801,8 @@ class ProbeHlsTest(unittest.TestCase):
             "http://127.0.0.1:8080/internal.m3u8\n"
         ).encode()
         routes = {"/evil.m3u8": (200, {}, evil_master)}
-        port, _hits = self._start_server(routes)
-        with self._patch_loopback_connect(port):
+        port, _hits = start_route_server(self, routes)
+        with patch_loopback_connect(port):
             with self.assertRaises(ValueError) as cm:
                 probe_hls(
                     f"http://93.184.216.34:{port}/evil.m3u8",
@@ -966,7 +821,7 @@ class ProbeHlsTest(unittest.TestCase):
             "http://unresolvable.invalid/v.m3u8\n"
         ).encode()
         routes = {"/m.m3u8": (200, {}, master)}
-        port, hits = self._start_server(routes)
+        port, hits = start_route_server(self, routes)
         real_getaddrinfo = socket.getaddrinfo
 
         def fake_getaddrinfo(host, *args, **kwargs):
@@ -974,7 +829,7 @@ class ProbeHlsTest(unittest.TestCase):
                 raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
             return real_getaddrinfo(host, *args, **kwargs)
 
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
             res = probe_hls(f"http://93.184.216.34:{port}/m.m3u8", {}, None, pinned_addrs=("93.184.216.34",))
         self.assertIsNone(res)

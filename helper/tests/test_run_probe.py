@@ -1,4 +1,3 @@
-import contextlib
 import http.server
 import json
 import os
@@ -14,6 +13,7 @@ from unittest import mock
 from bvd.hls import fetch_text as real_fetch_text
 from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
+from tests._http_harness import patch_loopback_connect, start_http_server, start_route_server
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 _REAL_GETADDRINFO = socket.getaddrinfo
@@ -427,19 +427,7 @@ class RunProbeTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-
-        real_create_connection = socket.create_connection
-
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
+        port = start_http_server(self, OkHandler)
 
         # Direct HLS probe: req["url"] == selected playlist URL -> 1 DNS lookup total.
         direct_lookups = []
@@ -455,7 +443,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_direct), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             patch_loopback_connect(port):
             reply = run_probe(direct_req, self.work, FAKE)
 
         self.assertTrue(reply["ok"])
@@ -481,7 +469,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=(child_info, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_child), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             patch_loopback_connect(port):
             reply = run_probe(child_req, self.work, FAKE)
 
         self.assertTrue(reply["ok"])
@@ -516,14 +504,6 @@ class RunProbeTest(unittest.TestCase):
         self.addCleanup(release.set)
         self.addCleanup(srv.close)
 
-        from bvd import netguard as netguard_mod
-        real_create_nonblocking = netguard_mod._create_nonblocking_socket
-
-        def fake_create_nonblocking(addr, target_port, source_address=None):
-            if (addr, target_port) == ("93.184.216.34", port):
-                return real_create_nonblocking("127.0.0.1", port, source_address)
-            return real_create_nonblocking(addr, target_port, source_address)
-
         cancel = threading.Event()
         result = {}
         stream_req = req(kind="stream", streamKind="hls", extractor=None,
@@ -540,7 +520,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns_stalled), \
-             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
+             patch_loopback_connect(port):
             t = threading.Thread(target=worker)
             t.start()
             self.assertTrue(accepted.wait(timeout=2.0), "server did not accept HLS connection")
@@ -693,59 +673,9 @@ class HlsFastPathProbeTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _start_server(self, routes: dict[str, tuple[int, dict[str, str], bytes]]):
-        hits: list[str] = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                hits.append(self.path)
-                status, headers, body = routes.get(self.path, (404, {}, b"not found"))
-                self.send_response(status)
-                for k, v in headers.items():
-                    self.send_header(k, v)
-                self.end_headers()
-                if body:
-                    self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-        return port, hits
-
-    def _patch_loopback_connect(self, port: int):
-        real_create_connection = socket.create_connection
-
-        def fake_create_connection(address, *args, **kwargs):
-            if address in (("93.184.216.34", port), ("93.184.216.35", port)):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
-        import bvd.netguard as _netguard
-
-        real_create_nonblocking = _netguard._create_nonblocking_socket
-
-        def fake_create_nonblocking(addr, target_port, source_address=None):
-            # Racing and cancellable connects dial with non-blocking sockets instead.
-            if (addr, target_port) in (("93.184.216.34", port), ("93.184.216.35", port)):
-                return real_create_nonblocking("127.0.0.1", target_port, source_address)
-            return real_create_nonblocking(addr, target_port, source_address)
-
-        stack = contextlib.ExitStack()
-        stack.enter_context(
-            mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection))
-        stack.enter_context(
-            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking))
-        return stack
-
     def test_direct_media_hls_probe_single_request_zero_subprocesses_and_no_proxy(self):
         vod = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:4.5,\nb.ts\n#EXT-X-ENDLIST\n"
-        port, hits = self._start_server({"/stream.m3u8": (200, {}, vod.encode())})
+        port, hits = start_route_server(self, {"/stream.m3u8": (200, {}, vod.encode())})
         url = f"http://93.184.216.34:{port}/stream.m3u8"
         stream_req = req(
             kind="stream",
@@ -757,7 +687,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             cookies=[],
         )
 
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             reply = run_probe(stream_req, self.work, FAKE)
@@ -790,7 +720,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             "1080.m3u8\n"
         ).encode()
         routes = {}
-        port, hits = self._start_server(routes)
+        port, hits = start_route_server(self, routes)
         routes["/entry.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/cdn/master.m3u8"}, b"")
         routes["/cdn/master.m3u8"] = (200, {}, master)
         routes["/cdn/1080.m3u8"] = (200, {}, LIVE_PLAYLIST.encode())
@@ -805,7 +735,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             cookies=[],
         )
 
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             reply = run_probe(stream_req, self.work, FAKE)
@@ -837,7 +767,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             "/not-hls.m3u8": (200, {}, b"<html>not hls</html>"),
             "/blocked.m3u8": (403, {}, b"forbidden"),
         }
-        port, _hits = self._start_server(routes)
+        port, _hits = start_route_server(self, routes)
         for path in ("/not-hls.m3u8", "/blocked.m3u8"):
             with self.subTest(path=path):
                 if self.log.exists():
@@ -855,7 +785,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
                         return _REAL_GETADDRINFO(host, p, *args, **kwargs)
                     return [(2, 1, 6, "", ("93.184.216.34", p))]
 
-                with self._patch_loopback_connect(port), \
+                with patch_loopback_connect(port), \
                      mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns), \
                      mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests")), \
                      mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "probe-ok", "FAKE_YTDLP_LOG": str(self.log)}):
@@ -870,7 +800,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
             "http://127.0.0.1:8080/secret.m3u8\n"
         ).encode()
-        port, _hits = self._start_server({"/evil.m3u8": (200, {}, evil_master)})
+        port, _hits = start_route_server(self, {"/evil.m3u8": (200, {}, evil_master)})
         stream_req = req(
             kind="stream",
             streamKind="hls",
@@ -878,7 +808,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             url=f"http://93.184.216.34:{port}/evil.m3u8",
             cookies=[],
         )
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             reply = run_probe(stream_req, self.work, FAKE)
@@ -926,7 +856,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
         def worker():
             result["reply"] = run_probe(stream_req, self.work, FAKE, timeout=30, cancel_event=cancel)
 
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             t = threading.Thread(target=worker)
@@ -1000,7 +930,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
         def worker():
             result["reply"] = run_probe(stream_req, self.work, FAKE, timeout=30, cancel_event=cancel)
 
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             t = threading.Thread(target=worker)
@@ -1017,7 +947,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
         self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
 
     def test_in_process_direct_hls_probe_reuses_single_dns_lookup(self):
-        port, hits = self._start_server({"/live.m3u8": (200, {}, LIVE_PLAYLIST.encode())})
+        port, hits = start_route_server(self, {"/live.m3u8": (200, {}, LIVE_PLAYLIST.encode())})
         lookups: list[str] = []
 
         def fake_getaddrinfo(host, p, *args, **kwargs):
@@ -1033,7 +963,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             url=f"http://stream.example:{port}/live.m3u8",
             cookies=[],
         )
-        with self._patch_loopback_connect(port), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):

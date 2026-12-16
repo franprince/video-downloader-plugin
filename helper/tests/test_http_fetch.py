@@ -20,6 +20,7 @@ from bvd.http_fetch import (
     build_pinned_opener,
 )
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache, connect_pinned
+from tests._http_harness import patch_loopback_connect, start_http_server
 
 
 class PinnedTransportTest(unittest.TestCase):
@@ -261,14 +262,8 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), RedirectAndOkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        port = start_http_server(self, RedirectAndOkHandler)
 
-        real_create_connection = socket.create_connection
         real_getaddrinfo = socket.getaddrinfo
         wrapped_hostnames = []
 
@@ -284,11 +279,6 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
 
         fake_ctx = FakeSSLContext()
 
-        def fake_create_connection(address, *args, **kwargs):
-            if address in (("93.184.216.34", port), ("93.184.216.35", port)):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
         def fake_getaddrinfo(host, p, *args, **kwargs):
             if host == "public.example":
                 return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
@@ -299,7 +289,7 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
         opener = build_pinned_opener()
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
+             patch_loopback_connect(port), \
              mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=fake_ctx) as create_ctx:
             # 1. HTTPS redirect hop (public.example -> cdn.example): 2 HTTPS connections.
@@ -332,14 +322,8 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        port = start_http_server(self, OkHandler)
 
-        real_create_connection = socket.create_connection
         wrapped_hostnames = []
 
         class CustomSSLContext:
@@ -349,17 +333,12 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
 
         custom_ctx = CustomSSLContext()
 
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
-
         opener = urllib.request.OpenerDirector()
         opener.add_handler(_PinnedHTTPSHandler(context=custom_ctx))
         req = urllib.request.Request(f"https://cdn.example:{port}/media.m3u8")
         req._bvd_pinned_addrs = ("93.184.216.34",)
 
-        with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
+        with patch_loopback_connect(port), \
              mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", side_effect=AssertionError("shared context should not be created")):
             with opener.open(req, timeout=5) as resp:
