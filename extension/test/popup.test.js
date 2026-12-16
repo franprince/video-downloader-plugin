@@ -848,6 +848,100 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   assert.equal(doc.activeElement, empty);
 });
 
+test("restoreFocusAfterRender follows retried download by itemKey instead of jumping to an unrelated card", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  // Render an unrelated finished download alongside a failed download.
+  emitState({
+    downloads: [
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+      makeDownload("dl-err", { itemKey: "item-target", state: "error", error: "Network error" }),
+    ],
+    items: [makeItem("item-target")],
+  });
+
+  const cardsBefore = getCards(list);
+  const failedCard = cardsBefore.find((c) => c.querySelector(".error"));
+  const retryBtn = Array.from(failedCard.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  // Atomic retry replaces dl-err with a new active download sharing itemKey "item-target".
+  emitState({
+    downloads: [
+      makeDownload("dl-retry", { itemKey: "item-target", state: "downloading", percent: 0 }),
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+    ],
+    items: [makeItem("item-target")],
+  });
+
+  const cardsAfter = getCards(list);
+  // Active downloads section is first, so cardsAfter[0] is the retried active download.
+  const cancelBtn = cardsAfter[0].querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(doc.activeElement, cancelBtn);
+});
+
+test("restoreFocusAfterRender falls back to nearest card on retry when failed download has null itemKey", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+      makeDownload("dl-err-null", { itemKey: null, state: "error", error: "Network error" }),
+    ],
+    items: [],
+  });
+
+  const cardsBefore = getCards(list);
+  const retryBtn = Array.from(cardsBefore[1].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  emitState({
+    downloads: [
+      makeDownload("dl-retry-null", { itemKey: null, state: "downloading", percent: 0 }),
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+    ],
+    items: [],
+  });
+
+  // Falls back to card at index 1 (dl-done's primary/reveal button) since itemKey is null.
+  const cardsAfter = getCards(list);
+  const revealBtn = cardsAfter[1].querySelector("button.primary");
+  assert.ok(revealBtn);
+  assert.equal(doc.activeElement, revealBtn);
+});
+
+test("atomic retry of sole failed download keeps focus on retried card without empty-state announcement", async () => {
+  const { doc, list, empty, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("dl-only-err", { itemKey: "item-only", state: "error", error: "HTTP 500" }),
+    ],
+    items: [],
+  });
+
+  const retryBtn = Array.from(getCards(list)[0].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  emitState({
+    downloads: [
+      makeDownload("dl-only-retry", { itemKey: "item-only", state: "downloading", percent: 0 }),
+    ],
+    items: [],
+  });
+  await Promise.resolve();
+
+  assert.equal(empty.hidden, true);
+  assert.equal(list.hidden, false);
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+  assert.equal(livePolite.textContent.includes("Waiting for media"), false);
+});
+
 test("progress delta messages patch bar, fill, pct, and speed in place with zero DOM rebuilds", async () => {
   const { list, counts, resetCounts, emitState, emitProgress } = await mountPopup();
 

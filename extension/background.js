@@ -234,12 +234,11 @@ function retry(downloadId) {
   const old = downloads.get(downloadId);
   if (!old) return;
   const request = { ...old.request, downloadId: crypto.randomUUID() };
-  downloads.dismiss(downloadId);
   const item = {
     key: old.itemKey, title: old.title, thumbnail: old.thumbnail,
     info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
   };
-  downloads.create({ item, tabId: old.tabId, height: old.height, request });
+  downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
   launch(request, old.tabId);
 }
 

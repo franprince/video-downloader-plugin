@@ -645,7 +645,7 @@ function captureFocusContext() {
                 activeId: active.id || null,
                 key,
                 index: cardIndex,
-                itemKey: key.startsWith("item:") ? key.slice(5) : null,
+                itemKey: entry.itemKey ?? null,
               };
             }
           }
@@ -862,6 +862,7 @@ function render(state) {
       } else {
         view.patch?.(entry);
       }
+      entry.itemKey = view.itemKey ?? null;
       const currentAtIndex = cardList.children[rowIndex];
       if (currentAtIndex !== entry.element) {
         if (currentAtIndex) cardList.insertBefore(entry.element, currentAtIndex);
