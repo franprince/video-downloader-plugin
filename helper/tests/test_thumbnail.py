@@ -1,7 +1,13 @@
 import base64
 import http.server
+import os
+import pathlib
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -408,14 +414,113 @@ class FetchThumbnailTest(unittest.TestCase):
         self.assertEqual(wrapped_hostnames, ["public.example"] * 4)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ThumbnailUserAgentTest(unittest.TestCase):
     def test_opener_sends_a_browser_user_agent(self):
         from bvd import thumbnail
-        agents = [value for name, value in thumbnail._THUMBNAIL_OPENER.addheaders if name.lower() == "user-agent"]
+        agents = [value for name, value in thumbnail._get_thumbnail_opener().addheaders if name.lower() == "user-agent"]
         self.assertEqual(len(agents), 1)
         self.assertTrue(agents[0].startswith("Mozilla/"))
         self.assertNotIn("Python-urllib", agents[0])
+
+    def test_user_agent_uses_yt_dlp_header_and_falls_back_on_errors(self):
+        from bvd import thumbnail
+
+        fake_yt_dlp = types.ModuleType("yt_dlp")
+        fake_utils = types.ModuleType("yt_dlp.utils")
+        fake_networking = types.ModuleType("yt_dlp.utils.networking")
+        fake_networking.std_headers = {"User-Agent": "Mozilla/5.0 TestAgent"}
+        fake_modules = {
+            "yt_dlp": fake_yt_dlp,
+            "yt_dlp.utils": fake_utils,
+            "yt_dlp.utils.networking": fake_networking,
+        }
+        with mock.patch.dict(sys.modules, fake_modules):
+            self.assertEqual(thumbnail._user_agent(), "Mozilla/5.0 TestAgent")
+
+        fake_networking_missing_key = types.ModuleType("yt_dlp.utils.networking")
+        fake_networking_missing_key.std_headers = {}
+        with mock.patch.dict(sys.modules, {**fake_modules, "yt_dlp.utils.networking": fake_networking_missing_key}):
+            self.assertEqual(thumbnail._user_agent(), "Mozilla/5.0")
+
+        with mock.patch.dict(sys.modules, {"yt_dlp": None, "yt_dlp.utils": None, "yt_dlp.utils.networking": None}):
+            self.assertEqual(thumbnail._user_agent(), "Mozilla/5.0")
+
+    def test_importing_host_does_not_eagerly_import_yt_dlp(self):
+        helper_dir = str(pathlib.Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as stub_dir:
+            pkg_dir = pathlib.Path(stub_dir) / "yt_dlp"
+            (pkg_dir / "utils").mkdir(parents=True)
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "utils" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "utils" / "networking.py").write_text(
+                'std_headers = {"User-Agent": "Mozilla/5.0 Stub"}\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = os.pathsep.join([helper_dir, stub_dir])
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys, bvd.host, bvd.thumbnail; "
+                        "loaded = [m for m in sys.modules if m == 'yt_dlp' or m.startswith('yt_dlp.')]; "
+                        "assert loaded == [], f'unexpected yt_dlp imports: {loaded}'; "
+                        "assert bvd.thumbnail._THUMBNAIL_OPENER is None"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_get_thumbnail_opener_is_thread_safe_and_builds_once(self):
+        from bvd import thumbnail
+
+        worker_count = 8
+        barrier = threading.Barrier(worker_count)
+        results: list[object] = []
+        results_lock = threading.Lock()
+        real_build = thumbnail._build_thumbnail_opener
+
+        def slow_build():
+            return real_build()
+
+        with mock.patch.object(thumbnail, "_THUMBNAIL_OPENER", None), \
+             mock.patch.object(thumbnail, "_build_thumbnail_opener", side_effect=slow_build) as build_mock:
+            def worker():
+                barrier.wait(timeout=5.0)
+                opener = thumbnail._get_thumbnail_opener()
+                with results_lock:
+                    results.append(opener)
+
+            threads = [threading.Thread(target=worker) for _ in range(worker_count)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        self.assertEqual(build_mock.call_count, 1)
+        self.assertEqual(len(results), worker_count)
+        self.assertEqual(len({id(r) for r in results}), 1)
+
+    def test_get_thumbnail_opener_retries_after_build_failure(self):
+        from bvd import thumbnail
+
+        real_opener = thumbnail._build_thumbnail_opener()
+        with mock.patch.object(thumbnail, "_THUMBNAIL_OPENER", None), \
+             mock.patch.object(
+                 thumbnail,
+                 "_build_thumbnail_opener",
+                 side_effect=[RuntimeError("transient failure"), real_opener],
+             ) as build_mock:
+            with self.assertRaises(RuntimeError):
+                thumbnail._get_thumbnail_opener()
+            self.assertIsNone(thumbnail._THUMBNAIL_OPENER)
+            self.assertIs(thumbnail._get_thumbnail_opener(), real_opener)
+            self.assertEqual(build_mock.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
