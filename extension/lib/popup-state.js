@@ -199,7 +199,10 @@ export function handleFetchThumbnailRequest({
   }
 
   let promise = cache?.get(url);
-  if (!promise) {
+  if (promise) {
+    cache.delete(url);
+    cache.set(url, promise);
+  } else {
     promise = Promise.resolve()
       .then(() => helper.request("fetch_thumbnail", { url }))
       .then((res) => safeThumbnailDataUrl(res?.dataUrl))
