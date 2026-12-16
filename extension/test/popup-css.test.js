@@ -138,3 +138,14 @@ test(".section-action meets 24px minimum target height", () => {
   const block = extractBlock(css, /(?:^|\n)\s*\.section-action\s*\{/);
   assert.ok(parsePx(block, "min-height") >= 24);
 });
+
+test(".danger and .secondary hover styles are scoped with :not(:disabled)", () => {
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.danger:hover\s*\{/);
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.secondary:hover\b/);
+
+  const dangerHover = extractBlock(css, /(?:^|\n)\s*\.danger:not\(:disabled\):hover\s*\{/);
+  assert.match(dangerHover, /\bbackground\s*:\s*var\(--danger-hover\)/i);
+
+  const secondaryHover = extractBlock(css, /(?:^|\n)\s*\.secondary:not\(:disabled\):hover,\s*\n\s*\.error-toggle:not\(:disabled\):hover\s*\{/);
+  assert.match(secondaryHover, /\bbackground\s*:/i);
+});

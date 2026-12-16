@@ -49,7 +49,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
 
   function open(key, { focusIndex = null } = {}) {
     const entry = menus.get(key);
-    if (!entry) return;
+    if (!entry || entry.caret.getAttribute("disabled") !== null) return;
     if (openKey !== null && openKey !== key) close();
     openKey = key;
     applyState(key);

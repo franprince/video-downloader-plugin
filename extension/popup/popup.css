@@ -211,11 +211,11 @@ button:focus-visible {
 .primary { background: var(--accent); }
 .primary:not(:disabled):hover { background: var(--accent-hover); }
 .danger { background: var(--danger); }
-.danger:hover { background: var(--danger-hover); }
+.danger:not(:disabled):hover { background: var(--danger-hover); }
 .secondary,
 .error-toggle { background: var(--tag); }
-.secondary:hover,
-.error-toggle:hover { background: #55575e; }
+.secondary:not(:disabled):hover,
+.error-toggle:not(:disabled):hover { background: #55575e; }
 .error-toggle[hidden] { display: none; }
 
 .split { display: flex; gap: 4px; margin-left: auto; }

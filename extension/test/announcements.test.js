@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CONNECTING_MESSAGE,
   DRM_MESSAGE,
   EMPTY_MESSAGE,
   LIVE_MESSAGE,
@@ -87,7 +88,7 @@ test("announces helper deps error assertively on initial open", () => {
   ]);
 });
 
-test("deduplicates unchanged helper errors and re-announces on reconnect failure", () => {
+test("deduplicates unchanged helper errors and announces connecting politely on reconnect attempts", () => {
   const missing = makeState({
     helper: {
       status: "missing",
@@ -98,25 +99,38 @@ test("deduplicates unchanged helper errors and re-announces on reconnect failure
   const connecting = makeState({
     helper: { status: "connecting", message: null, fix: null },
   });
+  const ok = makeState({ helper: OK_HELPER });
 
   // Same missing state on next render: silent
   assert.deepEqual(diffAnnouncements(missing, missing), []);
 
-  // Reconnecting: silent
-  assert.deepEqual(diffAnnouncements(missing, connecting), []);
+  // Reconnecting: polite status update, deduplicated on repeat
+  assert.deepEqual(diffAnnouncements(missing, connecting), [
+    { politeness: "polite", text: CONNECTING_MESSAGE },
+  ]);
+  assert.deepEqual(diffAnnouncements(connecting, connecting), []);
 
-  // Disconnects again after reconnect attempt: announces again
+  // Disconnects again after reconnect attempt: announces error assertively again
   const retryEvents = diffAnnouncements(connecting, missing);
   assert.equal(retryEvents.length, 1);
   assert.equal(retryEvents[0].politeness, "assertive");
   assert.match(retryEvents[0].text, /The helper isn't installed or didn't start/);
+
+  // Recovery from connecting or missing back to ok emits no helper error alert
+  assert.deepEqual(diffAnnouncements(connecting, ok), []);
+  assert.deepEqual(diffAnnouncements(missing, ok), []);
+
+  // Dropping from ok to connecting emits a polite update
+  assert.deepEqual(diffAnnouncements(ok, connecting), [
+    { politeness: "polite", text: CONNECTING_MESSAGE },
+  ]);
 });
 
-test("initial open with ok or connecting helper emits no announcements", () => {
+test("initial open with ok emits nothing and with connecting emits a polite status update only", () => {
   assert.deepEqual(diffAnnouncements(null, makeState()), []);
   assert.deepEqual(
     diffAnnouncements(null, makeState({ helper: { status: "connecting", message: null, fix: null } })),
-    [],
+    [{ politeness: "polite", text: CONNECTING_MESSAGE }],
   );
 });
 
@@ -290,7 +304,9 @@ test("suppresses Waiting for media… announcement when helper banner is active"
     items: [],
     downloads: [],
   });
-  assert.deepEqual(diffAnnouncements(nonEmpty, emptyConnecting), []);
+  assert.deepEqual(diffAnnouncements(nonEmpty, emptyConnecting), [
+    { politeness: "polite", text: CONNECTING_MESSAGE },
+  ]);
 });
 
 test("empty-state transition handles items-only, items+downloads, and hidden-item states consistently", () => {

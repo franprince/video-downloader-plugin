@@ -1,6 +1,7 @@
 // Popup: renders the service worker's state and sends user actions back to it.
 
 import {
+  CONNECTING_MESSAGE,
   DRM_MESSAGE,
   LIVE_MESSAGE,
   createLiveAnnouncer,
@@ -142,7 +143,7 @@ function syncErrorOverflow(key, entry) {
   applyErrorExpandedState(refs, false);
 }
 
-function buildErrorActions({ key, idPrefix, titleId, message, onRetry }) {
+function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperReady = true, helperDisabledTitle = null }) {
   const expanded = expandedErrors.has(key);
   const errorId = `${idPrefix}-error`;
   const errorEl = errorText(message, {
@@ -161,7 +162,14 @@ function buildErrorActions({ key, idPrefix, titleId, message, onRetry }) {
     },
   );
   toggleBtn.hidden = !expanded;
-  const retryBtn = scopedButton("Retry", "secondary", onRetry, `${idPrefix}-retry`, titleId);
+  const retryBtn = scopedButton(
+    "Retry",
+    "secondary",
+    helperReady ? onRetry : null,
+    `${idPrefix}-retry`,
+    titleId,
+    helperReady ? {} : { disabled: true, title: helperDisabledTitle },
+  );
   return {
     actions: [errorEl, el("div", { className: "error-actions" }, toggleBtn, retryBtn)],
     actionsClass: expanded ? "actions has-error-details" : "actions",
@@ -210,12 +218,15 @@ function progressBar({ label, percent, indeterminate = false }) {
 
 const drmErrorResult = () => ({ actions: [errorText(DRM_MESSAGE)], refs: {} });
 
-function buildItemActions(item, { key, title, idPrefix, titleId }) {
+function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = true, helperDisabledTitle = null }) {
   if (item.status === "probing") {
     return {
       actions: [
         el("span", { className: "muted" }, "Checking…"),
-        el("span", { className: "split" }, scopedButton("Download", "primary", null, `${idPrefix}-download`, titleId, { disabled: true })),
+        el("span", { className: "split" }, scopedButton("Download", "primary", null, `${idPrefix}-download`, titleId, {
+          disabled: true,
+          title: helperReady ? null : helperDisabledTitle,
+        })),
       ],
       refs: {},
     };
@@ -228,6 +239,8 @@ function buildItemActions(item, { key, title, idPrefix, titleId }) {
       titleId,
       message: item.error,
       onRetry: () => send({ type: "reprobe", tabId, key: item.key }),
+      helperReady,
+      helperDisabledTitle,
     });
   }
   const info = item.info;
@@ -249,16 +262,31 @@ function buildItemActions(item, { key, title, idPrefix, titleId }) {
   let caret = null;
   let menu = null;
   if (heights.length > 1) {
-    caret = button("▾", "primary caret", null, { title: "Other qualities", "aria-label": qualitiesLabel });
+    caret = button("▾", "primary caret", null, {
+      title: helperReady ? "Other qualities" : helperDisabledTitle,
+      "aria-label": qualitiesLabel,
+      disabled: !helperReady,
+    });
     menu = el("div", { className: "menu", role: "menu", hidden: true },
-      heights.map((h) => button(qualityLabel(h), "", () => download(h), { role: "menuitem", tabindex: "-1" })));
+      heights.map((h) => button(qualityLabel(h), "", helperReady ? () => download(h) : null, {
+        role: "menuitem",
+        tabindex: "-1",
+        disabled: !helperReady,
+      })));
   }
 
   return {
     actions: [
       el("span", { className: "quality" }, qualityLabel(heights[0] ?? null)),
       el("span", { className: "split" },
-        scopedButton("Download", "primary", () => download(null), `${idPrefix}-download`, titleId),
+        scopedButton(
+          "Download",
+          "primary",
+          helperReady ? () => download(null) : null,
+          `${idPrefix}-download`,
+          titleId,
+          helperReady ? {} : { disabled: true, title: helperDisabledTitle },
+        ),
         caret),
       menu,
     ],
@@ -273,8 +301,15 @@ function itemActions(item, ctx) {
   return result;
 }
 
-function downloadActions(d, { key, idPrefix, titleId }) {
-  const cancel = scopedButton("Cancel", "danger", () => send({ type: "cancel", downloadId: d.downloadId }), `${idPrefix}-cancel`, titleId);
+function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null }) {
+  const cancel = scopedButton(
+    "Cancel",
+    "danger",
+    helperReady ? () => send({ type: "cancel", downloadId: d.downloadId }) : null,
+    `${idPrefix}-cancel`,
+    titleId,
+    helperReady ? {} : { disabled: true, title: helperDisabledTitle },
+  );
   const labelTarget = progressLabelTarget(d);
   switch (d.state) {
     case "downloading": {
@@ -299,13 +334,15 @@ function downloadActions(d, { key, idPrefix, titleId }) {
       const showBtn = scopedButton(
         "Show in folder",
         "primary reveal",
-        () => {
-          if (revealErrors.delete(d.downloadId) && prevState) render(prevState);
-          send({ type: "reveal", downloadId: d.downloadId, path: d.path });
-        },
+        helperReady
+          ? () => {
+              if (revealErrors.delete(d.downloadId) && prevState) render(prevState);
+              send({ type: "reveal", downloadId: d.downloadId, path: d.path });
+            }
+          : null,
         `${idPrefix}-reveal`,
         titleId,
-        { title: d.path },
+        helperReady ? { title: d.path } : { disabled: true, title: helperDisabledTitle },
       );
       return {
         actions: [
@@ -322,6 +359,8 @@ function downloadActions(d, { key, idPrefix, titleId }) {
         titleId,
         message: d.error,
         onRetry: () => send({ type: "retry", downloadId: d.downloadId }),
+        helperReady,
+        helperDisabledTitle,
       });
   }
 }
@@ -369,7 +408,7 @@ function sameItemInfo(a, b) {
   );
 }
 
-function snapshotDownload(d, revealError) {
+function snapshotDownload(d, revealError, helperReady, helperDisabledTitle) {
   return {
     kind: "download",
     state: d.state,
@@ -379,10 +418,12 @@ function snapshotDownload(d, revealError) {
     thumbnail: d.thumbnail,
     requestUrl: d.request?.url,
     revealError,
+    helperReady,
+    helperDisabledTitle,
   };
 }
 
-function matchesDownloadSnapshot(snapshot, d, revealError) {
+function matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDisabledTitle) {
   return (
     snapshot?.kind === "download" &&
     snapshot.state === d.state &&
@@ -391,11 +432,13 @@ function matchesDownloadSnapshot(snapshot, d, revealError) {
     snapshot.title === d.title &&
     snapshot.thumbnail === d.thumbnail &&
     snapshot.requestUrl === d.request?.url &&
-    snapshot.revealError === revealError
+    snapshot.revealError === revealError &&
+    snapshot.helperReady === helperReady &&
+    snapshot.helperDisabledTitle === helperDisabledTitle
   );
 }
 
-function snapshotItem(item) {
+function snapshotItem(item, helperReady, helperDisabledTitle) {
   const info = item.info;
   return {
     kind: "item",
@@ -404,6 +447,8 @@ function snapshotItem(item) {
     thumbnail: item.thumbnail,
     error: item.error,
     drm: item.drm,
+    helperReady,
+    helperDisabledTitle,
     info: info
       ? {
           duration: info.duration,
@@ -415,7 +460,7 @@ function snapshotItem(item) {
   };
 }
 
-function matchesItemSnapshot(snapshot, item) {
+function matchesItemSnapshot(snapshot, item, helperReady, helperDisabledTitle) {
   return (
     snapshot?.kind === "item" &&
     snapshot.status === item.status &&
@@ -423,11 +468,13 @@ function matchesItemSnapshot(snapshot, item) {
     snapshot.thumbnail === item.thumbnail &&
     snapshot.error === item.error &&
     snapshot.drm === item.drm &&
+    snapshot.helperReady === helperReady &&
+    snapshot.helperDisabledTitle === helperDisabledTitle &&
     sameItemInfo(snapshot.info, item.info)
   );
 }
 
-function rowView(row) {
+function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
   if (row.rowKind === "download") {
     const d = row.download;
     const key = `download:${d.downloadId}`;
@@ -437,13 +484,19 @@ function rowView(row) {
     return {
       key,
       itemKey: d.itemKey ?? null,
-      matches: (snapshot) => matchesDownloadSnapshot(snapshot, d, revealError),
+      matches: (snapshot) => matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDisabledTitle),
       build: () => {
         const idPrefix = rowIdPrefix(key);
         const titleId = `${idPrefix}-title`;
         const title = d.title || "";
         const finished = d.state === "done" || d.state === "error";
-        const { actions, actionsClass, refs } = downloadActions(d, { key, idPrefix, titleId });
+        const { actions, actionsClass, refs } = downloadActions(d, {
+          key,
+          idPrefix,
+          titleId,
+          helperReady,
+          helperDisabledTitle,
+        });
         const element = card({
           titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
           actions,
@@ -452,7 +505,7 @@ function rowView(row) {
         });
         if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
         return {
-          snapshot: snapshotDownload(d, revealError),
+          snapshot: snapshotDownload(d, revealError, helperReady, helperDisabledTitle),
           element,
           refs,
           overflowChecked: false,
@@ -472,18 +525,25 @@ function rowView(row) {
   return {
     key,
     itemKey: item.key,
-    matches: (snapshot) => matchesItemSnapshot(snapshot, item),
+    matches: (snapshot) => matchesItemSnapshot(snapshot, item, helperReady, helperDisabledTitle),
     build: () => {
       const idPrefix = rowIdPrefix(key);
       const titleId = `${idPrefix}-title`;
       const title = item.title || item.url;
-      const { actions, actionsClass, refs } = itemActions(item, { key, title, idPrefix, titleId });
+      const { actions, actionsClass, refs } = itemActions(item, {
+        key,
+        title,
+        idPrefix,
+        titleId,
+        helperReady,
+        helperDisabledTitle,
+      });
       const element = card({
         titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
         title, actions, actionsClass,
       });
       if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
-      return { snapshot: snapshotItem(item), element, refs, overflowChecked: false };
+      return { snapshot: snapshotItem(item, helperReady, helperDisabledTitle), element, refs, overflowChecked: false };
     },
   };
 }
@@ -513,7 +573,11 @@ function isCardElement(node) {
 }
 
 function isFocusableButton(btn) {
-  return Boolean(btn && !btn.hidden && btn.getAttribute("disabled") === null);
+  if (!btn || btn.hidden || btn.getAttribute("disabled") !== null) return false;
+  for (let node = btn.parentNode; node && node !== list; node = node.parentNode) {
+    if (node.hidden) return false;
+  }
+  return true;
 }
 
 function findPrimaryControl(cardEl) {
@@ -567,7 +631,7 @@ function restoreFocusAfterRender(focusCtx, views) {
   if (focusCtx.activeId && focusCtx.key) {
     const cardEl = rendered.get(focusCtx.key)?.element;
     const sameControl = cardEl
-      ? cardEl.querySelectorAll("button").find((btn) => btn.id === focusCtx.activeId)
+      ? Array.from(cardEl.querySelectorAll("button")).find((btn) => btn.id === focusCtx.activeId)
       : null;
     if (isFocusableButton(sameControl)) {
       sameControl.focus();
@@ -622,7 +686,7 @@ function renderBanner(helper) {
   }
   if (isConnecting) {
     banner.className = "banner connecting";
-    banner.querySelector(".banner-message").textContent = "Connecting to helper…";
+    banner.querySelector(".banner-message").textContent = CONNECTING_MESSAGE;
     if (fixEl) fixEl.hidden = true;
     if (actionsEl) actionsEl.hidden = true;
     const codeEl = banner.querySelector("code");
@@ -663,9 +727,14 @@ function syncAllErrorOverflows() {
 function render(state) {
   const bannerVisible = renderBanner(state.helper);
   const focusCtx = captureFocusContext();
+  const helperReady = state.helper?.status === "ok";
+  const helperDisabledTitle = helperReady
+    ? null
+    : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable");
+  if (!helperReady) menuController.close();
   const views = buildSections(state.items, state.downloads).flatMap((section) => [
     sectionHeaderView(section),
-    ...section.rows.map(rowView),
+    ...section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle })),
   ]);
   const keep = new Set(views.map((v) => v.key));
   for (const [key, { element }] of rendered) {

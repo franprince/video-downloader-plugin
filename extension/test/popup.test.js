@@ -1142,7 +1142,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
 });
 
-test("popup.html defines header h1, single main landmark containing banner/list/empty, and alert banner", () => {
+test("popup.html defines header h1, single main landmark containing banner/list/empty, and non-live region banner", () => {
   const html = readFileSync(new URL("../popup/popup.html", import.meta.url), "utf8");
 
   const h1Matches = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) || [];
@@ -1161,8 +1161,10 @@ test("popup.html defines header h1, single main landmark containing banner/list/
 
   const bannerTag = mainBody.match(/<section\b[^>]*id="banner"[^>]*>/i);
   assert.ok(bannerTag);
-  assert.match(bannerTag[0], /\brole="alert"/);
-  assert.match(bannerTag[0], /\baria-live="assertive"/);
+  assert.match(bannerTag[0], /\brole="region"/);
+  assert.match(bannerTag[0], /\baria-label="Helper status"/);
+  assert.doesNotMatch(bannerTag[0], /\brole="alert"/);
+  assert.doesNotMatch(bannerTag[0], /\baria-live=/i);
 });
 
 test("card buttons and quality menus expose contextual accessible names unique per video title", async () => {
@@ -1342,4 +1344,179 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.notEqual(rebuiltCard2, rebuiltCard1);
   assert.equal(rebuiltCard2.querySelector("button.caret"), null);
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
+});
+
+test("helper connecting, missing, deps, and recovery disable/re-enable helper-dependent actions while keeping local controls active", async () => {
+  const { list, sent, copyCommand, reconnect, livePolite, liveAssertive, emitState } = await mountPopup();
+  const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
+
+  const activeDl = makeDownload("d-active", { state: "downloading", percent: 40 });
+  const mergingDl = makeDownload("d-merge", { state: "merging" });
+  const tabItem = makeItem("item-ready");
+  const failedItem = makeItem("item-fail", { status: "failed", error: "HTTP 403", info: null });
+  const doneDl = makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" });
+  const errDl = makeDownload("d-err", { state: "error", error: longError });
+
+  const fixture = {
+    downloads: [activeDl, mergingDl, doneDl, errDl],
+    items: [tabItem, failedItem],
+  };
+
+  function getControls() {
+    const cards = list.children.filter((el) => el.hasClass("card"));
+    const [activeCard, mergingCard, readyCard, failedItemCard, doneCard, errDlCard] = cards;
+    const recentHeader = list.children.filter((el) => el.hasClass("section-header"))[2];
+    return {
+      cancelActive: activeCard.querySelector("button.danger"),
+      cancelMerging: mergingCard.querySelector("button.danger"),
+      downloadBtn: readyCard.querySelector("button.primary"),
+      caretBtn: readyCard.querySelector("button.caret"),
+      retryItemBtn: failedItemCard.querySelector("button.secondary"),
+      showBtn: doneCard.querySelector("button.reveal"),
+      dismissDoneBtn: doneCard.querySelector("button.dismiss"),
+      retryDlBtn: errDlCard.querySelector("button.secondary"),
+      showDetailsBtn: errDlCard.querySelector("button.error-toggle"),
+      dismissErrBtn: errDlCard.querySelector("button.dismiss"),
+      clearFinishedBtn: recentHeader.querySelector(".section-action"),
+    };
+  }
+
+  // 1. connecting -> polite live region only, assertive stays empty, helper-dependent buttons disabled with connecting tooltip
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+    ...fixture,
+  });
+  assert.equal(livePolite.textContent, "Connecting to helper…");
+  assert.equal(liveAssertive.textContent, "");
+
+  let c = getControls();
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    assert.equal(btn.getAttribute("disabled"), "");
+    assert.equal(btn.getAttribute("title"), "Connecting to helper…");
+  }
+  const sentBefore = sent.length;
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    btn.click();
+  }
+  assert.equal(sent.length, sentBefore);
+
+  // Local controls remain enabled
+  assert.equal(c.dismissDoneBtn.getAttribute("disabled"), null);
+  assert.equal(c.dismissErrBtn.getAttribute("disabled"), null);
+  assert.equal(c.showDetailsBtn.getAttribute("disabled"), null);
+  assert.equal(c.clearFinishedBtn.getAttribute("disabled"), null);
+
+  // 2. missing -> assertive live region receives helper error, tooltips update to "Helper unavailable"
+  emitState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (not found).",
+      fix: "./install.sh",
+    },
+    ...fixture,
+  });
+  assert.match(liveAssertive.textContent, /The helper isn't installed or didn't start/);
+
+  c = getControls();
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    assert.equal(btn.getAttribute("disabled"), "");
+    assert.equal(btn.getAttribute("title"), "Helper unavailable");
+  }
+
+  // Local controls work during outage: Show details, Dismiss, Clear finished, Try again, Copy command
+  c.showDetailsBtn.click();
+  assert.equal(c.showDetailsBtn.textContent, "Hide details");
+  c.showDetailsBtn.click();
+  assert.equal(c.showDetailsBtn.textContent, "Show details");
+
+  c.dismissDoneBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "dismiss", downloadId: "d-done" });
+  c.clearFinishedBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "clearFinished" });
+  assert.equal(copyCommand.getAttribute("disabled"), null);
+  assert.equal(reconnect.getAttribute("disabled"), null);
+  reconnect.click();
+  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+
+  // 3. deps -> assertive live region receives deps error, helper-dependent buttons stay disabled
+  emitState({
+    helper: {
+      status: "deps",
+      message: "Missing: yt-dlp",
+      fix: "sudo dnf install yt-dlp",
+    },
+    ...fixture,
+  });
+  assert.equal(liveAssertive.textContent, "Missing: yt-dlp. Install with: sudo dnf install yt-dlp");
+  c = getControls();
+  assert.equal(c.downloadBtn.getAttribute("disabled"), "");
+  assert.equal(c.showBtn.getAttribute("disabled"), "");
+
+  // 4. recovery to ok -> all helper-dependent buttons re-enable and restore normal titles and handlers
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    ...fixture,
+  });
+  c = getControls();
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    assert.equal(btn.getAttribute("disabled"), null);
+  }
+  assert.equal(c.caretBtn.getAttribute("title"), "Other qualities");
+  assert.equal(c.showBtn.getAttribute("title"), "/tmp/done.mp4");
+
+  c.showBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d-done", path: "/tmp/done.mp4" });
+  c.downloadBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "item-ready", height: null });
+});
+
+test("helper disconnect closes open quality menu, disables Download and caret, and restores focus cleanly", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const item = makeItem("multi-1");
+
+  // 1. Only a tab item is present: open quality menu and focus a menuitem.
+  emitState({ helper: { status: "ok" }, items: [item] });
+  const caret = list.children[1].querySelector("button.caret");
+  const menu = list.children[1].querySelector(".menu");
+  caret.click();
+  assert.equal(menu.hidden, false);
+  const firstMenuItem = menu.querySelectorAll('[role="menuitem"]')[0];
+  firstMenuItem.focus();
+  assert.equal(doc.activeElement, firstMenuItem);
+
+  // Helper disconnects -> menu closes, Download and caret disable, focus falls back to #list.
+  emitState({
+    helper: { status: "missing", message: "Helper disconnected.", fix: "./install.sh" },
+    items: [item],
+  });
+  const disabledCard = list.children[1];
+  const disabledDownload = disabledCard.querySelector("button.primary");
+  const disabledCaret = disabledCard.querySelector("button.caret");
+  const closedMenu = disabledCard.querySelector(".menu");
+  assert.equal(disabledDownload.getAttribute("disabled"), "");
+  assert.equal(disabledCaret.getAttribute("disabled"), "");
+  assert.equal(closedMenu.hidden, true);
+  assert.equal(disabledCaret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, list);
+
+  // Clicking disabled caret does not re-open menu.
+  disabledCaret.click();
+  assert.equal(closedMenu.hidden, true);
+
+  // 2. When another card has an enabled local button (e.g. Dismiss), focus moves to that valid control.
+  const doneDl = makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" });
+  emitState({ helper: { status: "ok" }, items: [item], downloads: [doneDl] });
+  const caret2 = list.children[1].querySelector("button.caret");
+  caret2.click();
+  const menuItem2 = list.children[1].querySelectorAll('[role="menuitem"]')[0];
+  menuItem2.focus();
+
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+    items: [item],
+    downloads: [doneDl],
+  });
+  assert.equal(list.children[1].querySelector(".menu").hidden, true);
+  const dismissBtn = list.children[3].querySelector("button.dismiss");
+  assert.equal(doc.activeElement, dismissBtn);
 });
