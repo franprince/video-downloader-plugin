@@ -935,7 +935,18 @@ test("renders grouped section headers, Clear finished action, and restores focus
 });
 
 test("banner handles missing, deps, and connecting statuses exclusively without showing empty state", async () => {
-  const { banner, bannerFix, bannerActions, empty, emitState } = await mountPopup();
+  const { banner, bannerFix, bannerActions, empty, livePolite, liveAssertive, emitState } = await mountPopup();
+
+  // initial connecting stays silent in live regions
+  emitState({ helper: { status: "connecting", message: null, fix: null } });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner connecting");
+  assert.equal(banner.querySelector(".banner-message").textContent, "Connecting to helper…");
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(bannerActions.hidden, true);
+  assert.equal(empty.hidden, true);
+  assert.equal(liveAssertive.textContent, "");
+  assert.equal(livePolite.textContent, "");
 
   // missing
   emitState({
@@ -951,6 +962,10 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(bannerActions.hidden, false);
   assert.equal(banner.querySelector("code").textContent, "./install.sh");
   assert.equal(empty.hidden, true);
+  assert.equal(
+    liveAssertive.textContent,
+    "The helper isn't installed or didn't start (not found). Run ./install.sh in the brave-video-downloader folder.",
+  );
 
   // deps
   emitState({
@@ -966,8 +981,13 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(bannerActions.hidden, false);
   assert.equal(banner.querySelector("code").textContent, "sudo dnf install yt-dlp ffmpeg");
   assert.equal(empty.hidden, true);
+  assert.equal(
+    liveAssertive.textContent,
+    "Missing: yt-dlp, ffmpeg. Install with: sudo dnf install yt-dlp ffmpeg",
+  );
 
-  // connecting
+  // connecting after error does not write to #live-assertive
+  liveAssertive.textContent = "";
   emitState({ helper: { status: "connecting", message: null, fix: null } });
   assert.equal(banner.hidden, false);
   assert.equal(banner.className, "banner connecting");
@@ -975,6 +995,8 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(bannerFix.hidden, true);
   assert.equal(bannerActions.hidden, true);
   assert.equal(empty.hidden, true);
+  assert.equal(liveAssertive.textContent, "");
+  assert.equal(livePolite.textContent, "");
 
   // ok with no rows -> shows empty state and hides banner
   emitState({ helper: { status: "ok", message: null, fix: null } });
@@ -1142,7 +1164,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
 });
 
-test("popup.html defines header h1, single main landmark containing banner/list/empty, and alert banner", () => {
+test("popup.html defines header h1, single main landmark containing banner/list/empty, named banner region, and live regions", () => {
   const html = readFileSync(new URL("../popup/popup.html", import.meta.url), "utf8");
 
   const h1Matches = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) || [];
@@ -1161,8 +1183,19 @@ test("popup.html defines header h1, single main landmark containing banner/list/
 
   const bannerTag = mainBody.match(/<section\b[^>]*id="banner"[^>]*>/i);
   assert.ok(bannerTag);
-  assert.match(bannerTag[0], /\brole="alert"/);
-  assert.match(bannerTag[0], /\baria-live="assertive"/);
+  assert.match(bannerTag[0], /\baria-label="Helper status"/);
+  assert.doesNotMatch(bannerTag[0], /\brole="alert"/);
+  assert.doesNotMatch(bannerTag[0], /\baria-live=/);
+
+  const livePoliteTag = mainBody.match(/<div\b[^>]*id="live-polite"[^>]*>/i);
+  assert.ok(livePoliteTag);
+  assert.match(livePoliteTag[0], /\brole="status"/);
+  assert.match(livePoliteTag[0], /\baria-live="polite"/);
+
+  const liveAssertiveTag = mainBody.match(/<div\b[^>]*id="live-assertive"[^>]*>/i);
+  assert.ok(liveAssertiveTag);
+  assert.match(liveAssertiveTag[0], /\brole="alert"/);
+  assert.match(liveAssertiveTag[0], /\baria-live="assertive"/);
 });
 
 test("card buttons and quality menus expose contextual accessible names unique per video title", async () => {
