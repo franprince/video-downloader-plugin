@@ -1,0 +1,357 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { broadcastState, buildPopupState, projectDownload, projectItem } from "../lib/popup-state.js";
+import { DownloadStore } from "../lib/downloads.js";
+import { typeTag } from "../lib/format.js";
+import { buildRows } from "../lib/rows.js";
+import { TabStore } from "../lib/tabs.js";
+
+function fullItem(extra = {}) {
+  return {
+    key: "https://cdn.example.com/live/master.m3u8",
+    source: "stream",
+    kind: "hls",
+    url: "https://cdn.example.com/live/master.m3u8",
+    size: 10485760,
+    pageUrl: "https://example.com/watch/123",
+    referer: "https://example.com/",
+    headers: {
+      Referer: "https://example.com/watch/123",
+      Origin: "https://example.com",
+      "User-Agent": "Mozilla/5.0",
+    },
+    extractor: null,
+    title: "Concert Archive",
+    thumbnail: "https://cdn.example.com/thumb.jpg",
+    status: "ready",
+    error: null,
+    drm: false,
+    info: {
+      isPlaylist: false,
+      title: "Concert Archive",
+      thumbnail: "https://cdn.example.com/thumb.jpg",
+      duration: 3661,
+      extractor: "Generic",
+      live: false,
+      drm: false,
+      heights: [1080, 720, 480],
+      childUrls: [
+        "https://cdn.example.com/live/1080.m3u8",
+        "https://cdn.example.com/live/720.m3u8",
+        "https://cdn.example.com/live/480.m3u8",
+      ],
+      useCookies: true,
+      url: "https://cdn.example.com/live/master.m3u8",
+      referer: "https://example.com/",
+    },
+    ...extra,
+  };
+}
+
+function fullDownload(extra = {}) {
+  return {
+    downloadId: "dl-1",
+    itemKey: "https://cdn.example.com/live/master.m3u8",
+    tabId: 1,
+    title: "Concert Archive",
+    tag: "",
+    thumbnail: "https://cdn.example.com/thumb.jpg",
+    duration: 3661,
+    height: 1080,
+    state: "downloading",
+    percent: 42.5,
+    speed: 2500000,
+    eta: 15,
+    path: null,
+    error: null,
+    request: {
+      downloadId: "dl-1",
+      url: "https://cdn.example.com/live/master.m3u8",
+      kind: "stream",
+      streamKind: "hls",
+      extractor: null,
+      referer: "https://example.com/watch/123",
+      headers: { Referer: "https://example.com/watch/123", "User-Agent": "Mozilla/5.0" },
+      title: "Concert Archive",
+      height: 1080,
+      useCookies: true,
+      pageUrl: "https://example.com/watch/123",
+    },
+    createdAt: 1700000000000,
+    finishedAt: null,
+    ...extra,
+  };
+}
+
+test("projectItem strips unused fields and keeps popup-read fields", () => {
+  const projected = projectItem(fullItem());
+  assert.deepEqual(projected, {
+    key: "https://cdn.example.com/live/master.m3u8",
+    source: "stream",
+    kind: "hls",
+    url: "https://cdn.example.com/live/master.m3u8",
+    extractor: null,
+    title: "Concert Archive",
+    thumbnail: "https://cdn.example.com/thumb.jpg",
+    status: "ready",
+    error: null,
+    drm: false,
+    info: {
+      duration: 3661,
+      live: false,
+      drm: false,
+      heights: [1080, 720, 480],
+    },
+  });
+  assert.equal("headers" in projected, false);
+  assert.equal("pageUrl" in projected, false);
+  assert.equal("referer" in projected, false);
+  assert.equal("size" in projected, false);
+  assert.equal("childUrls" in projected.info, false);
+  assert.equal("useCookies" in projected.info, false);
+});
+
+test("projectItem sets info to null for probing and failed items", () => {
+  const probing = projectItem(fullItem({ status: "probing", info: null }));
+  assert.equal(probing.status, "probing");
+  assert.equal(probing.info, null);
+
+  const failed = projectItem(fullItem({ status: "failed", error: "DRM protected", drm: true, info: null }));
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, "DRM protected");
+  assert.equal(failed.drm, true);
+  assert.equal(failed.info, null);
+});
+
+test("projectDownload strips unused fields and keeps popup-read fields", () => {
+  const projected = projectDownload(fullDownload());
+  assert.deepEqual(projected, {
+    downloadId: "dl-1",
+    itemKey: "https://cdn.example.com/live/master.m3u8",
+    title: "Concert Archive",
+    thumbnail: "https://cdn.example.com/thumb.jpg",
+    duration: 3661,
+    state: "downloading",
+    percent: 42.5,
+    speed: 2500000,
+    path: null,
+    error: null,
+    request: {
+      kind: "stream",
+      streamKind: "hls",
+      extractor: null,
+      url: "https://cdn.example.com/live/master.m3u8",
+    },
+  });
+  for (const omitted of ["tabId", "tag", "height", "eta", "createdAt", "finishedAt"]) {
+    assert.equal(omitted in projected, false);
+  }
+  for (const omitted of ["headers", "referer", "pageUrl", "title", "height", "useCookies", "downloadId"]) {
+    assert.equal(omitted in projected.request, false);
+  }
+});
+
+test("projectDownload handles missing request safely", () => {
+  const projected = projectDownload(fullDownload({ request: null }));
+  assert.deepEqual(projected.request, {
+    kind: undefined,
+    streamKind: undefined,
+    extractor: undefined,
+    url: undefined,
+  });
+});
+
+test("buildPopupState preserves state message contract and projects entries", () => {
+  const helper = { status: "ok", message: null, fix: null };
+  const state = buildPopupState({
+    helper,
+    items: [fullItem()],
+    downloads: [fullDownload()],
+  });
+  assert.equal(state.type, "state");
+  assert.deepEqual(state.helper, helper);
+  assert.equal(state.items.length, 1);
+  assert.equal(state.downloads.length, 1);
+  assert.equal("headers" in state.items[0], false);
+  assert.equal("headers" in state.downloads[0].request, false);
+});
+
+test("buildRows and typeTag match between full store objects and projected objects", () => {
+  const tabs = new TabStore();
+  tabs.addSite(1, {
+    url: "https://www.youtube.com/watch?v=abc",
+    pageUrl: "https://www.youtube.com/watch?v=abc",
+    referer: null,
+    extractor: "Youtube",
+  });
+  tabs.setProbe(1, "https://www.youtube.com/watch?v=abc", {
+    ok: true,
+    info: { isPlaylist: false, title: "YT Video", thumbnail: "https://i/yt.jpg", duration: 120, live: false, drm: false, heights: [1080, 720], childUrls: [] },
+  });
+
+  tabs.addStream(2, { kind: "hls", url: "https://cdn/master.m3u8", size: null, headers: { Referer: "https://p" }, pageUrl: "https://p", title: "HLS" });
+  tabs.addStream(2, { kind: "dash", url: "https://cdn/manifest.mpd", size: null, headers: { Referer: "https://p" }, pageUrl: "https://p", title: "DASH" });
+  tabs.addStream(2, { kind: "file", url: "https://cdn/video.mp4", size: 9e6, headers: { Referer: "https://p" }, pageUrl: "https://p", title: "MP4" });
+  tabs.addStream(2, { kind: "file", url: "https://cdn/clip.webm", size: 9e6, headers: { Referer: "https://p" }, pageUrl: "https://p", title: "WEBM" });
+
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: tabs.get(2, "https://cdn/master.m3u8"),
+    tabId: 2,
+    height: 720,
+    request: {
+      downloadId: "d-hls",
+      kind: "stream",
+      streamKind: "hls",
+      extractor: null,
+      url: "https://cdn/master.m3u8",
+      headers: { Referer: "https://p" },
+      referer: "https://p",
+      pageUrl: "https://p",
+      title: "HLS",
+      height: 720,
+      useCookies: true,
+    },
+  });
+  downloads.create({
+    item: tabs.get(1, "https://www.youtube.com/watch?v=abc"),
+    tabId: 1,
+    height: 1080,
+    request: {
+      downloadId: "d-yt",
+      kind: "site",
+      streamKind: null,
+      extractor: "Youtube",
+      url: "https://www.youtube.com/watch?v=abc",
+      headers: {},
+      referer: null,
+      pageUrl: "https://www.youtube.com/watch?v=abc",
+      title: "YT Video",
+      height: 1080,
+      useCookies: false,
+    },
+  });
+  downloads.apply({ event: "error", downloadId: "d-yt", message: "network error" });
+
+  const downloadTag = (d) => {
+    const r = d.request || {};
+    return typeTag({ source: r.kind, kind: r.streamKind, extractor: r.extractor, url: r.url });
+  };
+
+  for (const tabId of [1, 2]) {
+    const rawItems = tabs.items(tabId);
+    const rawDownloads = downloads.list();
+    const projected = buildPopupState({ helper: { status: "ok" }, items: rawItems, downloads: rawDownloads });
+
+    const summarize = (rows) => rows.map((row) => (
+      row.rowKind === "download"
+        ? {
+            rowKind: "download",
+            key: `download:${row.download.downloadId}`,
+            tag: downloadTag(row.download),
+            title: row.download.title,
+            state: row.download.state,
+            duration: row.download.duration,
+            error: row.download.error,
+          }
+        : {
+            rowKind: "item",
+            key: `item:${row.item.key}`,
+            tag: typeTag(row.item),
+            title: row.item.title || row.item.url,
+            status: row.item.status,
+            duration: row.item.info?.duration ?? null,
+            live: row.item.info?.live ?? false,
+            heights: row.item.info?.heights ?? null,
+          }
+    ));
+
+    assert.deepEqual(
+      summarize(buildRows(projected.items, projected.downloads)),
+      summarize(buildRows(rawItems, rawDownloads)),
+    );
+  }
+
+  // Verify internal stores still hold full metadata after projection.
+  assert.deepEqual(tabs.get(2, "https://cdn/master.m3u8").headers, { Referer: "https://p" });
+  assert.equal(downloads.get("d-hls").request.useCookies, true);
+  assert.deepEqual(downloads.get("d-hls").request.headers, { Referer: "https://p" });
+});
+
+test("broadcastState delivers only to ports matching targetTabId when set", () => {
+  const received1 = [];
+  const received2 = [];
+  const receivedUnsub = [];
+  const port1 = { postMessage: (msg) => received1.push(msg) };
+  const port2 = { postMessage: (msg) => received2.push(msg) };
+  const portUnsub = { postMessage: (msg) => receivedUnsub.push(msg) };
+
+  const popups = new Map([
+    [port1, 1],
+    [port2, 2],
+    [portUnsub, null],
+  ]);
+  const computedTabs = [];
+  const stateFor = (tabId) => {
+    computedTabs.push(tabId);
+    return { type: "state", tabId };
+  };
+
+  broadcastState(popups, stateFor, 2);
+  assert.deepEqual(received1, []);
+  assert.deepEqual(received2, [{ type: "state", tabId: 2 }]);
+  assert.deepEqual(receivedUnsub, []);
+  assert.deepEqual(computedTabs, [2]);
+
+  broadcastState(popups, stateFor, 1);
+  assert.deepEqual(received1, [{ type: "state", tabId: 1 }]);
+  assert.deepEqual(received2, [{ type: "state", tabId: 2 }]);
+  assert.deepEqual(computedTabs, [2, 1]);
+});
+
+test("broadcastState delivers to all subscribed ports when targetTabId is null and skips unsubscribed", () => {
+  const received0 = [];
+  const received1 = [];
+  const receivedUnsub = [];
+  const port0 = { postMessage: (msg) => received0.push(msg) };
+  const port1 = { postMessage: (msg) => received1.push(msg) };
+  const portUnsub = { postMessage: (msg) => receivedUnsub.push(msg) };
+
+  const popups = new Map([
+    [port0, 0],
+    [port1, 1],
+    [portUnsub, null],
+  ]);
+  const stateFor = (tabId) => ({ type: "state", tabId });
+
+  broadcastState(popups, stateFor);
+  assert.deepEqual(received0, [{ type: "state", tabId: 0 }]);
+  assert.deepEqual(received1, [{ type: "state", tabId: 1 }]);
+  assert.deepEqual(receivedUnsub, []);
+
+  // Also verify targetTabId === 0 works (not treated as falsy).
+  broadcastState(popups, stateFor, 0);
+  assert.equal(received0.length, 2);
+  assert.equal(received1.length, 1);
+});
+
+test("broadcastState deletes ports that throw on postMessage", () => {
+  const okReceived = [];
+  const brokenPort = {
+    postMessage: () => {
+      throw new Error("Attempting to use a disconnected port object");
+    },
+  };
+  const okPort = { postMessage: (msg) => okReceived.push(msg) };
+
+  const popups = new Map([
+    [brokenPort, 1],
+    [okPort, 1],
+  ]);
+
+  broadcastState(popups, (tabId) => ({ type: "state", tabId }), 1);
+  assert.equal(popups.has(brokenPort), false);
+  assert.equal(popups.has(okPort), true);
+  assert.deepEqual(okReceived, [{ type: "state", tabId: 1 }]);
+});
