@@ -173,6 +173,48 @@ class HostTest(unittest.TestCase):
                 h2c_in.close()
                 h2c_out.close()
 
+    def test_cancel_does_not_block_hello(self):
+        self.env.update({"FAKE_YTDLP_MODE": "dl-slow-term", "FAKE_YTDLP_TERM_DELAY": "0.6"})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        watchdog = threading.Timer(15, proc.kill)
+        watchdog.start()
+        try:
+            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://x/1",
+                                       "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
+                                       "title": "Clip", "height": None})
+            while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":
+                pass
+
+            sent_at = time.monotonic()
+            write_message(proc.stdin, {"id": 2, "type": "cancel", "downloadId": "d1"})
+            write_message(proc.stdin, {"id": 3, "type": "hello"})
+
+            replies: dict[int, dict] = {}
+            hello_elapsed = None
+            cancelled = False
+            while len(replies) < 2 or not cancelled:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if "id" in frame:
+                    replies[frame["id"]] = frame
+                    if frame["id"] == 3:
+                        hello_elapsed = time.monotonic() - sent_at
+                elif frame.get("event") == "cancelled" and frame.get("downloadId") == "d1":
+                    cancelled = True
+
+            self.assertTrue(replies[3]["ok"])
+            self.assertEqual(replies[2], {"id": 2, "ok": True})
+            self.assertIsNotNone(hello_elapsed)
+            self.assertLess(hello_elapsed, 0.25, f"hello stalled for {hello_elapsed:.3f}s behind cancel")
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            watchdog.cancel()
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()

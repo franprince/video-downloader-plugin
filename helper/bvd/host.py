@@ -35,12 +35,14 @@ class Host:
         self._write_lock = threading.Lock()
         self._probe_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="probe")
         self._reveal_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reveal")
+        self._cancel_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cancel")
         self._manager = DownloadManager(self._send, downloads_dir, work_dir, ytdlp_cmd)
         self._inline: dict[str, Callable[[dict], dict]] = {
-            "hello": self._hello, "match": self._match, "download": self._download, "cancel": self._cancel}
+            "hello": self._hello, "match": self._match, "download": self._download}
         self._background: dict[str, tuple[Callable[[dict], dict], ThreadPoolExecutor]] = {
             "probe": (self._probe, self._probe_pool),
             "reveal": (self._reveal, self._reveal_pool),
+            "cancel": (self._cancel, self._cancel_pool),
         }
 
     def run(self) -> int:
@@ -62,6 +64,7 @@ class Host:
             self._manager.cancel_all()
             self._probe_pool.shutdown(wait=True, cancel_futures=True)
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
+            self._cancel_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
