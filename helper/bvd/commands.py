@@ -85,17 +85,19 @@ def validate_download_request(req: dict) -> None:
 
 
 # Only permit public HTTP/HTTPS media protocols (including our Bilibili HTTP range plugin).
+# Exclude `m3u8` (which selects FFmpegFD); HLS streams must use `m3u8_native` (HlsFD).
 # yt-dlp wants the "?" (also accept entries without the field) after the operator.
 ALLOWED_PROTOCOLS_FILTER = (
-    "protocol~=?^(?:https?|m3u8|m3u8_native|http_dash_segments|bvd_http_ranges)"
-    r"(?:\+(?:https?|m3u8|m3u8_native|http_dash_segments|bvd_http_ranges))*$"
+    "protocol~=?^(?:https?|m3u8_native|http_dash_segments|bvd_http_ranges)"
+    r"(?:\+(?:https?|m3u8_native|http_dash_segments|bvd_http_ranges))*$"
 )
-FFMPEG_PROTOCOL_WHITELIST = "ffmpeg_i:-protocol_whitelist http,https,tcp,tls,crypto,httpproxy"
+FFMPEG_PROTOCOL_WHITELIST = "ffmpeg_i:-protocol_whitelist file,pipe,crypto,data"
 
 
 def _base_args(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str]) -> list[str]:
     args = [*ytdlp_cmd, "--ignore-config", "--js-runtimes", "node", "--no-playlist", "--no-warnings"]
     args += ["--plugin-dirs", str(PLUGIN_DIR)]
+    args += ["--hls-prefer-native"]
     args += ["--match-filters", ALLOWED_PROTOCOLS_FILTER]
     args += ["--downloader-args", FFMPEG_PROTOCOL_WHITELIST]
     if cookie_path:
