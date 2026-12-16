@@ -199,13 +199,14 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
 }
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; min-height: 28px; }
+.actions:has(> .quality) { justify-content: flex-end; }
 .actions .reveal { margin-left: auto; flex-shrink: 0; }
 .status-saved {
   color: var(--success-text);
   font-size: 0.75rem;
   font-weight: 600;
 }
-.quality { margin-left: auto; color: var(--muted); font-weight: 600; }
+.quality { color: var(--muted); font-weight: 600; }
 .muted { color: var(--muted); }
 .error {
   color: var(--error-text);
@@ -270,6 +271,7 @@ button:focus-visible {
 }
 .primary { background: var(--accent); }
 .primary:not(:disabled):hover { background: var(--accent-hover); }
+.primary[aria-disabled="true"]:hover { background: var(--accent); }
 .danger { background: var(--danger); }
 .danger:not(:disabled):hover { background: var(--danger-hover); }
 .danger[aria-disabled="true"]:hover { background: var(--danger); }
@@ -402,7 +404,7 @@ button:focus-visible {
   background: #141219;
   font: 0.75rem ui-monospace, monospace;
   user-select: all;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .empty { padding: 36px 24px 44px; text-align: center; color: var(--muted); }
@@ -471,7 +473,7 @@ button:focus-visible {
   }
 }
 
-@media (max-width: 360px) {
+@media (max-width: 22.5em) {
   .card {
     flex-direction: column;
   }
