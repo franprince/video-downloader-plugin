@@ -270,6 +270,7 @@ button:focus-visible {
 }
 .primary { background: var(--accent); }
 .primary:not(:disabled):hover { background: var(--accent-hover); }
+.primary[aria-disabled="true"]:hover { background: var(--accent); }
 .danger { background: var(--danger); }
 .danger:not(:disabled):hover { background: var(--danger-hover); }
 .danger[aria-disabled="true"]:hover { background: var(--danger); }
