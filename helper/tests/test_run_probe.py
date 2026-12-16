@@ -1,5 +1,7 @@
+import http.server
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -8,9 +10,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from bvd.hls import fetch_text as real_fetch_text
 from bvd.probe import is_same_site, run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
+_REAL_GETADDRINFO = socket.getaddrinfo
 COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
           "httpOnly": False, "hostOnly": False}
 LIVE_PLAYLIST = "#EXTM3U\n#EXTINF:6.0,\na.ts\n"
@@ -196,6 +200,142 @@ class RunProbeTest(unittest.TestCase):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
+
+    def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(LIVE_PLAYLIST.encode("utf-8"))
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        # Direct HLS probe: req["url"] == selected playlist URL -> 1 DNS lookup total.
+        direct_lookups = []
+
+        def count_dns_direct(host, p, *args, **kwargs):
+            if host == "127.0.0.1":
+                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
+            direct_lookups.append(host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+
+        direct_req = req(kind="stream", streamKind="hls", extractor=None,
+                         url=f"http://stream.example:{port}/live.m3u8", cookies=[])
+        with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
+             mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_direct), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            reply = run_probe(direct_req, self.work, FAKE)
+
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["live"])
+        self.assertEqual(direct_lookups, ["stream.example"])
+
+        # Child-URL HLS probe: 2 distinct URLs -> 2 DNS lookups total (1 per unique URL).
+        child_lookups = []
+
+        def count_dns_child(host, p, *args, **kwargs):
+            if host == "127.0.0.1":
+                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
+            child_lookups.append(host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+
+        child_info = {
+            "title": "Clip",
+            "formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                         "url": f"http://cdn.example:{port}/720.m3u8"}],
+        }
+        child_req = req(kind="stream", streamKind="hls", extractor=None,
+                        url="http://site.example/watch", cookies=[])
+        with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
+             mock.patch("bvd.probe._ytdlp_json", return_value=(child_info, "")), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_child), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            reply = run_probe(child_req, self.work, FAKE)
+
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["live"])
+        self.assertEqual(child_lookups, ["site.example", "cdn.example"])
+
+    def test_probe_cancel_interrupts_stalled_hls_fetch(self):
+        accepted = threading.Event()
+        release = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                accepted.set()
+                release.wait(timeout=5.0)
+
+        srv_thread = threading.Thread(target=serve, daemon=True)
+        srv_thread.start()
+        self.addCleanup(release.set)
+        self.addCleanup(srv.close)
+
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        cancel = threading.Event()
+        result = {}
+        stream_req = req(kind="stream", streamKind="hls", extractor=None,
+                         url=f"http://stalled.example:{port}/live.m3u8", cookies=[])
+
+        def worker():
+            result["reply"] = run_probe(stream_req, self.work, FAKE, timeout=30, cancel_event=cancel)
+
+        def fake_dns_stalled(host, p, *args, **kwargs):
+            if host == "127.0.0.1":
+                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+
+        with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
+             mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns_stalled), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(accepted.wait(timeout=2.0), "server did not accept HLS connection")
+            started = time.monotonic()
+            cancel.set()
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - started
+            release.set()
+
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
 
 
 class IsSameSiteTest(unittest.TestCase):
