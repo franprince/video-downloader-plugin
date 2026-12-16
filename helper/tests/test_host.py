@@ -131,6 +131,13 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
+            # Wait until the host is up, so "rejected fast" measures queueing, not startup.
+            write_message(proc.stdin, {"id": 99, "type": "hello"})
+            while True:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if frame.get("id") == 99:
+                    break
             for i in range(12):
                 write_message(proc.stdin, {
                     "id": 100 + i, "type": "probe",
@@ -197,6 +204,13 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
+            # Wait until the host is up, so the timing below measures queueing, not startup.
+            write_message(proc.stdin, {"id": 199, "type": "hello"})
+            while True:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if frame.get("id") == 199:
+                    break
             for i in range(6):
                 write_message(proc.stdin, {
                     "id": 200 + i, "type": "probe",

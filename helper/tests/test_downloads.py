@@ -183,7 +183,8 @@ class DownloadManagerTest(unittest.TestCase):
         self.manager.cancel_all()
         elapsed = time.monotonic() - t0
         self.assertGreaterEqual(elapsed, 0.4)
-        self.assertLess(elapsed, 0.85, f"cancel_all took {elapsed:.3f}s; expected parallel shutdown")
+        # Two ~0.5 s shutdowns: serial would take >= 1.0 s, so 0.95 s still proves they ran in parallel.
+        self.assertLess(elapsed, 0.95, f"cancel_all took {elapsed:.3f}s; expected parallel shutdown")
 
         cancelled = set()
         deadline = time.monotonic() + 5
