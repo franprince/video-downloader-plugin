@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
-from .hls import fetch_text, hls_summary
+from .hls import FetchCancelled, fetch_text, hls_summary
 from .netguard import validate_public_url
 
 log = logging.getLogger(__name__)
@@ -262,7 +262,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
     if cancel_event and cancel_event.is_set():
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     try:
-        validate_public_url(req["url"])
+        req_addrs = validate_public_url(req["url"])
     except ValueError as e:
         log.warning("refusing to probe %s: %s", req.get("url"), e)
         return {"ok": False, "error": str(e), "drm": False}
@@ -279,10 +279,12 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             use_cookies = True
             info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout, cancel_event)
         used = req
+        used_addrs = req_addrs
         player_url = vimeo_player_url(req["url"]) if info is None else None
+        player_addrs = None
         if player_url:
             try:
-                validate_public_url(player_url)
+                player_addrs = validate_public_url(player_url)
             except ValueError as e:
                 log.warning("refusing to probe Vimeo fallback %s: %s", player_url, e)
                 player_url = None
@@ -293,7 +295,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             player_info, _ = _ytdlp_json(build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
                                          timeout, cancel_event)
             if player_info is not None:
-                info, used = player_info, player_req
+                info, used, used_addrs = player_info, player_req, player_addrs
         if info is None:
             return {"ok": False, "error": short_error(output), "drm": is_drm_error(output)}
 
@@ -304,7 +306,14 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         if cancel_event and cancel_event.is_set():
             raise _Cancelled
         if summary["childUrls"] or req.get("streamKind") == "hls":
-            _add_hls_details(summary, info, used, cookie_path if use_cookies else None)
+            _add_hls_details(
+                summary,
+                info,
+                used,
+                cookie_path if use_cookies else None,
+                cancel_event=cancel_event,
+                validated_addrs=used_addrs,
+            )
         return {"ok": True, "info": summary}
     except _Cancelled:
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
@@ -315,9 +324,18 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             cookie_path.unlink(missing_ok=True)
 
 
-def _add_hls_details(summary: dict, info: dict, req: dict, cookie_path: Path | None) -> None:
+def _add_hls_details(
+    summary: dict,
+    info: dict,
+    req: dict,
+    cookie_path: Path | None,
+    cancel_event: threading.Event | None = None,
+    validated_addrs: tuple[str, ...] | None = None,
+) -> None:
     """Read one media playlist. yt-dlp's master-playlist view misses live status and duration
     (generic HLS) and DRM that's only declared in media playlists (e.g. Vimeo's FairPlay streams)."""
+    if cancel_event and cancel_event.is_set():
+        raise _Cancelled
     formats = info.get("formats") or []
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("height")]
     hls_video = [f for f in video if (f.get("protocol") or "").startswith("m3u8") and f.get("url")]
@@ -327,9 +345,13 @@ def _add_hls_details(summary: dict, info: dict, req: dict, cookie_path: Path | N
         headers["Referer"] = req["referer"]
     hls_cookies = cookie_path if is_same_site(req["url"], url) else None
     try:
-        validate_public_url(url)
-        hls = hls_summary(fetch_text(url, headers, hls_cookies))
+        addrs = validated_addrs if (validated_addrs and url == req["url"]) else validate_public_url(url)
+        hls = hls_summary(fetch_text(url, headers, hls_cookies, pinned_addrs=addrs, cancel_event=cancel_event))
+    except FetchCancelled as e:
+        raise _Cancelled from e
     except Exception as e:  # The probe result is still useful without these details.
+        if cancel_event and cancel_event.is_set():
+            raise _Cancelled from e
         log.warning("could not read HLS playlist %s: %s", url, e)
         return
     if req.get("kind") == "stream":

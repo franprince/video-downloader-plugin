@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readPageMeta } from "../lib/pagemeta.js";
+import { createTabThumbnailCache, readPageMeta } from "../lib/pagemeta.js";
 
 function withFakeDocument({ baseURI = "https://example.com/videos/1", title = "Sample", posters = [], metaImage = null }, fn) {
   const prev = globalThis.document;
@@ -81,4 +81,96 @@ test("readPageMeta falls back to safe og:image when video poster has unsafe sche
     () => readPageMeta(),
   );
   assert.equal(res.thumbnail, "https://cdn.example.com/safe.jpg");
+});
+
+test("createTabThumbnailCache coalesces concurrent lookups per tab", async () => {
+  let calls = 0;
+  let resolveFetch;
+  const cache = createTabThumbnailCache({
+    fetchThumbnail: (tabId) => {
+      calls++;
+      assert.equal(tabId, 7);
+      return new Promise((resolve) => { resolveFetch = resolve; });
+    },
+  });
+
+  const p1 = cache.get(7);
+  const p2 = cache.get(7);
+  const p3 = cache.get(7);
+  assert.equal(calls, 1);
+
+  resolveFetch("https://cdn.example.com/poster.jpg");
+  const results = await Promise.all([p1, p2, p3]);
+  assert.deepEqual(results, [
+    "https://cdn.example.com/poster.jpg",
+    "https://cdn.example.com/poster.jpg",
+    "https://cdn.example.com/poster.jpg",
+  ]);
+  assert.equal(calls, 1);
+});
+
+test("createTabThumbnailCache reuses resolved values including null and isolates tabs", async () => {
+  const calls = [];
+  const cache = createTabThumbnailCache({
+    fetchThumbnail: async (tabId) => {
+      calls.push(tabId);
+      return tabId === 1 ? "https://cdn.example.com/t1.jpg" : null;
+    },
+  });
+
+  assert.equal(await cache.get(1), "https://cdn.example.com/t1.jpg");
+  assert.equal(await cache.get(1), "https://cdn.example.com/t1.jpg");
+  assert.equal(await cache.get(2), null);
+  assert.equal(await cache.get(2), null);
+  assert.deepEqual(calls, [1, 2]);
+});
+
+test("createTabThumbnailCache clear(tabId) invalidates only the cleared tab", async () => {
+  const counts = new Map();
+  const cache = createTabThumbnailCache({
+    fetchThumbnail: async (tabId) => {
+      const next = (counts.get(tabId) || 0) + 1;
+      counts.set(tabId, next);
+      return `https://cdn.example.com/tab-${tabId}-v${next}.jpg`;
+    },
+  });
+
+  assert.equal(await cache.get(1), "https://cdn.example.com/tab-1-v1.jpg");
+  assert.equal(await cache.get(2), "https://cdn.example.com/tab-2-v1.jpg");
+
+  cache.clear(1);
+
+  assert.equal(await cache.get(1), "https://cdn.example.com/tab-1-v2.jpg");
+  assert.equal(await cache.get(2), "https://cdn.example.com/tab-2-v1.jpg");
+  assert.equal(counts.get(1), 2);
+  assert.equal(counts.get(2), 1);
+});
+
+test("createTabThumbnailCache drops rejected entries and does not evict newer entries after clear", async () => {
+  let attempt = 0;
+  let rejectStale;
+  const cache = createTabThumbnailCache({
+    fetchThumbnail: () => {
+      attempt++;
+      if (attempt === 1) return Promise.reject(new Error("script failed"));
+      if (attempt === 2) throw new Error("sync failure");
+      if (attempt === 3) return new Promise((_, reject) => { rejectStale = reject; });
+      return Promise.resolve("https://cdn.example.com/fresh.jpg");
+    },
+  });
+
+  await assert.rejects(() => cache.get(1), /script failed/);
+  await assert.rejects(() => cache.get(1), /sync failure/);
+
+  const stale = cache.get(1);
+  cache.clear(1);
+  const fresh = cache.get(1);
+  assert.equal(await fresh, "https://cdn.example.com/fresh.jpg");
+
+  rejectStale(new Error("stale rejection"));
+  await assert.rejects(() => stale, /stale rejection/);
+
+  // The stale rejection must not have evicted the fresh cached entry.
+  assert.equal(await cache.get(1), "https://cdn.example.com/fresh.jpg");
+  assert.equal(attempt, 4);
 });

@@ -2,11 +2,13 @@ import errno
 import http.server
 import socket
 import threading
+import time
 import unittest
 import urllib.request
 from unittest import mock
 
 from bvd.hls import (
+    FetchCancelled,
     _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
     _pinned_addrs_for,
@@ -353,6 +355,235 @@ class FetchTextTest(unittest.TestCase):
         private_req = urllib.request.Request("https://127.0.0.1/playlist.m3u8")
         with self.assertRaises(ValueError):
             _pinned_addrs_for(private_req)
+
+    def test_pinned_addrs_reuses_addresses_without_dns_lookup(self):
+        seen_hosts = []
+
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_hosts.append(self.headers.get("Host"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_create_connection = socket.create_connection
+        real_getaddrinfo = socket.getaddrinfo
+        connected_addrs = []
+        hostname_lookups = []
+
+        def fake_create_connection(address, *args, **kwargs):
+            connected_addrs.append(address)
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "cdn.example":
+                hostname_lookups.append(host)
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            body = fetch_text(
+                f"http://cdn.example:{port}/media.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+
+        self.assertEqual(body, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(hostname_lookups, [])
+        self.assertEqual(connected_addrs, [("93.184.216.34", port)])
+        self.assertEqual(seen_hosts, [f"cdn.example:{port}"])
+
+    def test_pinned_addrs_rejects_invalid_empty_or_non_public_inputs(self):
+        cases = (
+            ("http://cdn.example/x.m3u8", ()),
+            ("http://cdn.example/x.m3u8", ["93.184.216.34"]),
+            ("http://cdn.example/x.m3u8", ("127.0.0.1",)),
+            ("http://cdn.example/x.m3u8", ("93.184.216.34", "10.0.0.1")),
+            ("http://cdn.example/x.m3u8", ("::1",)),
+            ("http://cdn.example/x.m3u8", ("not-an-ip",)),
+            ("file:///etc/passwd", ("93.184.216.34",)),
+            ("ftp://cdn.example/x.m3u8", ("93.184.216.34",)),
+        )
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            for url, addrs in cases:
+                with self.subTest(url=url, addrs=addrs), self.assertRaises(ValueError):
+                    fetch_text(url, {}, None, pinned_addrs=addrs)
+
+    def test_cookieless_fetch_reuses_module_opener(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        with mock.patch("bvd.hls.urllib.request.OpenerDirector") as opener_cls, \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            self.assertEqual(fetch_text(f"http://cdn.example:{port}/a.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
+            self.assertEqual(fetch_text(f"http://cdn.example:{port}/b.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
+
+        opener_cls.assert_not_called()
+
+    def test_redirect_validates_target_even_when_pinned_addrs_passed(self):
+        canary_hits = []
+
+        class CanaryHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                canary_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n")
+
+            def log_message(self, *args):
+                pass
+
+        canary = http.server.HTTPServer(("127.0.0.1", 0), CanaryHandler)
+        canary_port = canary.server_address[1]
+        canary_thread = threading.Thread(target=canary.serve_forever, daemon=True)
+        canary_thread.start()
+        self.addCleanup(canary.shutdown)
+        self.addCleanup(canary.server_close)
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{canary_port}/ssrf")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        redirector = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir_port = redirector.server_address[1]
+        redir_thread = threading.Thread(target=redirector.serve_forever, daemon=True)
+        redir_thread.start()
+        self.addCleanup(redirector.shutdown)
+        self.addCleanup(redirector.server_close)
+
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address == ("93.184.216.34", redir_port):
+                return real_create_connection(("127.0.0.1", redir_port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            with self.assertRaises(ValueError):
+                fetch_text(
+                    f"http://public.example:{redir_port}/playlist.m3u8",
+                    {},
+                    None,
+                    pinned_addrs=("93.184.216.34",),
+                )
+
+        self.assertEqual(canary_hits, [])
+
+    def test_cancel_event_interrupts_stalled_fetch_promptly(self):
+        preset = threading.Event()
+        preset.set()
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            with self.assertRaises(FetchCancelled):
+                fetch_text("http://cdn.example/x.m3u8", {}, None, cancel_event=preset)
+
+        for mode in ("headers", "body"):
+            with self.subTest(mode=mode):
+                accepted = threading.Event()
+                release = threading.Event()
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                port = srv.getsockname()[1]
+
+                def serve():
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        return
+                    with conn:
+                        conn.settimeout(2.0)
+                        try:
+                            conn.recv(4096)
+                        except OSError:
+                            pass
+                        if mode == "body":
+                            try:
+                                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n#EXTM3U\n")
+                            except OSError:
+                                pass
+                        accepted.set()
+                        release.wait(timeout=5.0)
+
+                srv_thread = threading.Thread(target=serve, daemon=True)
+                srv_thread.start()
+                self.addCleanup(release.set)
+                self.addCleanup(srv.close)
+
+                real_create_connection = socket.create_connection
+
+                def fake_create_connection(address, *args, **kwargs):
+                    if address == ("93.184.216.34", port):
+                        return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+                    return real_create_connection(address, *args, **kwargs)
+
+                cancel = threading.Event()
+                outcome = {}
+
+                def run_fetch():
+                    try:
+                        fetch_text(
+                            f"http://cdn.example:{port}/stalled.m3u8",
+                            {},
+                            None,
+                            timeout=15,
+                            pinned_addrs=("93.184.216.34",),
+                            cancel_event=cancel,
+                        )
+                    except BaseException as exc:
+                        outcome["exc"] = exc
+
+                with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+                    worker = threading.Thread(target=run_fetch)
+                    worker.start()
+                    self.assertTrue(accepted.wait(timeout=2.0), "server did not accept connection")
+                    started = time.monotonic()
+                    cancel.set()
+                    worker.join(timeout=2.0)
+                    elapsed = time.monotonic() - started
+                    release.set()
+
+                self.assertFalse(worker.is_alive())
+                self.assertIsInstance(outcome.get("exc"), FetchCancelled)
+                self.assertLess(elapsed, 0.2)
 
 
 if __name__ == "__main__":

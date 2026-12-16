@@ -16,3 +16,30 @@ export function readPageMeta() {
   )?.content;
   return { title: document.title, thumbnail: absolute(poster) || absolute(image) };
 }
+
+export function createTabThumbnailCache({ fetchThumbnail }) {
+  const cache = new Map(); // tabId -> Promise<string | null>
+
+  function get(tabId) {
+    const existing = cache.get(tabId);
+    if (existing) return existing;
+    let promise;
+    try {
+      promise = Promise.resolve(fetchThumbnail(tabId));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const entry = promise.catch((err) => {
+      if (cache.get(tabId) === entry) cache.delete(tabId);
+      throw err;
+    });
+    cache.set(tabId, entry);
+    return entry;
+  }
+
+  function clear(tabId) {
+    cache.delete(tabId);
+  }
+
+  return { get, clear };
+}
