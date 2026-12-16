@@ -1,4 +1,4 @@
-"""Probe a URL with yt-dlp -J and summarize it for the popup."""
+"""Probe a URL with yt-dlp --print templates and summarize it for the popup."""
 
 import ipaddress
 import json
@@ -166,6 +166,47 @@ def _terminate_process(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+_decoder = json.JSONDecoder()
+
+
+def _json_values(text: str) -> list:
+    """Parse whitespace-separated JSON values using JSONDecoder.raw_decode."""
+    values, pos = [], 0
+    while True:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            return values
+        value, pos = _decoder.raw_decode(text, pos)
+        values.append(value)
+
+
+def _parse_probe_stdout(stdout: str) -> dict | None:
+    """Parse BVD-PROBE / BVD-PROBE-PLAYLIST lines from yt-dlp stdout."""
+    playlist_info: dict | None = None
+    video_info: dict | None = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("BVD-PROBE-PLAYLIST "):
+            try:
+                values = _json_values(line[len("BVD-PROBE-PLAYLIST "):])
+            except ValueError:
+                continue
+            if len(values) == 1 and isinstance(values[0], dict):
+                playlist_info = {**values[0], "_type": "playlist"}
+        elif line.startswith("BVD-PROBE "):
+            try:
+                values = _json_values(line[len("BVD-PROBE "):])
+            except ValueError:
+                continue
+            if len(values) in (1, 2) and isinstance(values[0], dict):
+                info = dict(values[0])
+                raw_formats = values[1] if len(values) == 2 else None
+                info["formats"] = [f for f in raw_formats if isinstance(f, dict)] if isinstance(raw_formats, list) else []
+                video_info = info
+    return playlist_info if playlist_info is not None else video_info
+
+
 def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | None = None) -> tuple[dict | None, str]:
     """Run a probe command. Returns (info, "") on success, (None, output) on failure."""
     if cancel_event and cancel_event.is_set():
@@ -210,10 +251,10 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
         raise _Cancelled
     if proc.returncode != 0:
         return None, stderr + stdout
-    try:
-        return json.loads(stdout), ""
-    except ValueError:
+    info = _parse_probe_stdout(stdout)
+    if info is None:
         return None, "ERROR: yt-dlp returned unreadable output"
+    return info, ""
 
 
 def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 30,

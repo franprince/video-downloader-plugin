@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.probe import is_same_site, run_probe, vimeo_player_url
+from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
@@ -196,6 +196,59 @@ class RunProbeTest(unittest.TestCase):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
+
+    def test_single_video_probe_summary(self):
+        reply = self.run_probe("probe-ok", req())
+        self.assertTrue(reply["ok"])
+        self.assertFalse(reply["info"]["isPlaylist"])
+        self.assertEqual(reply["info"]["title"], "Clip")
+        self.assertEqual(reply["info"]["extractor"], "Youtube")
+        self.assertEqual(reply["info"]["duration"], 60)
+        self.assertEqual(reply["info"]["heights"], [720])
+        self.assertEqual(reply["info"]["childUrls"], ["https://c/720.m3u8"])
+
+    def test_playlist_probe_takes_precedence_over_entry_line(self):
+        reply = self.run_probe("probe-playlist", req(url="https://www.youtube.com/playlist?list=PL123"))
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["isPlaylist"])
+        self.assertEqual(reply["info"]["title"], "My Playlist")
+        self.assertEqual(reply["info"]["extractor"], "YoutubeTab")
+
+    def test_empty_and_null_formats_probe(self):
+        for mode in ("probe-empty-formats", "probe-null-formats"):
+            with self.subTest(mode=mode):
+                reply = self.run_probe(mode, req())
+                self.assertTrue(reply["ok"])
+                self.assertEqual(reply["info"]["title"], "Clip")
+                self.assertEqual(reply["info"]["heights"], [])
+                self.assertFalse(reply["info"]["drm"])
+                self.assertEqual(reply["info"]["childUrls"], [])
+
+    def test_unreadable_probe_stdout_returns_error(self):
+        reply = self.run_probe("probe-unreadable", req())
+        self.assertEqual(reply, {"ok": False, "error": "yt-dlp returned unreadable output", "drm": False})
+
+
+class ParseProbeStdoutTest(unittest.TestCase):
+    def test_parses_video_and_filters_non_dict_formats(self):
+        stdout = 'noise line\nBVD-PROBE {"title": "Clip"} [{"height": 720, "vcodec": "avc1"}, null, "bad"]\n'
+        parsed = _parse_probe_stdout(stdout)
+        self.assertEqual(parsed, {"title": "Clip", "formats": [{"height": 720, "vcodec": "avc1"}]})
+
+    def test_coerces_null_or_missing_formats_to_empty_list(self):
+        self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "A"} null\n'), {"title": "A", "formats": []})
+        self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "B"}\n'), {"title": "B", "formats": []})
+
+    def test_playlist_line_sets_type_and_overrides_video_line(self):
+        stdout = 'BVD-PROBE {"title": "Entry 1"} []\nBVD-PROBE-PLAYLIST {"title": "List"}\n'
+        parsed = _parse_probe_stdout(stdout)
+        self.assertEqual(parsed, {"title": "List", "_type": "playlist"})
+
+    def test_returns_none_on_unreadable_or_malformed_stdout(self):
+        self.assertIsNone(_parse_probe_stdout(""))
+        self.assertIsNone(_parse_probe_stdout("BVD-PROBE {broken json\n"))
+        self.assertIsNone(_parse_probe_stdout("BVD-PROBE [1, 2, 3]\n"))
+        self.assertIsNone(_parse_probe_stdout("BVD-PROBE-PLAYLIST \"not-a-dict\"\n"))
 
 
 class IsSameSiteTest(unittest.TestCase):
