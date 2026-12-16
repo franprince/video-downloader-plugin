@@ -32,6 +32,7 @@ function createFakeEl(doc, { tag = "button", role = null, children = [] } = {}) 
   const listeners = new Map();
   const writeCounts = { setAttribute: 0 };
   const queryCounts = { menuitem: 0 };
+  const focusCalls = [];
   const el = {
     tag,
     id: "",
@@ -39,6 +40,7 @@ function createFakeEl(doc, { tag = "button", role = null, children = [] } = {}) 
     children,
     writeCounts,
     queryCounts,
+    focusCalls,
     setAttribute(name, value) {
       writeCounts.setAttribute++;
       attrs.set(name, String(value));
@@ -62,8 +64,9 @@ function createFakeEl(doc, { tag = "button", role = null, children = [] } = {}) 
       for (const fn of listeners.get(type) || []) fn(event);
       return event;
     },
-    focus() {
+    focus(...args) {
       doc.activeElement = el;
+      focusCalls.push(args.length > 0 ? args[0] : undefined);
     },
     contains(target) {
       return target === el || children.some((c) => c === target || c.contains?.(target));
@@ -341,6 +344,114 @@ test("open falls back safely when scrollIntoView or matchMedia is unavailable", 
   const second = setupMenu(controller2, docWithoutView, "video-2");
   assert.doesNotThrow(() => controller2.open("video-2"));
   assert.equal(second.menu.hidden, false);
+});
+
+test("keyboard open passes preventScroll when scrollIntoView runs, while in-menu navigation and focusActiveItem use default focus", () => {
+  const scrollCalls = [];
+  let reducedMotion = false;
+  const doc = createFakeDoc();
+  doc.defaultView = {
+    matchMedia(query) {
+      assert.equal(query, "(prefers-reduced-motion: reduce)");
+      return { matches: reducedMotion };
+    },
+  };
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
+  menu.scrollIntoView = (opts) => scrollCalls.push(opts);
+
+  // Enter opens and focuses first item with preventScroll: true
+  caret.dispatch("keydown", { key: "Enter" });
+  assert.equal(doc.activeElement, items[0]);
+  assert.deepEqual(items[0].focusCalls.at(-1), { preventScroll: true });
+  assert.equal(scrollCalls.length, 1);
+
+  controller.close();
+
+  // Space opens and focuses first item with preventScroll: true
+  caret.dispatch("keydown", { key: " " });
+  assert.equal(doc.activeElement, items[0]);
+  assert.deepEqual(items[0].focusCalls.at(-1), { preventScroll: true });
+  assert.equal(scrollCalls.length, 2);
+
+  controller.close();
+
+  // ArrowDown opens and focuses first item with preventScroll: true
+  caret.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(doc.activeElement, items[0]);
+  assert.deepEqual(items[0].focusCalls.at(-1), { preventScroll: true });
+  assert.equal(scrollCalls.length, 3);
+
+  controller.close();
+
+  // ArrowUp opens and focuses last item with preventScroll: true
+  caret.dispatch("keydown", { key: "ArrowUp" });
+  assert.equal(doc.activeElement, items[2]);
+  assert.deepEqual(items[2].focusCalls.at(-1), { preventScroll: true });
+  assert.equal(scrollCalls.length, 4);
+
+  // Reduced motion still runs scrollIntoView and passes preventScroll: true
+  controller.close();
+  reducedMotion = true;
+  caret.dispatch("keydown", { key: "Enter" });
+  assert.equal(doc.activeElement, items[0]);
+  assert.deepEqual(items[0].focusCalls.at(-1), { preventScroll: true });
+  assert.equal(scrollCalls.at(-1).behavior, "auto");
+
+  // In-menu arrow navigation, Home, and End keep default focus() without preventScroll
+  menu.dispatch("keydown", { key: "ArrowDown", target: items[0] });
+  assert.equal(doc.activeElement, items[1]);
+  assert.equal(items[1].focusCalls.at(-1), undefined);
+
+  menu.dispatch("keydown", { key: "ArrowRight", target: items[1] });
+  assert.equal(doc.activeElement, items[2]);
+  assert.equal(items[2].focusCalls.at(-1), undefined);
+
+  menu.dispatch("keydown", { key: "ArrowUp", target: items[2] });
+  assert.equal(doc.activeElement, items[1]);
+  assert.equal(items[1].focusCalls.at(-1), undefined);
+
+  menu.dispatch("keydown", { key: "ArrowLeft", target: items[1] });
+  assert.equal(doc.activeElement, items[0]);
+  assert.equal(items[0].focusCalls.at(-1), undefined);
+
+  menu.dispatch("keydown", { key: "End", target: items[0] });
+  assert.equal(doc.activeElement, items[2]);
+  assert.equal(items[2].focusCalls.at(-1), undefined);
+
+  menu.dispatch("keydown", { key: "Home", target: items[2] });
+  assert.equal(doc.activeElement, items[0]);
+  assert.equal(items[0].focusCalls.at(-1), undefined);
+
+  // focusActiveItem keeps default focus() without preventScroll
+  assert.equal(controller.focusActiveItem("video-1"), true);
+  assert.equal(doc.activeElement, items[0]);
+  assert.equal(items[0].focusCalls.at(-1), undefined);
+});
+
+test("keyboard open falls back to default focus when scrollIntoView is unavailable", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, items } = setupMenu(controller, doc, "video-1");
+
+  caret.dispatch("keydown", { key: "Enter" });
+  assert.equal(doc.activeElement, items[0]);
+  assert.equal(items[0].focusCalls.at(-1), undefined);
+
+  controller.close();
+  caret.dispatch("keydown", { key: " " });
+  assert.equal(doc.activeElement, items[0]);
+  assert.equal(items[0].focusCalls.at(-1), undefined);
+
+  controller.close();
+  caret.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(doc.activeElement, items[0]);
+  assert.equal(items[0].focusCalls.at(-1), undefined);
+
+  controller.close();
+  caret.dispatch("keydown", { key: "ArrowUp" });
+  assert.equal(doc.activeElement, items[2]);
+  assert.equal(items[2].focusCalls.at(-1), undefined);
 });
 
 test("attach preserves and clamps saved active index while open, and close or unregister resets it", () => {

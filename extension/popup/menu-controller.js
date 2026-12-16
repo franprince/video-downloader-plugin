@@ -22,10 +22,11 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     }
   }
 
-  function focusItem(items, index) {
+  function focusItem(items, index, { preventScroll = false } = {}) {
     openActiveIndex = index;
     setActiveIndex(items, index);
-    items[index].focus();
+    if (preventScroll) items[index].focus({ preventScroll: true });
+    else items[index].focus();
   }
 
   function applyState(key) {
@@ -68,7 +69,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
   }
 
   function scrollMenuIntoView(menu) {
-    if (typeof menu.scrollIntoView !== "function") return;
+    if (typeof menu.scrollIntoView !== "function") return false;
     const prefersReducedMotion = Boolean(
       doc?.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
     );
@@ -77,6 +78,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
       inline: "nearest",
       behavior: prefersReducedMotion ? "auto" : "smooth",
     });
+    return true;
   }
 
   function open(key, { focusIndex = null } = {}) {
@@ -85,7 +87,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     if (openKey !== null && openKey !== key) close();
     openKey = key;
     applyState(key);
-    scrollMenuIntoView(entry.menu);
+    const scrolled = scrollMenuIntoView(entry.menu);
     const items = getItems(entry.menu);
     if (items.length === 0) {
       openActiveIndex = -1;
@@ -93,7 +95,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     }
     if (focusIndex !== null) {
       const targetIndex = ((focusIndex % items.length) + items.length) % items.length;
-      focusItem(items, targetIndex);
+      focusItem(items, targetIndex, { preventScroll: scrolled });
     } else {
       openActiveIndex = 0;
       setActiveIndex(items, 0);
