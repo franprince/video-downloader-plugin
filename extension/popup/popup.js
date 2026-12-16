@@ -140,8 +140,7 @@ function card({ titleId, dismissId = null, thumbnail, helperReady = true, durati
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
-    requestThumbnail(safeThumb, helperReady),
-    duration ? el("span", { className: "duration" }, formatDuration(duration)) : null);
+    requestThumbnail(safeThumb, helperReady));
   const element = el("li", { className: "card" },
     thumbBox,
     el("div", { className: "body" },
@@ -150,6 +149,7 @@ function card({ titleId, dismissId = null, thumbnail, helperReady = true, durati
         el("span", { className: "tag" }, tag),
         qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
+      duration ? el("span", { className: "duration" }, formatDuration(duration)) : null,
       el("div", { className: actionsClass }, actions)),
     onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
   return { element, thumbBox, thumbUrl: safeThumb };

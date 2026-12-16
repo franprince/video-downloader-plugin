@@ -2226,3 +2226,69 @@ test("card rebuild preserves focus on .caret and .dismiss buttons", async () => 
   assert.equal(errDismiss2.id, errDismiss1.id);
   assert.equal(doc.activeElement, errDismiss2);
 });
+
+test("duration badge renders inside .body between h3.title and .actions and is omitted when falsy", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const longItem = makeItem("long-item", {
+    title: "12-hour stream archive",
+    info: { duration: 45296, live: false, drm: false, heights: [1080, 720] },
+  });
+  const liveItem = makeItem("live-item", {
+    title: "Live Broadcast",
+    info: { duration: null, live: true, drm: false, heights: [] },
+  });
+  const probingItem = makeItem("probing-item", {
+    status: "probing",
+    title: "Loading Video",
+    info: null,
+  });
+  const doneDownload = makeDownload("dl-duration", {
+    state: "done",
+    title: "Saved Talk",
+    duration: 5420,
+    path: "/tmp/talk.mp4",
+  });
+  const zeroDurationDownload = makeDownload("dl-zero", {
+    state: "downloading",
+    title: "Unknown Length",
+    duration: 0,
+    percent: 25,
+  });
+
+  emitState({
+    downloads: [zeroDurationDownload, doneDownload],
+    items: [longItem, liveItem, probingItem],
+  });
+
+  const cards = getCards(list);
+  assert.equal(cards.length, 5);
+  // Section order: Active downloads (zeroDurationDownload), On this tab (longItem, liveItem, probingItem), Recent downloads (doneDownload)
+  const [activeZeroCard, longItemCard, liveCard, probingCard, doneCard] = cards;
+
+  // Cards with duration render span.duration inside .body between h3.title and .actions, never inside .thumb.
+  for (const [cardEl, expectedText] of [
+    [longItemCard, "12:34:56"],
+    [doneCard, "1:30:20"],
+  ]) {
+    assert.equal(cardEl.querySelector(".thumb").querySelector(".duration"), null);
+    const bodyChildren = cardEl.querySelector(".body").children;
+    assert.equal(bodyChildren.length, 3);
+    assert.equal(bodyChildren[0].tagName, "H3");
+    assert.equal(bodyChildren[0].hasClass("title"), true);
+    assert.equal(bodyChildren[1].tagName, "SPAN");
+    assert.equal(bodyChildren[1].hasClass("duration"), true);
+    assert.equal(bodyChildren[1].textContent, expectedText);
+    assert.equal(bodyChildren[2].tagName, "DIV");
+    assert.equal(bodyChildren[2].hasClass("actions"), true);
+  }
+
+  // Cards with falsy/missing duration omit .duration completely.
+  for (const cardEl of [activeZeroCard, liveCard, probingCard]) {
+    assert.equal(cardEl.querySelector(".duration"), null);
+    const bodyChildren = cardEl.querySelector(".body").children;
+    assert.equal(bodyChildren.length, 2);
+    assert.equal(bodyChildren[0].hasClass("title"), true);
+    assert.equal(bodyChildren[1].hasClass("actions"), true);
+  }
+});
