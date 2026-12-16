@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import queue
 import shutil
 import signal
 import sys
@@ -15,7 +16,7 @@ from typing import BinaryIO
 
 from .downloads import DownloadManager, sweep_stale_work_dirs
 from .env import cache_dir, downloads_dir, find_tools
-from .framing import FramingError, MessageTooLarge, read_message, write_message
+from .framing import FramingError, MessageTooLarge, encode_message, read_message, write_encoded_message
 from . import matching
 from .probe import run_probe
 from .proxy import SSRFGuardProxy
@@ -29,6 +30,7 @@ PROBE_WORKERS = 4
 MAX_PENDING_PROBES = 8
 REVEAL_WORKERS = 2
 THUMBNAIL_WORKERS = 4
+WRITER_JOIN_TIMEOUT = 5.0
 
 
 class _ProbeJob:
@@ -49,7 +51,10 @@ class Host:
         self._ytdlp_cmd = list(ytdlp_cmd)
         self._downloads_dir = downloads_dir
         self._work_dir = work_dir
-        self._write_lock = threading.Lock()
+        self._out_queue: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._out_closed = threading.Event()
+        self._writer_thread = threading.Thread(target=self._writer_loop, name="stdout-writer", daemon=True)
+        self._writer_thread.start()
         self._hello_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hello")
         self._match_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="match")
         self._reveal_pool = ThreadPoolExecutor(max_workers=REVEAL_WORKERS, thread_name_prefix="reveal")
@@ -98,19 +103,39 @@ class Host:
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             self._match_pool.shutdown(wait=True, cancel_futures=True)
             self._hello_pool.shutdown(wait=True, cancel_futures=True)
+            self._shutdown_writer()
             shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
-    def _send(self, obj: dict) -> None:
-        with self._write_lock:
+    def _writer_loop(self) -> None:
+        while True:
+            body = self._out_queue.get()
+            if body is None:
+                return
             try:
-                write_message(self._out, obj)
-            except MessageTooLarge:
-                log.error("dropping oversized message %s", obj.get("id", obj.get("event")))
-                if "id" in obj:
-                    write_message(self._out, {"id": obj["id"], "ok": False, "error": "reply too large"})
+                write_encoded_message(self._out, body)
             except OSError as e:  # The browser went away.
                 log.warning("could not write to the browser: %s", e)
+                self._out_closed.set()
+                return
+
+    def _shutdown_writer(self) -> None:
+        self._out_queue.put(None)
+        self._writer_thread.join(timeout=WRITER_JOIN_TIMEOUT)
+        self._out_closed.set()
+
+    def _send(self, obj: dict) -> None:
+        if self._out_closed.is_set():
+            return
+        try:
+            body = encode_message(obj)
+        except MessageTooLarge:
+            log.error("dropping oversized message %s", obj.get("id", obj.get("event")))
+            if "id" not in obj:
+                return
+            body = encode_message({"id": obj["id"], "ok": False, "error": "reply too large"})
+        if not self._out_closed.is_set():
+            self._out_queue.put(body)
 
     def _dispatch(self, msg: dict) -> None:
         kind = msg.get("type")

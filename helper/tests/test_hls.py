@@ -15,12 +15,13 @@ from bvd.hls import (
     _PinnedHTTPSConnection,
     _PinnedHTTPSHandler,
     _build_opener,
+    _connect_pinned,
     _get_default_https_context,
     _pinned_addrs_for,
     fetch_text,
     hls_summary,
 )
-from bvd.netguard import clear_dns_cache, validate_public_url
+from bvd.netguard import _FAILED_ADDRS, clear_dns_cache, clear_failed_addr_cache, validate_public_url
 
 MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n#EXTINF:6.0,\nc.ts\n#EXTINF:4.5,\nd.ts\n"
 
@@ -55,7 +56,9 @@ class HlsSummaryTest(unittest.TestCase):
 class FetchTextTest(unittest.TestCase):
     def setUp(self):
         clear_dns_cache()
+        clear_failed_addr_cache()
         self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
 
     def test_rejects_non_http_schemes(self):
         for url in ("file:///etc/passwd", "ftp://example.com/x.m3u8", "data:text/plain,#EXTM3U"):
@@ -595,6 +598,145 @@ class FetchTextTest(unittest.TestCase):
                 self.assertIsInstance(outcome.get("exc"), FetchCancelled)
                 self.assertLess(elapsed, 0.2)
 
+    def test_multi_ip_racing_staggers_past_stalled_ip_and_demotes_it(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        real_create_connection = socket.create_connection
+        attempts = []
+        attempts_lock = threading.Lock()
+
+        def fake_create_connection(address, *args, **kwargs):
+            with attempts_lock:
+                attempts.append(address)
+            if address[0] == "2606:2800:220:1::1":
+                hang.wait(timeout=5.0)
+                raise TimeoutError("blackholed ipv6")
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        addrs = ("2606:2800:220:1::1", "93.184.216.34")
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+            started = time.monotonic()
+            body1 = fetch_text(f"http://cdn.example:{port}/media.m3u8", {}, None, timeout=3.0, pinned_addrs=addrs)
+            elapsed1 = time.monotonic() - started
+            first_attempts = list(attempts)
+
+            attempts.clear()
+            started = time.monotonic()
+            body2 = fetch_text(f"http://cdn.example:{port}/media.m3u8", {}, None, timeout=3.0, pinned_addrs=addrs)
+            elapsed2 = time.monotonic() - started
+            second_attempts = list(attempts)
+
+        self.assertEqual(body1, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(body2, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertGreaterEqual(elapsed1, 0.06)
+        self.assertLess(elapsed1, 1.0)
+        self.assertEqual(first_attempts, [("2606:2800:220:1::1", port), ("93.184.216.34", port)])
+        self.assertLess(elapsed2, 0.2)
+        self.assertEqual(second_attempts, [("93.184.216.34", port)])
+
+    def test_cancel_event_interrupts_stalled_connect_promptly(self):
+        cases = (
+            ("single_ip", ("93.184.216.34",)),
+            ("multi_ip", ("2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34")),
+        )
+        for name, addrs in cases:
+            with self.subTest(case=name):
+                clear_failed_addr_cache()
+                entered = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+                late_socks = []
+                late_lock = threading.Lock()
+
+                def stalled_create_connection(address, *args, **kwargs):
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    sock = mock.MagicMock(spec=socket.socket)
+                    with late_lock:
+                        late_socks.append(sock)
+                    return sock
+
+                cancel = threading.Event()
+                outcome = {}
+
+                def run_fetch():
+                    try:
+                        fetch_text(
+                            "http://cdn.example:80/stalled.m3u8",
+                            {},
+                            None,
+                            timeout=15.0,
+                            pinned_addrs=addrs,
+                            cancel_event=cancel,
+                        )
+                    except BaseException as exc:
+                        outcome["exc"] = exc
+
+                with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.5), \
+                     mock.patch("bvd.hls.socket.create_connection", side_effect=stalled_create_connection):
+                    worker = threading.Thread(target=run_fetch)
+                    worker.start()
+                    self.assertTrue(entered.wait(timeout=2.0), "connect attempt did not start")
+                    started = time.monotonic()
+                    cancel.set()
+                    worker.join(timeout=2.0)
+                    elapsed = time.monotonic() - started
+
+                self.assertFalse(worker.is_alive())
+                self.assertIsInstance(outcome.get("exc"), FetchCancelled)
+                self.assertLess(elapsed, 0.2)
+                self.assertEqual(len(_FAILED_ADDRS), 0)
+
+                release.set()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with late_lock:
+                        if late_socks and all(s.close.called for s in late_socks):
+                            break
+                    time.sleep(0.01)
+                with late_lock:
+                    self.assertTrue(late_socks)
+                    for sock in late_socks:
+                        sock.close.assert_called()
+
+    def test_connect_pinned_handles_none_and_global_default_timeout_and_source_address(self):
+        for timeout_arg in (None, socket._GLOBAL_DEFAULT_TIMEOUT):
+            for addrs in (("198.51.100.50",), ("198.51.100.50", "198.51.100.51")):
+                with self.subTest(timeout=timeout_arg, addrs=addrs):
+                    clear_failed_addr_cache()
+                    seen_calls = []
+                    good_sock = mock.MagicMock(spec=socket.socket)
+
+                    def fake_create_connection(address, *args, **kwargs):
+                        seen_calls.append((address, args, kwargs))
+                        return good_sock
+
+                    with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+                        sock = _connect_pinned(addrs, 443, timeout_arg, ("127.0.0.1", 0))
+
+                    self.assertIs(sock, good_sock)
+                    self.assertEqual(seen_calls[0][0], (addrs[0], 443))
+                    self.assertEqual(seen_calls[0][2].get("source_address"), ("127.0.0.1", 0))
+
 
 class ValidatePublicUrlTest(unittest.TestCase):
     def test_pinned_addrs_returns_public_addresses_without_dns_lookup(self):
@@ -646,7 +788,9 @@ class ValidatePublicUrlTest(unittest.TestCase):
 class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
     def setUp(self):
         clear_dns_cache()
+        clear_failed_addr_cache()
         self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
 
     def test_handler_init_does_not_eagerly_create_ssl_context(self):
         with mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
