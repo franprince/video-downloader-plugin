@@ -1,7 +1,15 @@
 import unittest
 from pathlib import Path
 
-from bvd.commands import DONE_PRINT, PARTS_PRINT, PROGRESS_TEMPLATE, build_download_cmd, build_probe_cmd
+from bvd.commands import (
+    ALLOWED_PROTOCOLS_FILTER,
+    DONE_PRINT,
+    FFMPEG_PROTOCOL_WHITELIST,
+    PARTS_PRINT,
+    PROGRESS_TEMPLATE,
+    build_download_cmd,
+    build_probe_cmd,
+)
 from bvd.ytdlp_plugins import PLUGIN_DIR
 
 URL = "https://vimeo.com/76979871"
@@ -53,6 +61,15 @@ class ProbeCmdTest(unittest.TestCase):
         download = build_download_cmd(site(), None, Path("/tmp/x"), False)
         for command in (probe, download):
             self.assertTrue(adjacent(command, "--plugin-dirs", str(PLUGIN_DIR)))
+
+    def test_probe_and_download_include_proxy_and_protocol_restrictions(self):
+        proxy = "http://bvd:secret@127.0.0.1:12345"
+        probe = build_probe_cmd(site(), None, proxy_url=proxy)
+        download = build_download_cmd(site(), None, Path("/tmp/x"), False, proxy_url=proxy)
+        for command in (probe, download):
+            self.assertTrue(adjacent(command, "--proxy", proxy))
+            self.assertTrue(adjacent(command, "--match-filters", ALLOWED_PROTOCOLS_FILTER))
+            self.assertTrue(adjacent(command, "--downloader-args", FFMPEG_PROTOCOL_WHITELIST))
 
 
 class DownloadCmdTest(unittest.TestCase):

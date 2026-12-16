@@ -450,6 +450,80 @@ class HostTest(unittest.TestCase):
             proc.stdin.close()
             proc.stdout.close()
 
+    def test_probe_and_download_receive_guarding_proxy_and_block_ssrf(self):
+        import base64
+        import socket
+        import urllib.parse
+
+        inspector = Path(self._tmp.name) / "inspect_ytdlp.py"
+        record_file = Path(self._tmp.name) / "inspected.jsonl"
+        inspector.write_text(
+            "import base64, json, os, socket, sys, urllib.parse\n"
+            "args = sys.argv[1:]\n"
+            "proxy = args[args.index('--proxy') + 1] if '--proxy' in args else None\n"
+            "proxy_env = {k: os.environ.get(k) for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy')}\n"
+            "statuses = {}\n"
+            "if proxy:\n"
+            "    p = urllib.parse.urlsplit(proxy)\n"
+            "    auth = 'Basic ' + base64.b64encode(f'{p.username}:{p.password}'.encode()).decode()\n"
+            "    for target in ('http://127.0.0.1:80/secret', 'http://169.254.169.254/latest/meta-data/'):\n"
+            "        with socket.create_connection((p.hostname, p.port), timeout=5) as s:\n"
+            "            s.sendall(f'GET {target} HTTP/1.1\\r\\nHost: t\\r\\nProxy-Authorization: {auth}\\r\\n\\r\\n'.encode())\n"
+            "            statuses[target] = s.recv(64).splitlines()[0].decode('ascii', 'replace')\n"
+            "with open(os.environ['BVD_INSPECT_LOG'], 'a') as f:\n"
+            "    f.write(json.dumps({'args': args, 'proxy': proxy, 'env': proxy_env, 'statuses': statuses}) + '\\n')\n"
+            "if '-J' in args:\n"
+            "    print(json.dumps({'title': 'Stream', 'extractor_key': 'Generic', 'formats': []}))\n"
+            "else:\n"
+            "    home = [args[i+1][5:] for i in range(len(args)-1) if args[i]=='-P' and args[i+1].startswith('home:')][0]\n"
+            "    out = os.path.join(home, 'video.mp4')\n"
+            "    with open(out, 'wb') as f: f.write(b'ok')\n"
+            "    print('BVD-PARTS \"1\" []', flush=True)\n"
+            "    print(f'BVD-DONE {json.dumps(out)}', flush=True)\n"
+        )
+        self.env.update({
+            "BVD_YTDLP_CMD": json.dumps([sys.executable, str(inspector)]),
+            "BVD_INSPECT_LOG": str(record_file),
+            "NO_PROXY": "localhost,127.0.0.1",
+            "no_proxy": "localhost,127.0.0.1",
+        })
+        frames = self.converse([
+            {"id": 1, "type": "probe", "url": "http://93.184.216.34:80/stream.m3u8", "kind": "stream",
+             "streamKind": "file", "headers": {}, "cookies": []},
+            {"id": 2, "type": "download", "downloadId": "d-proxy", "url": "http://93.184.216.34:80/stream.m3u8",
+             "kind": "stream", "streamKind": "file", "extractor": None, "referer": None, "headers": {},
+             "cookies": [], "useCookies": False, "title": "Stream", "height": None},
+        ], wait_event="done")
+        self.assertTrue(self.reply(frames, 1)["ok"])
+        self.assertTrue(self.reply(frames, 2)["ok"])
+
+        records = [json.loads(line) for line in record_file.read_text().splitlines()]
+        self.assertEqual(len(records), 2)
+        proxy_urls = {r["proxy"] for r in records}
+        self.assertEqual(len(proxy_urls), 1)
+        proxy_url = next(iter(proxy_urls))
+        parsed = urllib.parse.urlsplit(proxy_url)
+        self.assertEqual(parsed.scheme, "http")
+        self.assertEqual(parsed.hostname, "127.0.0.1")
+        self.assertTrue(parsed.password)
+
+        for rec in records:
+            self.assertEqual(rec["env"]["HTTP_PROXY"], proxy_url)
+            self.assertEqual(rec["env"]["HTTPS_PROXY"], proxy_url)
+            self.assertEqual(rec["env"]["http_proxy"], proxy_url)
+            self.assertEqual(rec["env"]["https_proxy"], proxy_url)
+            self.assertEqual(rec["env"]["NO_PROXY"], "")
+            self.assertEqual(rec["env"]["no_proxy"], "")
+            self.assertTrue(rec["statuses"]["http://127.0.0.1:80/secret"].startswith("HTTP/1.1 403 "))
+            self.assertTrue(rec["statuses"]["http://169.254.169.254/latest/meta-data/"].startswith("HTTP/1.1 403 "))
+
+        # Proxy must be shut down after Host exits and credentials must not appear in stderr.
+        self.stderr.seek(0)
+        stderr_text = self.stderr.read().decode("utf-8", "replace")
+        self.assertNotIn(parsed.password, stderr_text)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", parsed.port), timeout=1)
+
 
 if __name__ == "__main__":
     unittest.main()

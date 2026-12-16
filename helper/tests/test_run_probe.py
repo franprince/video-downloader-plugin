@@ -201,6 +201,25 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
 
+    def test_probe_passes_proxy_flag_and_env(self):
+        proxy = "http://bvd:testsecret@127.0.0.1:44444"
+        seen_env = {}
+        real_popen = __import__("subprocess").Popen
+
+        def spy_popen(cmd, *args, **kwargs):
+            seen_env.update(kwargs.get("env") or {})
+            return real_popen(cmd, *args, **kwargs)
+
+        with mock.patch("bvd.probe.subprocess.Popen", side_effect=spy_popen):
+            reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"), proxy_url=proxy)
+        self.assertTrue(reply["ok"])
+        call = self.calls()[0]
+        self.assertIn("--proxy", call)
+        self.assertEqual(call[call.index("--proxy") + 1], proxy)
+        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
+        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertEqual(seen_env.get("NO_PROXY"), "")
+
     def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
         class OkHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

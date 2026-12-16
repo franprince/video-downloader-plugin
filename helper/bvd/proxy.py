@@ -1,0 +1,458 @@
+"""Local authenticated HTTP and HTTPS CONNECT proxy with SSRF protection and IP pinning."""
+
+import base64
+import binascii
+import errno
+import hmac
+import http.client
+import http.server
+import secrets
+import selectors
+import socket
+import threading
+import urllib.parse
+from collections.abc import Mapping
+import os
+
+from . import netguard
+
+_CONNECT_TIMEOUT = 15.0
+_TUNNEL_IDLE_TIMEOUT = 300.0
+_RELAY_CHUNK_BYTES = 64 * 1024
+_SERVER_POLL_INTERVAL = 0.05
+
+_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+})
+
+
+def proxy_env(proxy_url: str, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess environment routing all HTTP(S) clients (yt-dlp, ffmpeg) through proxy_url."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+        env[key] = proxy_url
+    env["NO_PROXY"] = ""
+    env["no_proxy"] = ""
+    return env
+
+
+def redact_proxy_credentials(text: str, proxy_url: str | None) -> str:
+    """Strip proxy credentials from any text before logging or returning to the extension."""
+    if not text or not proxy_url:
+        return text
+    parsed = urllib.parse.urlsplit(proxy_url)
+    redacted = text
+    if parsed.password:
+        redacted = redacted.replace(parsed.password, "<redacted>")
+    if parsed.username and parsed.password:
+        redacted = redacted.replace(f"{parsed.username}:{parsed.password}@", "<redacted>@")
+    elif parsed.username:
+        redacted = redacted.replace(f"{parsed.username}@", "<redacted>@")
+    return redacted
+
+
+def _abort_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _connect_pinned(addrs: tuple[str, ...], port: int, timeout: float = _CONNECT_TIMEOUT) -> socket.socket:
+    """Open a TCP socket directly to one of the already-validated public IP addresses."""
+    last_err: OSError | None = None
+    for addr in addrs:
+        try:
+            sock = socket.create_connection((addr, port), timeout=timeout)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as e:
+                if e.errno != errno.ENOPROTOOPT:
+                    sock.close()
+                    raise
+            return sock
+        except OSError as e:
+            last_err = e
+    assert last_err is not None
+    raise last_err
+
+
+class _PinnedUpstreamHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, *, pinned_addrs: tuple[str, ...], timeout: float = _CONNECT_TIMEOUT):
+        self._pinned_addrs = pinned_addrs
+        super().__init__(host, port, timeout=timeout)
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned(self._pinned_addrs, self.port, timeout=self.timeout)
+
+
+def _parse_connect_target(authority: str) -> tuple[str, int, str]:
+    """Parse CONNECT host:port authority. Returns (host, port, canonical_https_url) or raises ValueError."""
+    if not authority or any(ch in authority for ch in ("/", "?", "#", "@", " ", "\t", "\r", "\n")):
+        raise ValueError("invalid CONNECT target")
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1 or end + 1 >= len(authority) or authority[end + 1] != ":":
+            raise ValueError("invalid IPv6 CONNECT target")
+        host = authority[1:end]
+        port_str = authority[end + 2:]
+    else:
+        if authority.count(":") != 1:
+            raise ValueError("CONNECT target must include host:port")
+        host, port_str = authority.split(":", 1)
+    if not host or not port_str.isdigit():
+        raise ValueError("invalid CONNECT host or port")
+    port = int(port_str)
+    if not (1 <= port <= 65535):
+        raise ValueError("CONNECT port out of range")
+    url_host = f"[{host}]" if ":" in host else host
+    return host, port, f"https://{url_host}:{port}"
+
+
+def _connection_header_tokens(headers: Mapping[str, str]) -> set[str]:
+    tokens: set[str] = set()
+    for header_name in ("Connection", "Proxy-Connection"):
+        for value in headers.get_all(header_name, []) if hasattr(headers, "get_all") else [headers.get(header_name, "")]:
+            if not value:
+                continue
+            for item in value.split(","):
+                token = item.strip().lower()
+                if token:
+                    tokens.add(token)
+    return tokens
+
+
+class _GuardingProxyServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, handler_cls, *, expected_auth: bytes):
+        self.expected_auth = expected_auth
+        self._sockets_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        self._closed = False
+        super().__init__(server_address, handler_cls)
+
+    def register_socket(self, sock: socket.socket) -> bool:
+        with self._sockets_lock:
+            if self._closed:
+                return False
+            self._active_sockets.add(sock)
+            return True
+
+    def unregister_socket(self, sock: socket.socket) -> None:
+        with self._sockets_lock:
+            self._active_sockets.discard(sock)
+
+    def close_active_sockets(self) -> None:
+        with self._sockets_lock:
+            self._closed = True
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            _abort_socket(sock)
+
+
+class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    rbufsize = 0  # Keep self.connection aligned after headers for CONNECT tunneling.
+
+    def log_message(self, format: str, *args) -> None:
+        # Never log proxy credentials, cookies, or request details to stderr.
+        return
+
+    def _send_plain(self, code: int, reason: str, body: str = "", extra_headers: dict[str, str] | None = None) -> None:
+        payload = body.encode("utf-8")
+        self.send_response(code, reason)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if payload and self.command != "HEAD":
+            self.wfile.write(payload)
+        self.close_connection = True
+
+    def _authenticate(self) -> bool:
+        header = self.headers.get("Proxy-Authorization")
+        if header:
+            parts = header.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "basic":
+                try:
+                    decoded = base64.b64decode(parts[1].strip(), validate=True)
+                except (ValueError, binascii.Error):
+                    decoded = b""
+                if hmac.compare_digest(decoded, self.server.expected_auth):
+                    return True
+        self._send_plain(
+            407,
+            "Proxy Authentication Required",
+            "Proxy authentication required",
+            {"Proxy-Authenticate": 'Basic realm="bvd-proxy"'},
+        )
+        return False
+
+    def do_CONNECT(self) -> None:
+        if not self._authenticate():
+            return
+        try:
+            _host, port, target_url = _parse_connect_target(self.path)
+        except ValueError as e:
+            self._send_plain(400, "Bad Request", str(e))
+            return
+
+        try:
+            addrs = netguard.validate_public_url(target_url)
+        except ValueError as e:
+            self._send_plain(403, "Forbidden", str(e))
+            return
+
+        try:
+            upstream = _connect_pinned(addrs, port, timeout=_CONNECT_TIMEOUT)
+        except OSError:
+            self._send_plain(502, "Bad Gateway", "Upstream connection failed")
+            return
+
+        if not self.server.register_socket(upstream) or not self.server.register_socket(self.connection):
+            self.server.unregister_socket(upstream)
+            self.server.unregister_socket(self.connection)
+            _abort_socket(upstream)
+            self.close_connection = True
+            return
+
+        try:
+            self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            self.wfile.flush()
+            self._relay_tunnel(self.connection, upstream)
+        except OSError:
+            pass
+        finally:
+            self.server.unregister_socket(upstream)
+            self.server.unregister_socket(self.connection)
+            _abort_socket(upstream)
+            self.close_connection = True
+
+    def _relay_tunnel(self, client_sock: socket.socket, upstream_sock: socket.socket) -> None:
+        client_sock.settimeout(_TUNNEL_IDLE_TIMEOUT)
+        upstream_sock.settimeout(_TUNNEL_IDLE_TIMEOUT)
+        peers = {client_sock: upstream_sock, upstream_sock: client_sock}
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(client_sock, selectors.EVENT_READ)
+            sel.register(upstream_sock, selectors.EVENT_READ)
+            while sel.get_map():
+                events = sel.select(timeout=_TUNNEL_IDLE_TIMEOUT)
+                if not events:
+                    return
+                for key, _ in events:
+                    src = key.fileobj
+                    dst = peers[src]
+                    try:
+                        data = src.recv(_RELAY_CHUNK_BYTES)
+                    except OSError:
+                        return
+                    if not data:
+                        sel.unregister(src)
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            return
+                        continue
+                    try:
+                        dst.sendall(data)
+                    except OSError:
+                        return
+        finally:
+            sel.close()
+
+    def _read_request_body(self) -> bytes | None:
+        transfer_encoding = self.headers.get("Transfer-Encoding", "")
+        if "chunked" in transfer_encoding.lower():
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    raise ValueError("incomplete chunked request")
+                size_str = line.split(b";", 1)[0].strip()
+                size = int(size_str, 16)
+                if size == 0:
+                    # Drain trailer headers until blank line.
+                    while True:
+                        trailer = self.rfile.readline()
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    raise ValueError("truncated chunked request")
+                chunks.append(data)
+                crlf = self.rfile.read(2)
+                if crlf != b"\r\n":
+                    raise ValueError("malformed chunk terminator")
+            return b"".join(chunks)
+
+        length_hdr = self.headers.get("Content-Length")
+        if length_hdr is None:
+            return None
+        length = int(length_hdr)
+        if length < 0:
+            raise ValueError("negative Content-Length")
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("truncated request body")
+        return data
+
+    def _handle_http(self) -> None:
+        if not self._authenticate():
+            return
+
+        parsed = urllib.parse.urlsplit(self.path)
+        if not parsed.scheme:
+            self._send_plain(400, "Bad Request", "Proxy requires an absolute URI")
+            return
+
+        try:
+            addrs = netguard.validate_public_url(self.path)
+        except ValueError as e:
+            self._send_plain(403, "Forbidden", str(e))
+            return
+
+        if parsed.scheme != "http" or not parsed.netloc:
+            self._send_plain(403, "Forbidden", "Use CONNECT for HTTPS requests")
+            return
+
+        try:
+            body = self._read_request_body()
+        except ValueError as e:
+            self._send_plain(400, "Bad Request", str(e))
+            return
+
+        port = parsed.port or 80
+        host = parsed.hostname or ""
+        target_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+        hop_by_hop = _HOP_BY_HOP_HEADERS | _connection_header_tokens(self.headers)
+        out_headers: list[tuple[str, str]] = []
+        has_host = False
+        for name, value in self.headers.items():
+            lower = name.lower()
+            if lower in hop_by_hop:
+                continue
+            if lower == "host":
+                has_host = True
+            if lower == "content-length" and body is not None:
+                continue
+            out_headers.append((name, value))
+        if not has_host:
+            out_headers.append(("Host", parsed.netloc))
+        if body is not None:
+            out_headers.append(("Content-Length", str(len(body))))
+        out_headers.append(("Connection", "close"))
+
+        conn = _PinnedUpstreamHTTPConnection(host, port, pinned_addrs=addrs, timeout=_CONNECT_TIMEOUT)
+        try:
+            conn.connect()
+            if conn.sock is not None and not self.server.register_socket(conn.sock):
+                conn.close()
+                self.close_connection = True
+                return
+            conn.putrequest(self.command, target_path, skip_host=True, skip_accept_encoding=True)
+            for name, value in out_headers:
+                conn.putheader(name, value)
+            conn.endheaders(body)
+            resp = conn.getresponse()
+
+            self.send_response(resp.status, resp.reason)
+            resp_hop_by_hop = _HOP_BY_HOP_HEADERS | _connection_header_tokens(resp.headers)
+            for name, value in resp.getheaders():
+                if name.lower() in resp_hop_by_hop:
+                    continue
+                self.send_header(name, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if self.command != "HEAD" and resp.status not in (204, 304) and not (100 <= resp.status < 200):
+                while True:
+                    chunk = resp.read(_RELAY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            self.wfile.flush()
+        except OSError:
+            if not getattr(self, "_headers_sent", False):
+                try:
+                    self._send_plain(502, "Bad Gateway", "Upstream request failed")
+                except OSError:
+                    pass
+        finally:
+            if conn.sock is not None:
+                self.server.unregister_socket(conn.sock)
+            conn.close()
+            self.close_connection = True
+
+    def end_headers(self) -> None:
+        self._headers_sent = True
+        super().end_headers()
+
+    do_GET = _handle_http
+    do_HEAD = _handle_http
+    do_POST = _handle_http
+    do_PUT = _handle_http
+    do_DELETE = _handle_http
+    do_OPTIONS = _handle_http
+    do_PATCH = _handle_http
+
+
+class SSRFGuardProxy:
+    """In-process local HTTP/HTTPS CONNECT proxy bound to 127.0.0.1 with per-instance auth."""
+
+    def __init__(self) -> None:
+        self._username = "bvd"
+        self._password = secrets.token_hex(24)
+        expected_auth = f"{self._username}:{self._password}".encode("ascii")
+        self._server = _GuardingProxyServer(("127.0.0.1", 0), _GuardingProxyHandler, expected_auth=expected_auth)
+        self.host, self.port = self._server.server_address
+        self.url = f"http://{self._username}:{self._password}@{self.host}:{self.port}"
+        self._closed = False
+        self._close_lock = threading.Lock()
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": _SERVER_POLL_INTERVAL},
+            name="ssrf-proxy",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._server.close_active_sockets()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5.0)
+
+    def __enter__(self) -> "SSRFGuardProxy":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
