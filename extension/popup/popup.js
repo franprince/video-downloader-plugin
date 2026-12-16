@@ -231,6 +231,24 @@ function downloadTag(d) {
   return typeTag({ source: r.kind, kind: r.streamKind, extractor: r.extractor, url: r.url });
 }
 
+function patchDownloadProgress(entry, percent, speed) {
+  const { refs } = entry;
+  if (!refs?.bar) return;
+  const fillPercent = clampPercent(percent);
+  if (entry.lastPercent === fillPercent && entry.lastSpeed === speed) return;
+  if (entry.lastPercent !== fillPercent) {
+    const pctValue = Math.floor(fillPercent);
+    refs.bar.setAttribute("aria-valuenow", String(pctValue));
+    refs.fill.setAttribute("style", `width: ${fillPercent}%`);
+    refs.pct.textContent = `${pctValue}%`;
+    entry.lastPercent = fillPercent;
+  }
+  if (entry.lastSpeed !== speed) {
+    refs.speed.textContent = formatSpeed(speed);
+    entry.lastSpeed = speed;
+  }
+}
+
 function rowView(row) {
   if (row.rowKind === "download") {
     const d = row.download;
@@ -258,21 +276,8 @@ function rowView(row) {
         };
       },
       patch: (entry) => {
-        const { refs } = entry;
-        if (d.state !== "downloading" || !refs.bar) return;
-        const fillPercent = clampPercent(d.percent);
-        if (entry.lastPercent === fillPercent && entry.lastSpeed === d.speed) return;
-        if (entry.lastPercent !== fillPercent) {
-          const pctValue = Math.floor(fillPercent);
-          refs.bar.setAttribute("aria-valuenow", String(pctValue));
-          refs.fill.setAttribute("style", `width: ${fillPercent}%`);
-          refs.pct.textContent = `${pctValue}%`;
-          entry.lastPercent = fillPercent;
-        }
-        if (entry.lastSpeed !== d.speed) {
-          refs.speed.textContent = formatSpeed(d.speed);
-          entry.lastSpeed = d.speed;
-        }
+        if (d.state !== "downloading") return;
+        patchDownloadProgress(entry, d.percent, d.speed);
       },
     };
   }
@@ -426,7 +431,12 @@ async function init() {
   }
   port = chrome.runtime.connect({ name: "popup" });
   port.onMessage.addListener((msg) => {
-    if (msg.type === "state") render(msg);
+    if (msg.type === "state") {
+      render(msg);
+    } else if (msg.type === "progress") {
+      const entry = rendered.get(`download:${msg.downloadId}`);
+      if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
+    }
   });
   send({ type: "subscribe", tabId });
 }

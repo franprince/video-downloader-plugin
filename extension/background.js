@@ -5,7 +5,7 @@ import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
-import { broadcastState, buildPopupState } from "./lib/popup-state.js";
+import { broadcastProgress, broadcastState, buildPopupState } from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
@@ -221,7 +221,10 @@ function retry(downloadId) {
   launch(request, old.tabId);
 }
 
-downloads.onChange(() => broadcast());
+downloads.onChange((change) => {
+  if (change?.type === "progress") broadcastProgress(popups, change);
+  else broadcast();
+});
 
 // ---------------------------------------------------------------- popup
 

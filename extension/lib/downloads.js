@@ -59,10 +59,16 @@ export class DownloadStore {
   apply(event) {
     const d = this._downloads.get(event.downloadId);
     if (!d) return;
+    let change;
     switch (event.event) {
-      case "progress":
+      case "progress": {
+        const steadyProgress = d.state === "downloading";
         Object.assign(d, { state: "downloading", percent: event.percent, speed: event.speed });
+        if (steadyProgress) {
+          change = { type: "progress", downloadId: d.downloadId, percent: d.percent, speed: d.speed };
+        }
         break;
+      }
       case "merging":
         d.state = "merging";
         break;
@@ -79,7 +85,7 @@ export class DownloadStore {
         return;
     }
     if (event.event !== "progress" && event.event !== "merging") this._persist();
-    this._changed();
+    this._changed(change);
   }
 
   dismiss(downloadId) {
@@ -109,7 +115,7 @@ export class DownloadStore {
     this._storage.set({ [STORAGE_KEY]: finished.slice(0, KEEP_FINISHED) }).catch((e) => console.error("saving downloads failed", e));
   }
 
-  _changed() {
-    this._listeners.forEach((fn) => fn());
+  _changed(change) {
+    this._listeners.forEach((fn) => fn(change));
   }
 }
