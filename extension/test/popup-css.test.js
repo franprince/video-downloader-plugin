@@ -52,6 +52,24 @@ test("prefers-reduced-motion disables .fill transitions and indeterminate slide 
   assert.match(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
 });
 
+test(".banner.connecting uses calm card styling without an error border", () => {
+  const block = extractBlock(css, /\.banner\.connecting\s*\{/);
+  assert.match(block, /\bbackground\s*:\s*var\(--card\)/i);
+  assert.match(block, /\bborder-color\s*:\s*transparent\b/i);
+});
+
+test(".actions .reveal right-aligns Show in folder", () => {
+  const block = extractBlock(css, /\.actions\s+\.reveal\s*\{/);
+  assert.match(block, /\bmargin-left\s*:\s*auto\b/i);
+});
+
+test(".error.expanded removes the two-line clamp inline", () => {
+  const block = extractBlock(css, /\.error\.expanded\s*\{/);
+  assert.match(block, /\bdisplay\s*:\s*block\b/i);
+  assert.match(block, /-webkit-line-clamp\s*:\s*unset\b/i);
+  assert.match(block, /\boverflow\s*:\s*visible\b/i);
+});
+
 function parsePx(block, property) {
   const match = new RegExp(`\\b${property}\\s*:\\s*(\\d+(?:\\.\\d+)?)px\\b`, "i").exec(block);
   assert.ok(match, `Expected ${property} in px inside CSS block:\n${block}`);
@@ -105,4 +123,3 @@ test(".dismiss meets 24x24px target size, centers content, has hover background,
   const titleClearanceBlock = extractBlock(css, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
   assert.ok(parsePx(titleClearanceBlock, "padding-right") >= 28);
 });
-

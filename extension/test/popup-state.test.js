@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { broadcastState, buildPopupState, projectDownload, projectItem } from "../lib/popup-state.js";
+import { broadcastState, buildPopupState, handleRevealRequest, projectDownload, projectItem } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
@@ -354,4 +354,58 @@ test("broadcastState deletes ports that throw on postMessage", () => {
   assert.equal(popups.has(brokenPort), false);
   assert.equal(popups.has(okPort), true);
   assert.deepEqual(okReceived, [{ type: "state", tabId: 1 }]);
+});
+
+test("handleRevealRequest sends reveal_error to requesting port when helper.request rejects", async () => {
+  const received = [];
+  const warnings = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const otherReceived = [];
+  const otherPort = { postMessage: (msg) => otherReceived.push(msg) };
+  const popups = new Map([
+    [port, 1],
+    [otherPort, 1],
+  ]);
+  const calls = [];
+  const helper = {
+    request(type, fields) {
+      calls.push({ type, fields });
+      return Promise.reject(new Error("File not found"));
+    },
+  };
+
+  await handleRevealRequest({
+    helper,
+    popups,
+    port,
+    msg: { type: "reveal", downloadId: "dl-42", path: "/tmp/missing.mp4" },
+    warn: (...args) => warnings.push(args),
+  });
+
+  assert.deepEqual(calls, [{ type: "reveal", fields: { path: "/tmp/missing.mp4" } }]);
+  assert.deepEqual(received, [{ type: "reveal_error", downloadId: "dl-42", message: "File not found" }]);
+  assert.deepEqual(otherReceived, []);
+  assert.equal(warnings.length, 1);
+});
+
+test("handleRevealRequest ignores disconnected port when reveal fails", async () => {
+  const brokenPort = {
+    postMessage() {
+      throw new Error("Disconnected");
+    },
+  };
+  const popups = new Map([[brokenPort, 1]]);
+  const helper = {
+    request: () => Promise.reject(new Error("File not found")),
+  };
+
+  await handleRevealRequest({
+    helper,
+    popups,
+    port: brokenPort,
+    msg: { type: "reveal", downloadId: "dl-99", path: "/tmp/missing.mp4" },
+    warn: () => {},
+  });
+
+  assert.equal(popups.has(brokenPort), false);
 });
