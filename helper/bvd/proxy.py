@@ -28,6 +28,23 @@ _UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is estab
 _TUNNEL_IDLE_TIMEOUT = 300.0
 _RELAY_CHUNK_BYTES = 64 * 1024
 _SERVER_POLL_INTERVAL = 0.05
+_MAX_CONCURRENT_CONNECTIONS = 64
+_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
+_MAX_CHUNK_LINE_BYTES = 64 * 1024
+
+_OVERLOADED_BODY = b"Too many concurrent connections"
+_OVERLOADED_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n"
+    b"Content-Length: " + str(len(_OVERLOADED_BODY)).encode("ascii") + b"\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+    + _OVERLOADED_BODY
+)
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds _MAX_REQUEST_BODY_BYTES."""
 
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
@@ -306,12 +323,47 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, server_address, handler_cls, *, expected_auth: bytes):
+    def __init__(
+        self,
+        server_address,
+        handler_cls,
+        *,
+        expected_auth: bytes,
+        max_connections: int | None = None,
+    ):
         self.expected_auth = expected_auth
         self._sockets_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
         self._closed = False
+        limit = _MAX_CONCURRENT_CONNECTIONS if max_connections is None else max_connections
+        self._conn_semaphore = threading.BoundedSemaphore(max(1, limit))
         super().__init__(server_address, handler_cls)
+
+    @staticmethod
+    def _reject_overloaded(request: socket.socket) -> None:
+        try:
+            request.setblocking(False)
+            request.send(_OVERLOADED_RESPONSE)
+        except OSError:
+            pass
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_semaphore.acquire(blocking=False):
+            self._reject_overloaded(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_semaphore.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
 
     def register_socket(self, sock: socket.socket) -> bool:
         with self._sockets_lock:
@@ -500,23 +552,33 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         transfer_encoding = self.headers.get("Transfer-Encoding", "")
         if "chunked" in transfer_encoding.lower():
             chunks: list[bytes] = []
+            total_bytes = 0
             while True:
-                line = self.rfile.readline()
+                line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
                 if not line:
                     raise ValueError("incomplete chunked request")
+                if len(line) > _MAX_CHUNK_LINE_BYTES:
+                    raise ValueError("chunk size line too long")
                 size_str = line.split(b";", 1)[0].strip()
                 size = int(size_str, 16)
+                if size < 0:
+                    raise ValueError("negative chunk size")
                 if size == 0:
                     # Drain trailer headers until blank line.
                     while True:
-                        trailer = self.rfile.readline()
+                        trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                        if len(trailer) > _MAX_CHUNK_LINE_BYTES:
+                            raise ValueError("chunk trailer line too long")
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
+                if size > _MAX_REQUEST_BODY_BYTES - total_bytes:
+                    raise _PayloadTooLargeError("Request body too large")
                 data = self._read_exact(size)
                 if len(data) != size:
                     raise ValueError("truncated chunked request")
                 chunks.append(data)
+                total_bytes += size
                 crlf = self._read_exact(2)
                 if crlf != b"\r\n":
                     raise ValueError("malformed chunk terminator")
@@ -528,6 +590,8 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         length = int(length_hdr)
         if length < 0:
             raise ValueError("negative Content-Length")
+        if length > _MAX_REQUEST_BODY_BYTES:
+            raise _PayloadTooLargeError("Request body too large")
         if length == 0:
             return b""
         data = self._read_exact(length)
@@ -556,6 +620,9 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             body = self._read_request_body()
+        except _PayloadTooLargeError as e:
+            self._send_plain(413, "Content Too Large", str(e))
+            return
         except ValueError as e:
             self._send_plain(400, "Bad Request", str(e))
             return
