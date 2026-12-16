@@ -1,6 +1,7 @@
 // Coordinates stream probing and defers thumbnail/probe work for streams hidden
 // behind a site match until they become visible.
 
+import { createActiveTabTracker } from "./active-tabs.js";
 import {
   MAX_CONCURRENT_PROBES_GLOBAL,
   MAX_CONCURRENT_PROBES_PER_TAB,
@@ -22,11 +23,11 @@ export function requestFields(item) {
 
 export function createProbeController({
   tabs, getTab, queryTabs = null, addThumbnail, collectCookies, helper, checkSite,
+  activeTabs = createActiveTabTracker({ queryTabs }),
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
 }) {
   const navGenerations = new Map(); // tabId -> number
-  const activeByWindow = new Map(); // windowId -> tabId
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
     maxConcurrentGlobal,
@@ -50,62 +51,29 @@ export function createProbeController({
     },
   });
 
-  function isActiveInAnyWindow(tabId) {
-    for (const activeTabId of activeByWindow.values()) {
-      if (activeTabId === tabId) return true;
-    }
-    return false;
-  }
+  activeTabs.subscribe({
+    onPromote: (tabId) => scheduler.promoteTab(tabId),
+    onDemote: (tabId) => scheduler.demoteTab(tabId),
+  });
 
   function isActiveTab(tabId) {
-    return scheduler.isActiveTab(tabId);
+    return activeTabs.isActiveTab(tabId);
   }
 
-  function onTabActivated({ tabId, windowId = 0 }) {
-    const prevTabId = activeByWindow.get(windowId);
-    if (prevTabId !== undefined && prevTabId !== tabId) {
-      activeByWindow.set(windowId, tabId);
-      if (!isActiveInAnyWindow(prevTabId)) {
-        scheduler.demoteTab(prevTabId);
-      }
-    } else {
-      activeByWindow.set(windowId, tabId);
-    }
-    scheduler.promoteTab(tabId);
+  function onTabActivated(activeInfo) {
+    activeTabs.onTabActivated(activeInfo);
   }
 
   function onTabRemoved(tabId) {
-    let wasActive = false;
-    for (const [windowId, activeTabId] of activeByWindow) {
-      if (activeTabId === tabId) {
-        activeByWindow.delete(windowId);
-        wasActive = true;
-      }
-    }
-    if (wasActive || scheduler.isActiveTab(tabId)) {
+    activeTabs.onTabRemoved(tabId);
+    if (scheduler.isActiveTab(tabId)) {
       scheduler.demoteTab(tabId);
     }
     cancelTab(tabId);
   }
 
-  async function syncActiveTabs() {
-    if (!queryTabs) return;
-    const activeTabs = await queryTabs({ active: true });
-    const prevActive = new Set(activeByWindow.values());
-    activeByWindow.clear();
-    const nextActive = new Set();
-    for (const tab of activeTabs) {
-      if (tab.id >= 0) {
-        activeByWindow.set(tab.windowId ?? 0, tab.id);
-        nextActive.add(tab.id);
-      }
-    }
-    for (const tabId of prevActive) {
-      if (!nextActive.has(tabId)) scheduler.demoteTab(tabId);
-    }
-    for (const tabId of nextActive) {
-      scheduler.promoteTab(tabId);
-    }
+  function syncActiveTabs() {
+    return activeTabs.syncActiveTabs();
   }
 
   function clear() {
