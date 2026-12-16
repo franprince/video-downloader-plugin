@@ -59,6 +59,12 @@ test(".banner.connecting uses calm card styling without an error border", () => 
   assert.match(block, /\bborder-color\s*:\s*transparent\b/i);
 });
 
+test(".banner code wraps at word boundaries without word-break: break-all", () => {
+  const block = extractBlock(css, /\.banner\s+code\s*\{/);
+  assert.match(block, /\boverflow-wrap\s*:\s*anywhere\b/i);
+  assert.doesNotMatch(block, /\bword-break\s*:\s*break-all\b/i);
+});
+
 test(".actions .reveal right-aligns Show in folder", () => {
   const block = extractBlock(css, /\.actions\s+\.reveal\s*\{/);
   assert.match(block, /\bmargin-left\s*:\s*auto\b/i);
@@ -318,8 +324,20 @@ test(".split wraps within container width to avoid horizontal overflow", () => {
   assert.match(block, /\bmax-width\s*:\s*100%\s*(?:;|$)/i);
 });
 
-test("narrow viewport media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
-  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)\s*\{/);
+test("ready-item .actions unifies right alignment for .quality and wrapped .split controls", () => {
+  const actionsQualityBlock = extractBlock(css, /\.actions:has\(\s*>\s*\.quality\s*\)\s*\{/);
+  assert.match(actionsQualityBlock, /\bjustify-content\s*:\s*flex-end\b/i);
+
+  const qualityBlock = extractBlock(css, /(?:^|\n)\s*\.quality\s*\{/);
+  assert.doesNotMatch(qualityBlock, /\bmargin-left\s*:\s*auto\b/i);
+
+  const qualitySplitBlock = extractBlock(css, /\.quality\s*\+\s*\.split\s*\{/);
+  assert.match(qualitySplitBlock, /\bmargin-left\s*:\s*0(?:px)?\s*(?:;|$)/i);
+});
+
+test("font-relative 22.5em media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
+  assert.doesNotMatch(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)/i);
+  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*22\.5em\s*\)\s*\{/);
 
   const cardBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.card\s*\{/);
   assert.match(cardBlock, /\bflex-direction\s*:\s*column\b/i);
@@ -331,4 +349,17 @@ test("narrow viewport media query stacks cards, compacts thumbnails, and removes
 
   const titleClearanceBlock = extractBlock(mediaBlock, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
   assert.match(titleClearanceBlock, /\bpadding-right\s*:\s*0(?:px)?\s*(?:;|$)/i);
+});
+
+test(".primary hover style keeps base accent background for aria-disabled=\"true\" buttons", () => {
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.primary:hover\s*\{/);
+
+  const primaryHover = extractBlock(css, /(?:^|\n)\s*\.primary:not\(:disabled\):hover\s*\{/);
+  assert.match(primaryHover, /\bbackground\s*:\s*var\(--accent-hover\)/i);
+
+  const primaryAriaDisabledHover = extractBlock(
+    css,
+    /(?:^|\n)\s*\.primary\[aria-disabled="true"\]:hover\s*\{/,
+  );
+  assert.match(primaryAriaDisabledHover, /\bbackground\s*:\s*var\(--accent\)/i);
 });
