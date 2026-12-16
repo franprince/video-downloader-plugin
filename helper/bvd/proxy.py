@@ -6,6 +6,7 @@ import errno
 import hmac
 import http.client
 import http.server
+import io
 import secrets
 import selectors
 import socket
@@ -171,7 +172,7 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
 
 class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    rbufsize = 0  # Keep self.connection aligned after headers for CONNECT tunneling.
+    rbufsize = -1  # Buffer header/chunk reads; do_CONNECT drains any buffered bytes before raw relay.
     timeout = _CLIENT_HEADER_TIMEOUT
 
     def setup(self) -> None:
@@ -190,7 +191,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             self.server.unregister_socket(self.connection)
 
     def _read_exact(self, size: int) -> bytes:
-        """rfile is unbuffered, so one read() may return less than a body split across TCP segments."""
+        """Read up to size bytes from self.rfile, looping until size bytes are read or EOF is reached."""
         chunks: list[bytes] = []
         remaining = size
         while remaining > 0:
@@ -200,6 +201,19 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
+
+    def _drain_rfile_buffer(self) -> bytes:
+        """Drain any bytes already buffered in self.rfile without blocking on self.connection."""
+        if not isinstance(self.rfile, io.BufferedReader):
+            return b""
+        prev_timeout = self.connection.gettimeout()
+        self.connection.setblocking(False)
+        try:
+            return self.rfile.read1()
+        except BlockingIOError:
+            return b""
+        finally:
+            self.connection.settimeout(prev_timeout)
 
     def log_message(self, format: str, *args) -> None:
         # Never log proxy credentials, cookies, or request details to stderr.
@@ -267,7 +281,8 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         try:
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self.wfile.flush()
-            self._relay_tunnel(self.connection, upstream)
+            buffered = self._drain_rfile_buffer()
+            self._relay_tunnel(self.connection, upstream, initial_client_data=buffered)
         except OSError:
             pass
         finally:
@@ -275,9 +290,19 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             _abort_socket(upstream)
             self.close_connection = True
 
-    def _relay_tunnel(self, client_sock: socket.socket, upstream_sock: socket.socket) -> None:
+    def _relay_tunnel(
+        self,
+        client_sock: socket.socket,
+        upstream_sock: socket.socket,
+        initial_client_data: bytes = b"",
+    ) -> None:
         client_sock.settimeout(_TUNNEL_IDLE_TIMEOUT)
         upstream_sock.settimeout(_TUNNEL_IDLE_TIMEOUT)
+        if initial_client_data:
+            try:
+                upstream_sock.sendall(initial_client_data)
+            except OSError:
+                return
         peers = {client_sock: upstream_sock, upstream_sock: client_sock}
         sel = selectors.DefaultSelector()
         try:

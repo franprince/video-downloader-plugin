@@ -281,6 +281,71 @@ class SSRFGuardProxyTest(unittest.TestCase):
         self.assertEqual(dns_calls, ["tunnel.example"])
         self.assertEqual(connected_addrs, [("93.184.216.34", echo_port)])
 
+    def test_connect_forwards_pipelined_payload_in_order(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        echo_port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        def echo_server():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(5)
+                    received = []
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        received.append(chunk)
+                    conn.sendall(b"ECHO:" + b"".join(received))
+
+        t = threading.Thread(target=echo_server, daemon=True)
+        t.start()
+
+        auth = _auth_header(self.proxy.url)
+        connect_head = (
+            f"CONNECT tunnel.example:{echo_port} HTTP/1.1\r\n"
+            f"Host: tunnel.example:{echo_port}\r\n"
+            f"Proxy-Authorization: {auth}\r\n\r\n"
+        ).encode("ascii")
+
+        cases = [
+            ("small-pipelined-and-half-close", b"pipelined-client-hello", b""),
+            # Exceeds 8 KiB BufferedReader buffer so payload spans rfile buffer and kernel socket buffer.
+            ("large-pipelined-spanning-buffer", bytes(range(256)) * 64, b"-trailing-bytes"),
+        ]
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            for label, pipelined, follow_up in cases:
+                with self.subTest(case=label):
+                    with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
+                        sock.sendall(connect_head + pipelined)
+                        if not follow_up:
+                            sock.shutdown(socket.SHUT_WR)
+                        header_buf = b""
+                        while b"\r\n\r\n" not in header_buf:
+                            chunk = sock.recv(4096)
+                            self.assertTrue(chunk)
+                            header_buf += chunk
+                        head, _, rest = header_buf.partition(b"\r\n\r\n")
+                        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+                        if follow_up:
+                            sock.sendall(follow_up)
+                            sock.shutdown(socket.SHUT_WR)
+                        reply_chunks = [rest] if rest else []
+                        while True:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            reply_chunks.append(chunk)
+                    self.assertEqual(b"".join(reply_chunks), b"ECHO:" + pipelined + follow_up)
+
     def test_supports_concurrent_requests_without_serializing(self):
         barrier = threading.Barrier(4)
 
@@ -426,6 +491,70 @@ class PlainHttpRelayTest(unittest.TestCase):
         self.assertTrue(resp.startswith(b"HTTP/1.1 200 "), resp[:120])
         self.assertTrue(resp.endswith(b"\r\n\r\nok"), resp[-40:])
         self.assertTrue(upstream.requests[0].endswith(b"\r\n\r\n0123456789"), upstream.requests[0][-40:])
+
+    def test_chunked_post_request_with_multiple_chunks_and_trailers(self):
+        expected_body = b"hello brave world!"
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            body_length=len(expected_body),
+        )
+        req = (
+            f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Trailer: X-Checksum, X-Extra\r\n"
+            f"\r\n"
+            f"5\r\nhello\r\n"
+            f"7;ext=1\r\n brave \r\n"
+            f"6\r\nworld!\r\n"
+            f"0\r\n"
+            f"X-Checksum: sha256=deadbeef\r\n"
+            f"X-Extra: trailing-value\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 "), resp[:120])
+        self.assertTrue(resp.endswith(b"\r\n\r\nok"), resp[-40:])
+        self.assertEqual(len(upstream.requests), 1)
+        up_head, _, up_body = upstream.requests[0].partition(b"\r\n\r\n")
+        self.assertIn(f"content-length: {len(expected_body)}".encode("ascii"), up_head.lower())
+        self.assertEqual(up_body, expected_body)
+
+    def test_request_reads_are_buffered_not_one_byte_per_syscall(self):
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        )
+        # Build a ~1 KB request with multiple headers.
+        filler_headers = "".join(f"X-Pad-{i:02d}: {'a' * 60}\r\n" for i in range(12))
+        req = (
+            f"GET http://media.example:{upstream.port}/segment.ts HTTP/1.1\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"{filler_headers}\r\n"
+        ).encode("ascii")
+        self.assertGreaterEqual(len(req), 950)
+
+        read_sizes: list[int] = []
+        orig_readinto = socket.SocketIO.readinto
+        proxy_addr = (self.proxy.host, self.proxy.port)
+
+        def counting_readinto(sock_io, buf):
+            try:
+                is_proxy_client = sock_io._sock.getsockname() == proxy_addr
+            except OSError:
+                is_proxy_client = False
+            if is_proxy_client:
+                read_sizes.append(len(buf))
+            return orig_readinto(sock_io, buf)
+
+        with mock.patch.object(socket.SocketIO, "readinto", counting_readinto):
+            resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 "), resp[:120])
+        self.assertGreater(len(read_sizes), 0)
+        self.assertLessEqual(len(read_sizes), 4, f"expected buffered reads, got {len(read_sizes)} calls: {read_sizes[:10]}")
+        self.assertTrue(all(size > 1 for size in read_sizes), f"unexpected 1-byte readinto calls: {read_sizes[:10]}")
 
     def test_complete_chunked_upstream_is_relayed_chunked_with_terminator(self):
         upstream = self.upstream(lambda conn, _req: conn.sendall(
