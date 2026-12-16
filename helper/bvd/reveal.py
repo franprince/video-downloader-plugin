@@ -21,6 +21,9 @@ def reveal(path: Path) -> None:
         log.warning("FileManager1.ShowItems failed (%s), opening the folder instead", e)
         parent = path.parent
         if not parent.is_dir():
-            raise ValueError(f"parent is not a directory: {parent}") from e
-        subprocess.Popen(["xdg-open", str(parent)], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise ValueError("Parent folder not found.") from e
+        try:
+            subprocess.Popen(["xdg-open", str(parent)], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as popen_err:
+            raise RuntimeError("Could not open file manager.") from popen_err

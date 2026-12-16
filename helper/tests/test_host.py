@@ -642,6 +642,100 @@ class HostTest(unittest.TestCase):
         self.assertFalse(self.reply(frames2, 2)["ok"])
         self.assertFalse(invoked_log.exists(), "xdg-open should not be invoked when parent is a regular file")
 
+    def test_reveal_maps_filesystem_and_launcher_errors_to_plain_messages(self):
+        root = Path(self._tmp.name)
+        regular_file = self.dl / "clip.mp4"
+        regular_file.write_bytes(b"video")
+
+        loop_a = self.dl / "loop_a"
+        loop_b = self.dl / "loop_b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+
+        locked_dir = self.dl / "locked"
+        locked_dir.mkdir()
+        locked_file = locked_dir / "secret.mp4"
+        locked_file.write_bytes(b"secret")
+
+        empty_bin = root / "empty_bin"
+        empty_bin.mkdir()
+        self.env["PATH"] = str(empty_bin)
+
+        try:
+            requests = [
+                {"id": 1, "type": "reveal", "path": str(self.dl / "deleted.mp4")},
+                {"id": 2, "type": "reveal", "path": f"{regular_file}/dummy"},
+                {"id": 3, "type": "reveal", "path": str(loop_a)},
+                {"id": 4, "type": "reveal", "path": str(regular_file)},
+            ]
+            if os.geteuid() != 0:
+                locked_dir.chmod(0o000)
+                requests.append({"id": 5, "type": "reveal", "path": str(locked_file)})
+
+            frames = self.converse(requests)
+
+            expected = {
+                1: "File not found. It may have been moved or deleted.",
+                2: "Could not access the file.",
+                3: "Could not access the file.",
+                4: "Could not open file manager.",
+            }
+            if os.geteuid() != 0:
+                expected[5] = "Permission denied accessing the file."
+
+            for req_id, expected_msg in expected.items():
+                reply = self.reply(frames, req_id)
+                self.assertFalse(reply["ok"], f"expected ok=False for id={req_id}, got {reply}")
+                self.assertEqual(reply["error"], expected_msg)
+                self.assertNotIn("[Errno", reply["error"])
+                self.assertNotIn(str(self.dl), reply["error"])
+                self.assertNotIn("xdg-open", reply["error"])
+        finally:
+            locked_dir.chmod(0o755)
+
+        self.stderr.flush()
+        self.stderr.seek(0)
+        stderr_text = self.stderr.read().decode("utf-8", errors="replace")
+        self.assertIn("FileNotFoundError", stderr_text)
+        self.assertIn("xdg-open", stderr_text)
+
+    def test_reveal_maps_downloads_dir_and_permission_errors(self):
+        root = Path(self._tmp.name)
+        work_dir = root / "work"
+        work_dir.mkdir()
+        missing_dl = root / "missing_downloads"
+        inp = io.BytesIO()
+        out = io.BytesIO()
+        host = Host(inp, out, ytdlp_cmd=FAKE, downloads_dir=missing_dl, work_dir=work_dir)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                host._reveal({"path": str(missing_dl / "video.mp4")})
+            self.assertEqual(str(ctx.exception), "Downloads folder not found.")
+            self.assertIsInstance(ctx.exception.__cause__, FileNotFoundError)
+
+            with mock.patch.object(Path, "resolve", side_effect=PermissionError(13, "Permission denied", str(self.dl))):
+                with self.assertRaises(ValueError) as ctx:
+                    host._reveal({"path": str(self.dl / "video.mp4")})
+                self.assertEqual(str(ctx.exception), "Permission denied accessing the file.")
+                self.assertIsInstance(ctx.exception.__cause__, PermissionError)
+
+            with mock.patch.object(
+                Path, "resolve",
+                side_effect=[self.dl.resolve(), PermissionError(13, "Permission denied", str(self.dl / "video.mp4"))],
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    host._reveal({"path": str(self.dl / "video.mp4")})
+                self.assertEqual(str(ctx.exception), "Permission denied accessing the file.")
+                self.assertIsInstance(ctx.exception.__cause__, PermissionError)
+
+            with mock.patch.object(Path, "resolve", side_effect=OSError(5, "Input/output error", str(self.dl))):
+                with self.assertRaises(ValueError) as ctx:
+                    host._reveal({"path": str(self.dl / "video.mp4")})
+                self.assertEqual(str(ctx.exception), "Could not access the file.")
+                self.assertIsInstance(ctx.exception.__cause__, OSError)
+        finally:
+            host.run()
+
     def test_probe_and_download_receive_guarding_proxy_and_block_ssrf(self):
         import base64
         import socket
