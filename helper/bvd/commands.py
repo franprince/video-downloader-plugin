@@ -27,8 +27,9 @@ PROBE_PLAYLIST_PRINT = (
 _SORT_TAIL = "fps,vcodec:h264,acodec:aac"
 
 # Only permit public HTTP/HTTPS media protocols (including our Bilibili HTTP range plugin).
+# yt-dlp wants the "?" (also accept entries without the field) after the operator.
 ALLOWED_PROTOCOLS_FILTER = (
-    "protocol?~=^(?:https?|m3u8|m3u8_native|http_dash_segments|bvd_http_ranges)"
+    "protocol~=?^(?:https?|m3u8|m3u8_native|http_dash_segments|bvd_http_ranges)"
     r"(?:\+(?:https?|m3u8|m3u8_native|http_dash_segments|bvd_http_ranges))*$"
 )
 FFMPEG_PROTOCOL_WHITELIST = "ffmpeg_i:-protocol_whitelist http,https,tcp,tls,crypto,httpproxy"

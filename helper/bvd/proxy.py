@@ -17,6 +17,8 @@ import os
 from . import netguard
 
 _CONNECT_TIMEOUT = 15.0
+_CLIENT_HEADER_TIMEOUT = 30.0  # a client that connects must send its request promptly
+_UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is established
 _TUNNEL_IDLE_TIMEOUT = 300.0
 _RELAY_CHUNK_BYTES = 64 * 1024
 _SERVER_POLL_INTERVAL = 0.05
@@ -170,6 +172,34 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
 class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     rbufsize = 0  # Keep self.connection aligned after headers for CONNECT tunneling.
+    timeout = _CLIENT_HEADER_TIMEOUT
+
+    def setup(self) -> None:
+        super().setup()
+        # Tracked from the start so close() also drops idle and unauthenticated clients.
+        self._registered = self.server.register_socket(self.connection)
+
+    def handle(self) -> None:
+        if self._registered:
+            super().handle()
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            self.server.unregister_socket(self.connection)
+
+    def _read_exact(self, size: int) -> bytes:
+        """rfile is unbuffered, so one read() may return less than a body split across TCP segments."""
+        chunks: list[bytes] = []
+        remaining = size
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def log_message(self, format: str, *args) -> None:
         # Never log proxy credentials, cookies, or request details to stderr.
@@ -229,9 +259,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             self._send_plain(502, "Bad Gateway", "Upstream connection failed")
             return
 
-        if not self.server.register_socket(upstream) or not self.server.register_socket(self.connection):
-            self.server.unregister_socket(upstream)
-            self.server.unregister_socket(self.connection)
+        if not self.server.register_socket(upstream):
             _abort_socket(upstream)
             self.close_connection = True
             return
@@ -244,7 +272,6 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             pass
         finally:
             self.server.unregister_socket(upstream)
-            self.server.unregister_socket(self.connection)
             _abort_socket(upstream)
             self.close_connection = True
 
@@ -298,11 +325,11 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
-                data = self.rfile.read(size)
+                data = self._read_exact(size)
                 if len(data) != size:
                     raise ValueError("truncated chunked request")
                 chunks.append(data)
-                crlf = self.rfile.read(2)
+                crlf = self._read_exact(2)
                 if crlf != b"\r\n":
                     raise ValueError("malformed chunk terminator")
             return b"".join(chunks)
@@ -315,7 +342,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             raise ValueError("negative Content-Length")
         if length == 0:
             return b""
-        data = self.rfile.read(length)
+        data = self._read_exact(length)
         if len(data) != length:
             raise ValueError("truncated request body")
         return data
@@ -374,11 +401,21 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
                 conn.close()
                 self.close_connection = True
                 return
+            # The connect timeout is too tight for a slow origin mid-body; the client may also
+            # take a while to drain a large response.
+            conn.sock.settimeout(_UPSTREAM_READ_TIMEOUT)
+            self.connection.settimeout(_TUNNEL_IDLE_TIMEOUT)
             conn.putrequest(self.command, target_path, skip_host=True, skip_accept_encoding=True)
             for name, value in out_headers:
                 conn.putheader(name, value)
             conn.endheaders(body)
             resp = conn.getresponse()
+
+            has_body = self.command != "HEAD" and resp.status not in (204, 304) and not (100 <= resp.status < 200)
+            # Without a Content-Length the client could not tell a cut-off body from a complete
+            # one on a close-delimited reply, so re-frame it as chunked: the terminating chunk
+            # is only sent once the upstream body has been read to its end.
+            rechunk = has_body and resp.getheader("Content-Length") is None and self.request_version != "HTTP/1.0"
 
             self.send_response(resp.status, resp.reason)
             resp_hop_by_hop = _HOP_BY_HOP_HEADERS | _connection_header_tokens(resp.headers)
@@ -386,22 +423,34 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
                 if name.lower() in resp_hop_by_hop:
                     continue
                 self.send_header(name, value)
+            if rechunk:
+                self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self.end_headers()
 
-            if self.command != "HEAD" and resp.status not in (204, 304) and not (100 <= resp.status < 200):
+            if has_body:
                 while True:
                     chunk = resp.read(_RELAY_CHUNK_BYTES)
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
+                    if rechunk:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    else:
+                        self.wfile.write(chunk)
+                if rechunk:
+                    self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-        except OSError:
+        except (OSError, http.client.HTTPException):
+            # Covers refused/reset/timed-out upstreams and malformed or truncated replies.
             if not getattr(self, "_headers_sent", False):
                 try:
                     self._send_plain(502, "Bad Gateway", "Upstream request failed")
                 except OSError:
                     pass
+            else:
+                # Headers are already out: drop the connection so the client sees a short body
+                # (missing bytes or no terminating chunk) instead of a clean end.
+                _abort_socket(self.connection)
         finally:
             if conn.sock is not None:
                 self.server.unregister_socket(conn.sock)

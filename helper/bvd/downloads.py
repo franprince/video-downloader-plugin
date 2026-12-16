@@ -190,8 +190,8 @@ class DownloadManager:
                 return True, done_path
             if code == 0:
                 return False, "yt-dlp finished without producing a file"
-            err = short_error("".join(other_lines) + "".join(stderr_lines))
-            return False, redact_proxy_credentials(err, active_proxy_url)
+            output = redact_proxy_credentials("".join(other_lines) + "".join(stderr_lines), active_proxy_url)
+            return False, short_error(output)
         finally:
             if ephemeral_proxy is not None:
                 ephemeral_proxy.close()

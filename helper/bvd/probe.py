@@ -378,7 +378,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             if player_info is not None:
                 info, used, used_addrs = player_info, player_req, player_addrs
         if info is None:
-            safe_error = redact_proxy_credentials(short_error(output), active_proxy_url)
+            safe_error = short_error(redact_proxy_credentials(output, active_proxy_url))
             return {"ok": False, "error": safe_error, "drm": is_drm_error(output)}
 
         summary = parse_probe(info, req.get("kind", "site"), req.get("title"))

@@ -341,6 +341,146 @@ class SSRFGuardProxyTest(unittest.TestCase):
             socket.create_connection(("127.0.0.1", port), timeout=1)
 
 
+class _ScriptedUpstream:
+    """A loopback TCP server that reads one request and then runs `respond(conn, request_bytes)`."""
+
+    def __init__(self, respond, body_length=0):
+        self._respond = respond
+        self._body_length = body_length
+        self.requests: list[bytes] = []
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5)
+                data = b""
+                try:
+                    while b"\r\n\r\n" not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    head, _, body = data.partition(b"\r\n\r\n")
+                    while len(body) < self._body_length:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        body += chunk
+                    self.requests.append(head + b"\r\n\r\n" + body)
+                    self._respond(conn, head + b"\r\n\r\n" + body)
+                except OSError:
+                    pass
+
+    def close(self):
+        self._sock.close()
+        self._thread.join(timeout=2)
+
+
+class PlainHttpRelayTest(unittest.TestCase):
+    """The plain-HTTP path re-frames requests and responses itself, so its framing needs its own checks."""
+
+    def setUp(self):
+        self.proxy = SSRFGuardProxy()
+        self.addCleanup(self.proxy.close)
+        patcher = mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.auth = _auth_header(self.proxy.url)
+
+    def upstream(self, respond, body_length=0):
+        server = _ScriptedUpstream(respond, body_length)
+        self.addCleanup(server.close)
+        return server
+
+    def get(self, port, path="/video"):
+        req = (f"GET http://media.example:{port}{path} HTTP/1.1\r\nHost: media.example:{port}\r\n"
+               f"Proxy-Authorization: {self.auth}\r\n\r\n").encode("ascii")
+        return _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+
+    def test_request_body_split_across_tcp_segments_is_forwarded_whole(self):
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), body_length=10)
+        head = (f"POST http://media.example:{upstream.port}/api HTTP/1.1\r\nHost: media.example\r\n"
+                f"Content-Length: 10\r\nProxy-Authorization: {self.auth}\r\n\r\n").encode("ascii")
+        with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.sendall(head + b"01234")
+            threading.Event().wait(0.3)
+            sock.sendall(b"56789")
+            resp = b""
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                resp += data
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 "), resp[:120])
+        self.assertTrue(resp.endswith(b"\r\n\r\nok"), resp[-40:])
+        self.assertTrue(upstream.requests[0].endswith(b"\r\n\r\n0123456789"), upstream.requests[0][-40:])
+
+    def test_complete_chunked_upstream_is_relayed_chunked_with_terminator(self):
+        upstream = self.upstream(lambda conn, _req: conn.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"))
+        resp = self.get(upstream.port)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head[:120])
+        self.assertIn(b"transfer-encoding: chunked", head.lower())
+        self.assertTrue(body.endswith(b"0\r\n\r\n"), body[-40:])
+        conn = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", f"http://media.example:{upstream.port}/video", headers={"Proxy-Authorization": self.auth})
+        self.assertEqual(conn.getresponse().read(), b"hello world")
+
+    def test_truncated_chunked_upstream_is_not_relayed_as_a_complete_body(self):
+        upstream = self.upstream(lambda conn, _req: conn.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"))
+        try:
+            resp = self.get(upstream.port)
+        except OSError:
+            return  # reset mid-body: the client sees the failure
+        _head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertFalse(body.endswith(b"0\r\n\r\n"), "truncated upstream body was terminated as if complete")
+        conn = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", f"http://media.example:{upstream.port}/video", headers={"Proxy-Authorization": self.auth})
+        with self.assertRaises((http.client.HTTPException, OSError)):
+            conn.getresponse().read()
+
+    def test_short_content_length_upstream_is_detectable(self):
+        upstream = self.upstream(lambda conn, _req: conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nonly-part"))
+        conn = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", f"http://media.example:{upstream.port}/video", headers={"Proxy-Authorization": self.auth})
+        with self.assertRaises((http.client.HTTPException, OSError)):
+            conn.getresponse().read()
+
+    def test_malformed_upstream_reply_becomes_502(self):
+        upstream = self.upstream(lambda conn, _req: conn.sendall(b"this is not http\r\n\r\n"))
+        resp = self.get(upstream.port)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 502 "), resp[:120])
+
+    def test_close_drops_idle_unauthenticated_connections(self):
+        proxy = SSRFGuardProxy()
+        idle = socket.create_connection((proxy.host, proxy.port), timeout=5)
+        self.addCleanup(idle.close)
+        threading.Event().wait(0.2)  # let the handler thread pick the connection up
+        proxy.close()
+        try:
+            self.assertEqual(idle.recv(1), b"")
+        except ConnectionError:
+            pass  # a reset is an equally clear close
+
+
 class ProxyHelpersTest(unittest.TestCase):
     def test_proxy_env_sets_proxy_vars_and_clears_no_proxy(self):
         env = proxy_env(
