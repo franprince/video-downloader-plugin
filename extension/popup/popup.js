@@ -244,7 +244,8 @@ function buildItemActions(item, { key, title, idPrefix, titleId }) {
     menuController.close({ restoreFocus });
     send({ type: "download", tabId, key: item.key, height });
   };
-  const qualitiesLabel = title ? `Other qualities for ${title}` : "Other qualities";
+  const labelTarget = typeof title === "string" ? title.trim() : "";
+  const qualitiesLabel = labelTarget ? `Other qualities for ${labelTarget}` : "Other qualities";
   let caret = null;
   let menu = null;
   if (heights.length > 1) {
@@ -261,7 +262,7 @@ function buildItemActions(item, { key, title, idPrefix, titleId }) {
         caret),
       menu,
     ],
-    refs: caret && menu ? { caret, menu } : {},
+    refs: caret && menu ? { caret, menu, label: qualitiesLabel } : {},
   };
 }
 

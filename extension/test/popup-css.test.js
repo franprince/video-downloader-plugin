@@ -33,6 +33,12 @@ test(".split button:focus-visible lifts focused split buttons above siblings", (
   assert.match(block, /\bz-index\s*:\s*1\b/i);
 });
 
+test("#list:focus-visible defines a high-contrast outline and offset", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*#list:focus-visible\s*\{/);
+  assert.match(block, /\boutline\s*:\s*2px\s+solid\s+#(?:ffffff|fff)\b/i);
+  assert.match(block, /\boutline-offset\s*:\s*2px\b/i);
+});
+
 test("prefers-reduced-motion disables .fill transitions and indeterminate slide animation", () => {
   const mediaBlock = extractBlock(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/);
 
@@ -62,4 +68,58 @@ test(".error.expanded removes the two-line clamp inline", () => {
   assert.match(block, /\bdisplay\s*:\s*block\b/i);
   assert.match(block, /-webkit-line-clamp\s*:\s*unset\b/i);
   assert.match(block, /\boverflow\s*:\s*visible\b/i);
+});
+
+function parsePx(block, property) {
+  const match = new RegExp(`\\b${property}\\s*:\\s*(\\d+(?:\\.\\d+)?)px\\b`, "i").exec(block);
+  assert.ok(match, `Expected ${property} in px inside CSS block:\n${block}`);
+  return Number(match[1]);
+}
+
+test("base button rule enforces at least 24x24px target size with standard rounded corners", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*button\s*\{/);
+  assert.ok(parsePx(block, "min-width") >= 24);
+  assert.ok(parsePx(block, "min-height") >= 24);
+  assert.equal(parsePx(block, "border-radius"), 6);
+});
+
+test(".split separates Download and .caret with a gap and keeps uniform rounded corners", () => {
+  const splitBlock = extractBlock(css, /(?:^|\n)\s*\.split\s*\{/);
+  assert.match(splitBlock, /\bdisplay\s*:\s*flex\b/i);
+  assert.ok(parsePx(splitBlock, "gap") >= 4);
+
+  assert.doesNotMatch(css, /\.split\s+\.primary:first-child\s*\{/);
+
+  const caretBlock = extractBlock(css, /\.split\s+\.caret\s*\{/);
+  assert.match(caretBlock, /\bdisplay\s*:\s*(?:inline-)?flex\b/i);
+  assert.match(caretBlock, /\balign-items\s*:\s*center\b/i);
+  assert.match(caretBlock, /\bjustify-content\s*:\s*center\b/i);
+  assert.ok(parsePx(caretBlock, "min-width") >= 24);
+  assert.ok(parsePx(caretBlock, "min-height") >= 24);
+  assert.doesNotMatch(caretBlock, /\bborder-left\s*:/i);
+  assert.doesNotMatch(caretBlock, /\bborder-radius\s*:/i);
+});
+
+test(".menu button meets 24px minimum target height", () => {
+  const block = extractBlock(css, /\.menu\s+button\s*\{/);
+  assert.ok(parsePx(block, "min-height") >= 24);
+  assert.match(block, /\bpadding\s*:\s*5px\s+10px\b/i);
+});
+
+test(".dismiss meets 24x24px target size, centers content, has hover background, and clears card title", () => {
+  const dismissBlock = extractBlock(css, /(?:^|\n)\s*\.dismiss\s*\{/);
+  assert.match(dismissBlock, /\bdisplay\s*:\s*(?:inline-)?flex\b/i);
+  assert.match(dismissBlock, /\balign-items\s*:\s*center\b/i);
+  assert.match(dismissBlock, /\bjustify-content\s*:\s*center\b/i);
+  assert.ok(parsePx(dismissBlock, "min-width") >= 24);
+  assert.ok(parsePx(dismissBlock, "min-height") >= 24);
+  assert.match(dismissBlock, /\bpadding\s*:\s*0\b/i);
+  assert.match(dismissBlock, /\bline-height\s*:\s*1\b/i);
+
+  const hoverBlock = extractBlock(css, /(?:^|\n)\s*\.dismiss:hover\s*\{/);
+  assert.match(hoverBlock, /\bbackground\s*:/i);
+  assert.doesNotMatch(hoverBlock, /\bbackground\s*:\s*none\b/i);
+
+  const titleClearanceBlock = extractBlock(css, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
+  assert.ok(parsePx(titleClearanceBlock, "padding-right") >= 28);
 });

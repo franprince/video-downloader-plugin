@@ -1,0 +1,130 @@
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+const rawCss = readFileSync(new URL("../popup/popup.css", import.meta.url), "utf8");
+const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, "");
+
+const WCAG_AA_NORMAL_TEXT = 4.5;
+
+function extractBlock(source, headerRegex) {
+  const match = headerRegex.exec(source);
+  assert.ok(match, `Expected CSS block matching ${headerRegex}`);
+  const openBraceIndex = source.indexOf("{", match.index);
+  assert.notEqual(openBraceIndex, -1, `Expected opening brace for ${headerRegex}`);
+
+  let depth = 0;
+  for (let i = openBraceIndex; i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") {
+      depth--;
+      if (depth === 0) return source.slice(openBraceIndex + 1, i);
+    }
+  }
+  assert.fail(`Unclosed CSS block matching ${headerRegex}`);
+}
+
+function parseRootTokens(source) {
+  const rootBlock = extractBlock(source, /(?:^|\n)\s*:root\s*\{/);
+  const tokens = new Map();
+  for (const match of rootBlock.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    tokens.set(match[1].trim(), match[2].trim());
+  }
+  return tokens;
+}
+
+function getProperty(block, propertyRegex) {
+  const match = propertyRegex.exec(block);
+  assert.ok(match, `Expected property matching ${propertyRegex} in CSS block:\n${block}`);
+  return match[1].trim();
+}
+
+function resolveColor(value, tokens) {
+  const varMatch = /^var\(\s*(--[a-z0-9-]+)\s*(?:,[^)]+)?\)$/i.exec(value);
+  const resolved = varMatch ? tokens.get(varMatch[1]) : value;
+  assert.ok(resolved, `Could not resolve CSS color value "${value}"`);
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(resolved);
+  assert.ok(hexMatch, `Expected hex color for "${value}", got "${resolved}"`);
+  return `#${hexMatch[1].toLowerCase()}`;
+}
+
+function parseHexColor(hex) {
+  let raw = hex.slice(1);
+  if (raw.length === 3) {
+    raw = raw.split("").map((ch) => ch + ch).join("");
+  }
+  return [
+    Number.parseInt(raw.slice(0, 2), 16),
+    Number.parseInt(raw.slice(2, 4), 16),
+    Number.parseInt(raw.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex) {
+  const [r, g, b] = parseHexColor(hex).map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(fgHex, bgHex) {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+const tokens = parseRootTokens(css);
+
+test("popup.css defines dedicated --error-text token and explicit foreground colors for .tag.live and .pct", () => {
+  assert.ok(tokens.has("--error-text"), "Expected :root to define --error-text");
+
+  const errorBlock = extractBlock(css, /(?:^|\n)\s*\.error\s*\{/);
+  const errorColor = getProperty(errorBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i);
+  assert.equal(errorColor, "var(--error-text)");
+
+  const liveTagBlock = extractBlock(css, /(?:^|\n)\s*\.tag\.live\s*\{/);
+  const liveTagColor = getProperty(liveTagBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i);
+  assert.match(liveTagColor, /^#(?:fff|ffffff)$/i);
+
+  const pctBlock = extractBlock(css, /(?:^|\n)\s*\.pct\s*\{/);
+  const pctColor = getProperty(pctBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i);
+  assert.match(pctColor, /^#(?:fff|ffffff)$/i);
+});
+
+test("popup.css meets WCAG 2.1 AA (4.5:1) contrast for all button, hover, badge, progress, and error pairs", () => {
+  const buttonBlock = extractBlock(css, /(?:^|\n)\s*button\s*\{/);
+  const buttonFg = resolveColor(getProperty(buttonBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i), tokens);
+
+  const ruleBg = (selectorRegex) => {
+    const block = extractBlock(css, selectorRegex);
+    return resolveColor(getProperty(block, /(?:^|[;\s])background(?:-color)?\s*:\s*([^;]+)/i), tokens);
+  };
+  const ruleFg = (selectorRegex) => {
+    const block = extractBlock(css, selectorRegex);
+    return resolveColor(getProperty(block, /(?:^|[;\s])color\s*:\s*([^;]+)/i), tokens);
+  };
+
+  const pairs = [
+    { name: ".primary default", fg: buttonFg, bg: ruleBg(/(?:^|\n)\s*\.primary\s*\{/) },
+    { name: ".primary:not(:disabled):hover", fg: buttonFg, bg: ruleBg(/(?:^|\n)\s*\.primary:not\(:disabled\):hover\s*\{/) },
+    { name: ".danger default", fg: buttonFg, bg: ruleBg(/(?:^|\n)\s*\.danger\s*\{/) },
+    { name: ".danger:hover", fg: buttonFg, bg: ruleBg(/(?:^|\n)\s*\.danger:hover\s*\{/) },
+    { name: ".menu button:hover", fg: buttonFg, bg: ruleBg(/(?:^|\n)\s*\.menu\s+button:hover\s*\{/) },
+    { name: ".tag.live badge", fg: ruleFg(/(?:^|\n)\s*\.tag\.live\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.tag\.live\s*\{/) },
+    { name: ".pct over .fill", fg: ruleFg(/(?:^|\n)\s*\.pct\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.fill\s*\{/) },
+    { name: ".pct over .bar (--track)", fg: ruleFg(/(?:^|\n)\s*\.pct\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.bar\s*\{/) },
+    { name: ".error on .card", fg: ruleFg(/(?:^|\n)\s*\.error\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.card\s*\{/) },
+    { name: ".error on .card:hover", fg: ruleFg(/(?:^|\n)\s*\.error\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.card:hover\s*\{/) },
+  ];
+
+  for (const { name, fg, bg } of pairs) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(
+      ratio >= WCAG_AA_NORMAL_TEXT,
+      `Expected ${name} (${fg} on ${bg}) contrast >= ${WCAG_AA_NORMAL_TEXT}:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+});
