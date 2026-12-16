@@ -12,9 +12,13 @@ class FakeElement {
     this.style = {};
     this.textContent = "";
     this.listeners = new Map();
+    this.srcSetAfterErrorListener = false;
   }
 
   setAttribute(name, value) {
+    if (name === "src") {
+      this.srcSetAfterErrorListener = (this.listeners.get("error")?.length ?? 0) > 0;
+    }
     this.attrs.set(name, String(value));
   }
 
@@ -22,9 +26,20 @@ class FakeElement {
     return this.attrs.has(name) ? this.attrs.get(name) : null;
   }
 
-  addEventListener(type, fn) {
+  addEventListener(type, fn, options = undefined) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
+    this.listeners.get(type).push({ fn, once: Boolean(options?.once) });
+  }
+
+  dispatchEvent(type) {
+    const entries = this.listeners.get(type);
+    if (!entries || entries.length === 0) return;
+    const remaining = [];
+    for (const entry of entries.slice()) {
+      entry.fn({ type, target: this });
+      if (!entry.once) remaining.push(entry);
+    }
+    this.listeners.set(type, remaining);
   }
 
   append(...nodes) {
@@ -294,4 +309,106 @@ test("popup render omits <img> for local and private-network thumbnails on items
   });
 
   assert.equal(env.list.querySelectorAll("img").length, 0);
+});
+
+test("failed thumbnail removes img, preserves duration, skips re-creating on re-render, and keeps valid thumbnails", () => {
+  const brokenItemThumb = "https://cdn.example.com/expired-item.jpg";
+  const brokenDownloadThumb = "https://cdn.example.com/expired-dl.jpg";
+  const validThumb = "https://cdn.example.com/valid-thumb.jpg";
+  const replacementThumb = "https://cdn.example.com/fresh-thumb.jpg";
+
+  const makeState = ({ itemTitle = "Item With Broken Thumb", itemThumb = brokenItemThumb, dlTitle = "Finished Download" } = {}) => ({
+    items: [
+      {
+        key: "broken-item",
+        url: "https://example.com/broken",
+        source: "site",
+        kind: null,
+        extractor: "Youtube",
+        status: "ready",
+        title: itemTitle,
+        thumbnail: itemThumb,
+        error: null,
+        drm: false,
+        info: { duration: 125, live: false, drm: false, heights: [1080] },
+      },
+      {
+        key: "valid-item",
+        url: "https://example.com/valid",
+        source: "site",
+        kind: null,
+        extractor: "Youtube",
+        status: "ready",
+        title: "Item With Valid Thumb",
+        thumbnail: validThumb,
+        error: null,
+        drm: false,
+        info: { duration: 90, live: false, drm: false, heights: [720] },
+      },
+    ],
+    downloads: [
+      {
+        downloadId: "dl-broken",
+        itemKey: "old-broken",
+        tabId: 1,
+        title: dlTitle,
+        thumbnail: brokenDownloadThumb,
+        duration: 305,
+        state: "done",
+        percent: 100,
+        speed: null,
+        path: "/tmp/expired.mp4",
+        error: null,
+        request: { kind: "site", extractor: "Youtube", url: "https://example.com/dl-broken" },
+      },
+    ],
+  });
+
+  env.sendState(makeState());
+
+  const initialImgs = env.list.querySelectorAll("img");
+  assert.equal(initialImgs.length, 3);
+  for (const img of initialImgs) {
+    assert.equal(img.srcSetAfterErrorListener, true, "error listener must be registered before setting src");
+    assert.equal(img.getAttribute("alt"), "");
+    assert.equal(img.getAttribute("referrerpolicy"), "no-referrer");
+    assert.equal(img.listeners.get("error")?.[0]?.once, true, "error listener should use { once: true }");
+  }
+
+  const brokenItemImg = initialImgs.find((img) => img.getAttribute("src") === brokenItemThumb);
+  const brokenDlImg = initialImgs.find((img) => img.getAttribute("src") === brokenDownloadThumb);
+  const brokenItemThumbBox = brokenItemImg.parentNode;
+  const brokenDlThumbBox = brokenDlImg.parentNode;
+
+  brokenItemImg.dispatchEvent("error");
+  brokenDlImg.dispatchEvent("error");
+
+  assert.equal(brokenItemThumbBox.querySelector("img"), null);
+  assert.equal(brokenItemThumbBox.querySelector(".duration")?.textContent, "2:05");
+  assert.equal(brokenDlThumbBox.querySelector("img"), null);
+  assert.equal(brokenDlThumbBox.querySelector(".duration")?.textContent, "5:05");
+  assert.deepEqual(
+    env.list.querySelectorAll("img").map((img) => img.getAttribute("src")),
+    [validThumb],
+  );
+
+  // Subsequent state re-render that rebuilds both cards must not re-create failed <img> elements.
+  env.sendState(makeState({ itemTitle: "Item With Broken Thumb (Updated)", dlTitle: "Finished Download (Updated)" }));
+  assert.deepEqual(
+    env.list.querySelectorAll("img").map((img) => img.getAttribute("src")),
+    [validThumb],
+  );
+  const thumbs = env.list.querySelectorAll(".thumb");
+  assert.equal(thumbs.length, 3);
+  assert.deepEqual(
+    thumbs.map((t) => t.querySelector(".duration")?.textContent),
+    ["2:05", "1:30", "5:05"],
+  );
+
+  // If a card later receives a different valid thumbnail URL, it renders a new <img>.
+  env.sendState(makeState({ itemTitle: "Item With Fresh Thumb", itemThumb: replacementThumb }));
+  assert.deepEqual(
+    env.list.querySelectorAll("img").map((img) => img.getAttribute("src")).sort(),
+    [replacementThumb, validThumb],
+  );
 });

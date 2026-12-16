@@ -35,6 +35,7 @@ const rendered = new Map(); // row key -> {snapshot, element, refs, lastPercent,
 const renderedSections = new Map(); // section id -> {snapshot, element, refs: {header, cardList}}
 const expandedErrors = new Set(); // row keys with inline expanded error details
 const revealErrors = new Map(); // downloadId -> transient reveal failure message
+const failedThumbnails = new Set(); // thumbnail URLs that failed to load during this popup session
 
 function send(msg) {
   port.postMessage(msg);
@@ -82,12 +83,22 @@ export function safeThumbnailUrl(value) {
   }
 }
 
+function thumbnailImg(src) {
+  const img = el("img", { alt: "", referrerpolicy: "no-referrer" });
+  img.addEventListener("error", () => {
+    failedThumbnails.add(src);
+    img.remove();
+  }, { once: true });
+  img.setAttribute("src", src);
+  return img;
+}
+
 function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   return el("li", { className: "card" },
     el("div", { className: "thumb" },
-      safeThumb ? el("img", { src: safeThumb, alt: "", referrerpolicy: "no-referrer" }) : null,
+      safeThumb && !failedThumbnails.has(safeThumb) ? thumbnailImg(safeThumb) : null,
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null),
     el("div", { className: "body" },
       el("h3", { className: "title", title },
