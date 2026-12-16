@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from .commands import build_download_cmd
+from .commands import build_download_cmd, validate_download_request
 from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
@@ -146,17 +146,15 @@ class DownloadManager:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
         try:
             validate_public_url(download.req["url"])
-            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
-                                     proxy_url=self._proxy_url)
+            validate_download_request(download.req)  # before a proxy is started for it
         except ValueError as e:
             log.warning("refusing to download %s: %s", download.req.get("url"), e)
             return False, str(e)
         ephemeral_proxy = SSRFGuardProxy() if self._proxy_url is None else None
         active_proxy_url = self._proxy_url if self._proxy_url is not None else ephemeral_proxy.url
         try:
-            if ephemeral_proxy is not None:
-                cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
-                                         proxy_url=active_proxy_url)
+            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
+                                     proxy_url=active_proxy_url)
             tracker = ProgressTracker()
             other_lines: deque[str] = deque(maxlen=50)
             done_path = None

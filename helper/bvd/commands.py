@@ -78,6 +78,12 @@ def _validate_height(height: object) -> int | None:
     return height
 
 
+def validate_download_request(req: dict) -> None:
+    """Raise ValueError if the request fields that end up on the yt-dlp command line are invalid."""
+    validate_headers(req.get("headers"), req.get("referer"))
+    _validate_height(req.get("height"))
+
+
 # Only permit public HTTP/HTTPS media protocols (including our Bilibili HTTP range plugin).
 # yt-dlp wants the "?" (also accept entries without the field) after the operator.
 ALLOWED_PROTOCOLS_FILTER = (
