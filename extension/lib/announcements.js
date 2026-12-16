@@ -7,8 +7,13 @@ export const DRM_MESSAGE = "DRM-protected — can't be downloaded";
 export const LIVE_MESSAGE = "Live now — download once the archive is up";
 export const EMPTY_MESSAGE = "Waiting for media…";
 export const CONNECTING_MESSAGE = "Connecting to helper…";
+export const HELPER_CONNECTED_MESSAGE = "Helper connected.";
 
 const HELPER_ERROR_STATUSES = new Set(["missing", "deps"]);
+
+function isHelperBlocking(helper) {
+  return Boolean(helper && (HELPER_ERROR_STATUSES.has(helper.status) || helper.status === "connecting"));
+}
 
 export function formatBannerMessage(helper) {
   if (!helper) return "";
@@ -89,7 +94,8 @@ export function diffAnnouncements(prevState, nextState) {
   if (!nextState) return [];
   const events = [];
 
-  // 1. Helper status: announce connecting politely, missing / deps assertively on initial open and transitions.
+  // 1. Helper status: announce connecting politely, missing / deps assertively on initial open and transitions,
+  // and recovery politely when transitioning from a blocking state back to ok.
   const prevHelper = prevState?.helper ?? null;
   const nextHelper = nextState.helper ?? null;
   if (nextHelper?.status === "connecting") {
@@ -100,6 +106,8 @@ export function diffAnnouncements(prevState, nextState) {
     if (!prevState || !sameHelperError(prevHelper, nextHelper)) {
       events.push({ politeness: "assertive", text: formatHelperAnnouncement(nextHelper) });
     }
+  } else if (prevState && isHelperBlocking(prevHelper) && nextHelper?.status === "ok") {
+    events.push({ politeness: "polite", text: HELPER_CONNECTED_MESSAGE });
   }
 
   // Subsequent transitions only apply when comparing against a prior state snapshot.
@@ -135,13 +143,12 @@ export function diffAnnouncements(prevState, nextState) {
     }
   }
 
-  // 4. Empty-state transition: non-empty list -> empty list (only when #empty is visible).
-  const helperBlocking = Boolean(
-    nextHelper && (HELPER_ERROR_STATUSES.has(nextHelper.status) || nextHelper.status === "connecting"),
-  );
+  // 4. Empty-state transition: announce whenever #empty transitions from hidden to visible.
   const prevHasRows = (prevState.items?.length || 0) > 0 || (prevState.downloads?.length || 0) > 0;
   const nextHasRows = nextItems.length > 0 || nextDownloads.length > 0;
-  if (!helperBlocking && prevHasRows && !nextHasRows) {
+  const prevEmptyVisible = !isHelperBlocking(prevHelper) && !prevHasRows;
+  const nextEmptyVisible = !isHelperBlocking(nextHelper) && !nextHasRows;
+  if (!prevEmptyVisible && nextEmptyVisible) {
     events.push({ politeness: "polite", text: EMPTY_MESSAGE });
   }
 

@@ -847,10 +847,12 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(liveAssertive.textContent, "");
   assert.equal(livePolite.textContent, "Connecting to helper…");
 
-  // ok with no rows -> shows empty state and hides banner
+  // ok with no rows -> shows empty state, hides banner, and announces recovery + revealed empty state politely
   emitState({ helper: { status: "ok", message: null, fix: null } });
   assert.equal(banner.hidden, true);
   assert.equal(empty.hidden, false);
+  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+  assert.equal(liveAssertive.textContent, "");
 });
 
 test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and announces politely", async () => {
@@ -1376,11 +1378,13 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
   assert.equal(c.downloadBtn.getAttribute("disabled"), "");
   assert.equal(c.showBtn.getAttribute("disabled"), "");
 
-  // 4. recovery to ok -> all helper-dependent buttons re-enable and restore normal titles and handlers
+  // 4. recovery to ok -> all helper-dependent buttons re-enable, polite recovery is announced, and assertive stays unchanged
   emitState({
     helper: { status: "ok", message: null, fix: null },
     ...fixture,
   });
+  assert.equal(livePolite.textContent, "Helper connected.");
+  assert.equal(liveAssertive.textContent, "Missing: yt-dlp. Install with: sudo dnf install yt-dlp");
   c = getControls();
   for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
     assert.equal(btn.getAttribute("disabled"), null);

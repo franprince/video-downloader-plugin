@@ -4,6 +4,7 @@ import {
   CONNECTING_MESSAGE,
   DRM_MESSAGE,
   EMPTY_MESSAGE,
+  HELPER_CONNECTED_MESSAGE,
   LIVE_MESSAGE,
   createLiveAnnouncer,
   diffAnnouncements,
@@ -116,14 +117,64 @@ test("deduplicates unchanged helper errors and announces connecting politely on 
   assert.equal(retryEvents[0].politeness, "assertive");
   assert.match(retryEvents[0].text, /The helper isn't installed or didn't start/);
 
-  // Recovery from connecting or missing back to ok emits no helper error alert
-  assert.deepEqual(diffAnnouncements(connecting, ok), []);
-  assert.deepEqual(diffAnnouncements(missing, ok), []);
+  // Recovery from connecting or missing back to ok announces recovery and revealed empty state politely
+  assert.deepEqual(diffAnnouncements(connecting, ok), [
+    { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
+  assert.deepEqual(diffAnnouncements(missing, ok), [
+    { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
 
   // Dropping from ok to connecting emits a polite update
   assert.deepEqual(diffAnnouncements(ok, connecting), [
     { politeness: "polite", text: CONNECTING_MESSAGE },
   ]);
+});
+
+test("announces helper recovery politely for connecting, missing, and deps -> ok with empty and non-empty lists", () => {
+  const connectingEmpty = makeState({ helper: { status: "connecting", message: null, fix: null } });
+  const missingEmpty = makeState({
+    helper: { status: "missing", message: "The helper isn't installed.", fix: "./install.sh" },
+  });
+  const depsEmpty = makeState({
+    helper: { status: "deps", message: "Missing: yt-dlp", fix: "sudo dnf install yt-dlp" },
+  });
+  const okEmpty = makeState({ helper: OK_HELPER });
+
+  for (const prev of [connectingEmpty, missingEmpty, depsEmpty]) {
+    assert.deepEqual(diffAnnouncements(prev, okEmpty), [
+      { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+      { politeness: "polite", text: EMPTY_MESSAGE },
+    ]);
+  }
+
+  const item = makeItem({ status: "ready", info: { duration: 60, live: false, drm: false, heights: [1080] } });
+  const connectingWithItem = makeState({
+    helper: { status: "connecting", message: null, fix: null },
+    items: [item],
+  });
+  const missingWithItem = makeState({
+    helper: { status: "missing", message: "The helper isn't installed.", fix: "./install.sh" },
+    items: [item],
+  });
+  const depsWithItem = makeState({
+    helper: { status: "deps", message: "Missing: yt-dlp", fix: "sudo dnf install yt-dlp" },
+    items: [item],
+  });
+  const okWithItem = makeState({ helper: OK_HELPER, items: [item] });
+
+  for (const prev of [connectingWithItem, missingWithItem, depsWithItem]) {
+    assert.deepEqual(diffAnnouncements(prev, okWithItem), [
+      { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+    ]);
+  }
+
+  // Repeated ok -> ok renders and missing prevHelper stay silent
+  assert.deepEqual(diffAnnouncements(okEmpty, okEmpty), []);
+  assert.deepEqual(diffAnnouncements(okWithItem, okWithItem), []);
+  assert.deepEqual(diffAnnouncements(makeState({ helper: null }), okEmpty), []);
 });
 
 test("initial open with ok emits nothing and with connecting emits a polite status update only", () => {
