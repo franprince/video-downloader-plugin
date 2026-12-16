@@ -10,8 +10,17 @@ function createFakeDoc() {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
     },
-    dispatch(type, event = {}) {
+    dispatch(type, props = {}) {
+      const event = {
+        target: null,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...props,
+      };
       for (const fn of this.listeners.get(type) || []) fn(event);
+      return event;
     },
   };
   return doc;
@@ -418,4 +427,139 @@ test("syncActiveItem, focusActiveItem, and focusin keep roving tabindex aligned 
   assert.equal(doc.activeElement, rebuilt.caret);
   assert.equal(caret.getAttribute("aria-expanded"), "true"); // old detached caret untouched
   assert.equal(rebuilt.caret.getAttribute("aria-expanded"), "false");
+});
+
+test("outside focusin closes open menu without stealing focus, while focusin inside caret or menu keeps it open", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const second = setupMenu(controller, doc, "video-2");
+  const downloadBtn = createFakeEl(doc, { tag: "button" });
+
+  // Open via click (focus stays on caret).
+  first.caret.focus();
+  first.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  // focusin on caret keeps the menu open.
+  doc.dispatch("focusin", { target: first.caret });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  // focusin on a menuitem keeps the menu open.
+  first.items[0].focus();
+  doc.dispatch("focusin", { target: first.items[0] });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  // focusin on outside control (e.g. Shift+Tab to Download) closes menu without stealing focus.
+  downloadBtn.focus();
+  doc.dispatch("focusin", { target: downloadBtn });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(controller.isOpen("video-2"), false);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(first.caret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, downloadBtn);
+
+  // focusin on a second card's caret closes the first menu before click opens the second.
+  first.caret.focus();
+  first.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), true);
+  second.caret.focus();
+  doc.dispatch("focusin", { target: second.caret });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(doc.activeElement, second.caret);
+  second.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-2"), true);
+  assert.equal(second.menu.hidden, false);
+
+  // Nullish target on focusin/click closes safely without throwing.
+  assert.doesNotThrow(() => doc.dispatch("focusin", { target: null }));
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(controller.isOpen("video-2"), false);
+});
+
+test("document Escape closes an open menu with preventDefault and stopPropagation and is a no-op when closed", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
+  const outside = createFakeEl(doc, { tag: "button" });
+
+  // No menu open: document Escape is a no-op.
+  const closedEsc = doc.dispatch("keydown", { key: "Escape", target: outside });
+  assert.equal(closedEsc.defaultPrevented, false);
+  assert.equal(closedEsc.propagationStopped, false);
+  assert.equal(controller.isOpen("video-1"), false);
+
+  // Menu open with focus outside: Escape closes menu, prevents default, stops propagation, and does not steal focus.
+  controller.open("video-1");
+  outside.focus();
+  const outsideEsc = doc.dispatch("keydown", { key: "Escape", target: outside });
+  assert.equal(outsideEsc.defaultPrevented, true);
+  assert.equal(outsideEsc.propagationStopped, true);
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, outside);
+
+  // Non-Escape key on document does not close an open menu.
+  controller.open("video-1");
+  const otherKey = doc.dispatch("keydown", { key: "Enter", target: outside });
+  assert.equal(otherKey.defaultPrevented, false);
+  assert.equal(otherKey.propagationStopped, false);
+  assert.equal(controller.isOpen("video-1"), true);
+
+  // Menu open with focus inside menuitem: document Escape restores focus to caret.
+  items[1].focus();
+  const insideEsc = doc.dispatch("keydown", { key: "Escape", target: items[1] });
+  assert.equal(insideEsc.defaultPrevented, true);
+  assert.equal(insideEsc.propagationStopped, true);
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(doc.activeElement, caret);
+
+  // Nullish target on document Escape closes safely without stealing focus.
+  controller.open("video-1");
+  outside.focus();
+  const nullTargetEsc = doc.dispatch("keydown", { key: "Escape", target: null });
+  assert.equal(nullTargetEsc.defaultPrevented, true);
+  assert.equal(nullTargetEsc.propagationStopped, true);
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(doc.activeElement, outside);
+});
+
+test("reattaching via attach during a live render keeps menu open when focusin targets rebuilt caret or menuitem", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const initial = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
+
+  initial.caret.focus();
+  initial.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), true);
+
+  // Simulate live render rebuilding the card and reattaching new caret/menu nodes.
+  const rebuilt = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
+  assert.equal(rebuilt.menu.hidden, false);
+  assert.equal(rebuilt.caret.getAttribute("aria-expanded"), "true");
+
+  // Restoring focus to rebuilt caret fires focusin and keeps menu open.
+  rebuilt.caret.focus();
+  doc.dispatch("focusin", { target: rebuilt.caret });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(rebuilt.menu.hidden, false);
+
+  // Restoring focus to rebuilt menuitem fires focusin and keeps menu open.
+  rebuilt.items[0].focus();
+  doc.dispatch("focusin", { target: rebuilt.items[0] });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(rebuilt.menu.hidden, false);
+
+  // Moving focus outside rebuilt caret/menu closes it cleanly.
+  const outside = createFakeEl(doc, { tag: "button" });
+  outside.focus();
+  doc.dispatch("focusin", { target: outside });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(rebuilt.menu.hidden, true);
+  assert.equal(doc.activeElement, outside);
 });
