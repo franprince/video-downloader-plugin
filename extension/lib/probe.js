@@ -95,13 +95,15 @@ export function createProbeController({
   }
 
   function reprobeAll() {
-    const pending = [];
-    for (const [tabId, item] of tabs.visibleAllItems()) {
-      if (item.status === "ready") continue;
-      tabs.setProbing(tabId, item.key);
-      pending.push(probe(tabId, item));
-    }
-    return Promise.all(pending);
+    const toProbe = [];
+    tabs.batch(() => {
+      for (const [tabId, item] of tabs.visibleAllItems()) {
+        if (item.status === "ready") continue;
+        tabs.setProbing(tabId, item.key);
+        toProbe.push([tabId, item]);
+      }
+    });
+    return Promise.all(toProbe.map(([tabId, item]) => probe(tabId, item)));
   }
 
   return { onStreamFound, onHistoryStateUpdated, flushDeferredStreams, probe, reprobeAll, cancelTab };

@@ -86,6 +86,36 @@ export function broadcastProgress(popups, { downloadId, percent, speed }) {
   }
 }
 
+export function createBadgeUpdater({ setBadgeText }) {
+  const lastText = new Map(); // tabId -> last badge text sent
+
+  function update(tabId, count) {
+    const text = count ? String(count) : "";
+    if (lastText.get(tabId) === text) return Promise.resolve(false);
+    lastText.set(tabId, text);
+    let result;
+    try {
+      result = setBadgeText({ tabId, text });
+    } catch {
+      if (lastText.get(tabId) === text) lastText.delete(tabId);
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(result).then(
+      () => true,
+      () => {
+        if (lastText.get(tabId) === text) lastText.delete(tabId);
+        return false;
+      },
+    );
+  }
+
+  function clear(tabId) {
+    lastText.delete(tabId);
+  }
+
+  return { update, clear };
+}
+
 export function handleRevealRequest({ helper, downloads, popups, port, msg, warn = console.warn }) {
   const sendError = (message) => {
     warn("reveal failed:", message);
