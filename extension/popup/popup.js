@@ -33,36 +33,57 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+function rowIdPrefix(key) {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const slug = key.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  return `row-${slug ? `${slug}-` : ""}${(hash >>> 0).toString(36)}`;
+}
+
 function button(label, className, onclick, attrs = {}) {
   return el("button", { type: "button", className, onclick, ...attrs }, label);
 }
 
-function card({ thumbnail, duration, tag, live, title, actions, onDismiss }) {
-  return el("div", { className: "card" },
+function scopedButton(label, className, onclick, id, titleId, attrs = {}) {
+  return button(label, className, onclick, { id, "aria-labelledby": `${id} ${titleId}`, ...attrs });
+}
+
+function card({ titleId, thumbnail, duration, tag, live, title, actions, onDismiss }) {
+  const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
+  return el("li", { className: "card" },
     el("div", { className: "thumb" },
       thumbnail ? el("img", { src: thumbnail, alt: "", referrerpolicy: "no-referrer" }) : null,
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null),
     el("div", { className: "body" },
-      el("div", { className: "title", title },
+      el("h2", { className: "title", title },
         live ? el("span", { className: "tag live" }, "LIVE") : null,
         el("span", { className: "tag" }, tag),
-        title),
+        el("span", { id: titleId }, title)),
       el("div", { className: "actions" }, actions)),
-    onDismiss ? button("×", "dismiss", onDismiss, { title: "Dismiss", "aria-label": "Dismiss" }) : null);
+    onDismiss ? button("×", "dismiss", onDismiss, { title: "Dismiss", "aria-label": dismissLabel }) : null);
 }
 
 const errorText = (message) => el("span", { className: "error", title: message }, message);
 
 // --------------------------------------------------------------- rows
 
-function itemActions(item) {
+function itemActions(item, { title, idPrefix, titleId }) {
   const info = item.info;
   if (item.status === "probing") {
-    return [el("span", { className: "muted" }, "Checking…"), el("span", { className: "split" }, button("Download", "primary", null, { disabled: true }))];
+    return [
+      el("span", { className: "muted" }, "Checking…"),
+      el("span", { className: "split" }, scopedButton("Download", "primary", null, `${idPrefix}-download`, titleId, { disabled: true })),
+    ];
   }
   if (item.status === "failed") {
     if (item.drm) return [errorText(DRM_MESSAGE)];
-    return [errorText(item.error), button("Retry", "secondary", () => send({ type: "reprobe", tabId, key: item.key }))];
+    return [
+      errorText(item.error),
+      scopedButton("Retry", "secondary", () => send({ type: "reprobe", tabId, key: item.key }), `${idPrefix}-retry`, titleId),
+    ];
   }
   if (info.live) return [el("span", { className: "muted" }, LIVE_MESSAGE)];
   if (info.drm) return [errorText(DRM_MESSAGE)];
@@ -73,16 +94,17 @@ function itemActions(item) {
     send({ type: "download", tabId, key: item.key, height });
   };
   const menuOpen = openMenu === item.key;
+  const qualitiesLabel = title ? `Other qualities for ${title}` : "Other qualities";
   return [
     el("span", { className: "quality" }, qualityLabel(heights[0] ?? null)),
     el("span", { className: "split" },
-      button("Download", "primary", () => download(null)),
+      scopedButton("Download", "primary", () => download(null), `${idPrefix}-download`, titleId),
       heights.length > 1
         ? button("▾", "primary caret", (e) => {
           e.stopPropagation();
           openMenu = menuOpen ? null : item.key;
           rerender();
-        }, { title: "Other qualities", "aria-label": "Other qualities", "aria-expanded": String(menuOpen) })
+        }, { title: "Other qualities", "aria-label": qualitiesLabel, "aria-expanded": String(menuOpen) })
         : null),
     menuOpen
       ? el("div", { className: "menu", role: "menu" },
@@ -91,8 +113,8 @@ function itemActions(item) {
   ];
 }
 
-function downloadActions(d) {
-  const cancel = button("Cancel", "danger", () => send({ type: "cancel", downloadId: d.downloadId }));
+function downloadActions(d, { idPrefix, titleId }) {
+  const cancel = scopedButton("Cancel", "danger", () => send({ type: "cancel", downloadId: d.downloadId }), `${idPrefix}-cancel`, titleId);
   switch (d.state) {
     case "downloading": {
       const pct = `${Math.floor(d.percent)}%`;
@@ -107,9 +129,9 @@ function downloadActions(d) {
     case "merging":
       return [el("div", { className: "bar indeterminate" }, el("div", { className: "fill" }), el("span", { className: "pct" }, "Merging…")), cancel];
     case "done":
-      return [button("Show in folder", "primary", () => send({ type: "reveal", path: d.path }), { title: d.path })];
+      return [scopedButton("Show in folder", "primary", () => send({ type: "reveal", path: d.path }), `${idPrefix}-reveal`, titleId, { title: d.path })];
     default:
-      return [errorText(d.error), button("Retry", "secondary", () => send({ type: "retry", downloadId: d.downloadId }))];
+      return [errorText(d.error), scopedButton("Retry", "secondary", () => send({ type: "retry", downloadId: d.downloadId }), `${idPrefix}-retry`, titleId)];
   }
 }
 
@@ -121,24 +143,32 @@ function downloadTag(d) {
 function rowView(row) {
   if (row.rowKind === "download") {
     const d = row.download;
+    const key = `download:${d.downloadId}`;
+    const idPrefix = rowIdPrefix(key);
+    const titleId = `${idPrefix}-title`;
+    const title = d.title || "";
     const finished = d.state === "done" || d.state === "error";
     return {
-      key: `download:${d.downloadId}`,
+      key,
       signature: JSON.stringify([d.state, d.percent, d.speed, d.error, d.path, d.title, d.thumbnail]),
       build: () => card({
-        thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title: d.title,
-        actions: downloadActions(d),
+        titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
+        actions: downloadActions(d, { idPrefix, titleId }),
         onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
       }),
     };
   }
   const item = row.item;
+  const key = `item:${item.key}`;
+  const idPrefix = rowIdPrefix(key);
+  const titleId = `${idPrefix}-title`;
+  const title = item.title || item.url;
   return {
-    key: `item:${item.key}`,
+    key,
     signature: JSON.stringify([item.status, item.title, item.thumbnail, item.error, item.drm, item.info, openMenu === item.key]),
     build: () => card({
-      thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
-      title: item.title || item.url, actions: itemActions(item),
+      titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
+      title, actions: itemActions(item, { title, idPrefix, titleId }),
     }),
   };
 }
@@ -175,6 +205,7 @@ function render(state) {
     }
     list.append(entry.element); // keeps DOM order in sync with the rows
   }
+  list.hidden = views.length === 0;
   empty.hidden = views.length > 0;
 }
 
