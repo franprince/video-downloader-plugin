@@ -27,14 +27,16 @@ function matchesSimpleSelector(node, selector) {
   return true;
 }
 
-function createFakeNodeList(items) {
+function createNodeList(items) {
   const nodeList = {
     length: items.length,
     item(index) {
-      return items[index] ?? null;
+      return index >= 0 && index < items.length ? items[index] : null;
     },
-    forEach(fn, thisArg) {
-      items.forEach((value, index) => fn.call(thisArg, value, index, nodeList));
+    forEach(callback, thisArg) {
+      for (let i = 0; i < items.length; i++) {
+        callback.call(thisArg, items[i], i, nodeList);
+      }
     },
     entries() {
       return items.entries();
@@ -215,7 +217,7 @@ function createFakeDom() {
         }
       };
       walk(this);
-      return createFakeNodeList(results);
+      return createNodeList(results);
     }
 
     querySelector(selector) {
@@ -1373,6 +1375,31 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.notEqual(rebuiltCard2, rebuiltCard1);
   assert.equal(rebuiltCard2.querySelector("button.caret"), null);
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
+});
+
+test("downloading to merging keeps focus on Cancel button and updates #live-polite", async () => {
+  const { doc, list, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "downloading", percent: 85 })],
+  });
+  const downloadingCard = list.children[1];
+  const cancelBefore = downloadingCard.querySelector("button.danger");
+  assert.ok(cancelBefore?.id);
+  cancelBefore.focus();
+  assert.equal(doc.activeElement, cancelBefore);
+
+  emitState({
+    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "merging", percent: 100 })],
+  });
+  const mergingCard = list.children[1];
+  assert.notEqual(mergingCard, downloadingCard);
+  const cancelAfter = mergingCard.querySelector("button.danger");
+  assert.ok(cancelAfter);
+  assert.notEqual(cancelAfter, cancelBefore);
+  assert.equal(cancelAfter.id, cancelBefore.id);
+  assert.equal(doc.activeElement, cancelAfter);
+  assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
 });
 
 test("downloading to merging transition retains focus on Cancel button and fires live announcements", async () => {
