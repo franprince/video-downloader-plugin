@@ -88,6 +88,19 @@ export class DownloadStore {
     this._changed();
   }
 
+  clearFinished() {
+    let changed = false;
+    for (const [id, d] of this._downloads) {
+      if (FINISHED.has(d.state)) {
+        this._downloads.delete(id);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this._persist();
+    this._changed();
+  }
+
   failActive(message) {
     let changed = false;
     for (const d of this._downloads.values()) {
