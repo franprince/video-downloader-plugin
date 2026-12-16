@@ -1,6 +1,7 @@
 // Service worker: finds videos (path A: yt-dlp extractor match, path B: stream sniffing),
 // keeps the badge up to date, and relays between the popup and the native helper.
 
+import { createActiveTabTracker } from "./lib/active-tabs.js";
 import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
@@ -112,6 +113,9 @@ async function addThumbnail(tabId, key) {
 
 // ---------------------------------------------------------------- path A: sites yt-dlp knows
 
+const activeTabs = createActiveTabTracker({
+  queryTabs: (query) => chrome.tabs.query(query),
+});
 const matchCache = new Map(); // url -> extractor name or null
 const matchScheduler = new MatchScheduler({
   cache: matchCache,
@@ -124,6 +128,7 @@ const siteMatcher = createSiteMatcher({
   getTab: (tabId) => chrome.tabs.get(tabId),
   queryTabs: (query) => chrome.tabs.query(query),
   probe,
+  activeTabs,
 });
 globalThis.bvd.matchScheduler = matchScheduler;
 
@@ -136,8 +141,7 @@ function checkOpenTabs() {
 }
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
-  siteMatcher.onTabActivated(activeInfo);
-  probeController.onTabActivated(activeInfo);
+  activeTabs.onTabActivated(activeInfo);
 });
 
 chrome.webNavigation.onCommitted.addListener((d) => {
@@ -163,8 +167,9 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
   thumbnailCache.clear(tabId);
-  siteMatcher.onTabRemoved(tabId);
-  probeController.onTabRemoved(tabId);
+  activeTabs.onTabRemoved(tabId);
+  matchScheduler.cancelTab(tabId);
+  probeController.cancelTab(tabId);
   tabs.removeTab(tabId);
 });
 
@@ -189,7 +194,7 @@ async function collectCookies({ targetUrl, pageUrl, tabId }) {
 const probeController = createProbeController({
   tabs,
   getTab: (tabId) => chrome.tabs.get(tabId),
-  queryTabs: (query) => chrome.tabs.query(query),
+  activeTabs,
   addThumbnail,
   collectCookies,
   helper,
@@ -331,6 +336,5 @@ chrome.runtime.onConnect.addListener((port) => {
 // ---------------------------------------------------------------- start
 
 downloads.load().catch((e) => console.error("loading downloads failed", e));
-siteMatcher.syncActiveTabs().catch(() => {});
-probeController.syncActiveTabs().catch(() => {});
+activeTabs.syncActiveTabs().catch(() => {});
 startHelper();
