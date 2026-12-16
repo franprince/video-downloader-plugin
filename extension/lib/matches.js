@@ -28,6 +28,22 @@ function recomputePriority(entry) {
   entry.priority = best;
 }
 
+function cancelWaitersForTab(entry, tabId) {
+  const kept = [];
+  for (const waiter of entry.waiters) {
+    if (waiter.tabId === tabId) {
+      waiter.resolve(null);
+    } else {
+      kept.push(waiter);
+    }
+  }
+  const removed = kept.length !== entry.waiters.length;
+  if (removed) {
+    entry.waiters = kept;
+  }
+  return removed;
+}
+
 export class MatchScheduler {
   constructor({
     maxConcurrent = MAX_CONCURRENT_MATCHES,
@@ -121,35 +137,17 @@ export class MatchScheduler {
 
     for (let i = this._queue.length - 1; i >= 0; i--) {
       const entry = this._queue[i];
-      const kept = [];
-      for (const waiter of entry.waiters) {
-        if (waiter.tabId === tabId) {
-          waiter.resolve(null);
-        } else {
-          kept.push(waiter);
-        }
-      }
-      if (kept.length === 0) {
+      if (!cancelWaitersForTab(entry, tabId)) continue;
+      if (entry.waiters.length === 0) {
         this._queue.splice(i, 1);
         this._queuedByUrl.delete(entry.url);
-      } else if (kept.length !== entry.waiters.length) {
-        entry.waiters = kept;
+      } else {
         recomputePriority(entry);
       }
     }
 
     for (const entry of this._inFlightByUrl.values()) {
-      const kept = [];
-      for (const waiter of entry.waiters) {
-        if (waiter.tabId === tabId) {
-          waiter.resolve(null);
-        } else {
-          kept.push(waiter);
-        }
-      }
-      if (kept.length !== entry.waiters.length) {
-        entry.waiters = kept;
-      }
+      cancelWaitersForTab(entry, tabId);
     }
   }
 
@@ -161,12 +159,7 @@ export class MatchScheduler {
     this._inFlightByUrl.clear();
     this._activeCount = 0;
 
-    for (const entry of inFlight) {
-      entry.cleared = true;
-      const waiters = entry.waiters.splice(0, entry.waiters.length);
-      for (const waiter of waiters) waiter.reject(err);
-    }
-    for (const entry of queued) {
+    for (const entry of [...inFlight, ...queued]) {
       entry.cleared = true;
       const waiters = entry.waiters.splice(0, entry.waiters.length);
       for (const waiter of waiters) waiter.reject(err);
@@ -212,6 +205,12 @@ export class MatchScheduler {
     return best;
   }
 
+  _settle(entry, settleWaiter) {
+    const waiters = entry.waiters.splice(0, entry.waiters.length);
+    this._finish(entry);
+    for (const waiter of waiters) settleWaiter(waiter);
+  }
+
   _start(entry) {
     this._activeCount++;
     this._inFlightByUrl.set(entry.url, entry);
@@ -222,14 +221,10 @@ export class MatchScheduler {
         if (entry.cleared) return;
         const extractor = result ?? null;
         this._setCache(entry.url, extractor);
-        const waiters = entry.waiters.splice(0, entry.waiters.length);
-        this._finish(entry);
-        for (const waiter of waiters) waiter.resolve(extractor);
+        this._settle(entry, (waiter) => waiter.resolve(extractor));
       } catch (err) {
         if (entry.cleared) return;
-        const waiters = entry.waiters.splice(0, entry.waiters.length);
-        this._finish(entry);
-        for (const waiter of waiters) waiter.reject(err);
+        this._settle(entry, (waiter) => waiter.reject(err));
       }
     })();
   }

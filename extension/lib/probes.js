@@ -112,24 +112,14 @@ export class ProbeScheduler {
     }
 
     const requestIds = [];
-    if (source == null) {
-      for (const entry of tab.active.values()) {
-        entry.cancelled = true;
-        if (entry.requestId !== null) requestIds.push(entry.requestId);
-      }
-      this._activeTotal -= tab.active.size;
-      tab.active.clear();
-      this._tabs.delete(tabId);
-    } else {
-      for (const [key, entry] of tab.active) {
-        if (entry.source !== source) continue;
-        entry.cancelled = true;
-        if (entry.requestId !== null) requestIds.push(entry.requestId);
-        tab.active.delete(key);
-        this._activeTotal--;
-      }
-      this._cleanupTab(tabId);
+    for (const [key, entry] of tab.active) {
+      if (source != null && entry.source !== source) continue;
+      entry.cancelled = true;
+      if (entry.requestId !== null) requestIds.push(entry.requestId);
+      tab.active.delete(key);
+      this._activeTotal--;
     }
+    this._cleanupTab(tabId);
 
     if (requestIds.length > 0) {
       this._cancelRequests(requestIds);

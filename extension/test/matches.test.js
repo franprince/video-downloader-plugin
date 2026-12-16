@@ -507,3 +507,96 @@ test("createSiteMatcher filters local/private/non-HTTP URLs and ignores stale re
   assert.equal(tabs.items(5).length, 0);
   assert.equal(probed.length, 0);
 });
+
+test("clear() rejects in-flight waiters before queued waiters", async () => {
+  const rejectionOrder = [];
+  const scheduler = new MatchScheduler({
+    maxConcurrent: 1,
+    runMatch: () => new Promise(() => {}),
+  });
+
+  const pInFlight = scheduler.match("https://a.example/in-flight", { tabId: 1 }).catch((err) => {
+    rejectionOrder.push(["inFlight", err.message]);
+  });
+  const pQueued = scheduler.match("https://a.example/queued", { tabId: 2 }).catch((err) => {
+    rejectionOrder.push(["queued", err.message]);
+  });
+
+  scheduler.clear("Helper disconnected");
+  await Promise.all([pInFlight, pQueued]);
+
+  assert.deepEqual(rejectionOrder, [
+    ["inFlight", "Helper disconnected"],
+    ["queued", "Helper disconnected"],
+  ]);
+});
+
+test("_start finishes and drains next queued entry before settling waiters on resolve and reject", async () => {
+  const events = [];
+  const pending = new Map();
+
+  const scheduler = new MatchScheduler({
+    maxConcurrent: 1,
+    runMatch: (url) => {
+      events.push(`start:${url}`);
+      const d = deferred();
+      pending.set(url, d);
+      return d.promise;
+    },
+  });
+
+  const p1 = scheduler.match("https://a.example/1", { tabId: 1 }).then((val) => {
+    events.push(`resolve:1:${val}`);
+  });
+  const p2 = scheduler.match("https://a.example/2", { tabId: 2 }).catch((err) => {
+    events.push(`reject:2:${err.message}`);
+  });
+  const p3 = scheduler.match("https://a.example/3", { tabId: 3 }).then((val) => {
+    events.push(`resolve:3:${val}`);
+  });
+
+  pending.get("https://a.example/1").resolve("Youtube");
+  await p1;
+
+  pending.get("https://a.example/2").reject(new Error("boom"));
+  await p2;
+
+  pending.get("https://a.example/3").resolve(null);
+  await p3;
+
+  assert.deepEqual(events, [
+    "start:https://a.example/1",
+    "start:https://a.example/2",
+    "resolve:1:Youtube",
+    "start:https://a.example/3",
+    "reject:2:boom",
+    "resolve:3:null",
+  ]);
+});
+
+test("cancelTab leaves in-flight entry active until completion even when zero waiters remain", async () => {
+  let calls = 0;
+  const d = deferred();
+  const scheduler = new MatchScheduler({
+    maxConcurrent: 1,
+    runMatch: () => {
+      calls++;
+      return d.promise;
+    },
+  });
+
+  const pTab1 = scheduler.match("https://shared.example/in-flight", { tabId: 1 });
+  assert.equal(scheduler.activeCount(), 1);
+
+  scheduler.cancelTab(1);
+  assert.equal(await pTab1, null);
+  assert.equal(scheduler.activeCount(), 1);
+
+  // A new caller for the same URL attaches to the still-in-flight entry instead of starting a second IPC.
+  const pTab2 = scheduler.match("https://shared.example/in-flight", { tabId: 2 });
+  assert.equal(calls, 1);
+
+  d.resolve("Vimeo");
+  assert.equal(await pTab2, "Vimeo");
+  assert.equal(scheduler.activeCount(), 0);
+});
