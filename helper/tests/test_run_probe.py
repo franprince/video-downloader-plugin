@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.probe import run_probe, vimeo_player_url
+from bvd.probe import is_same_site, run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
@@ -113,6 +113,25 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["info"]["live"])
         self.assertEqual(reply["info"]["title"], "Tab")
         self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
+        self.assertIsNotNone(fetch.call_args.args[2])
+
+    def test_hls_child_url_cross_site_omits_cookies(self):
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
+        self.assertTrue(reply["ok"])
+        self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
+        self.assertIsNone(fetch.call_args.args[2])
+
+    def test_hls_child_url_same_site_subdomain_keeps_cookies(self):
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            info = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                                 "url": "https://cdn.bitfan.net/720.m3u8"}]}
+            from bvd.probe import _add_hls_details
+            summary = {"childUrls": ["https://cdn.bitfan.net/720.m3u8"], "live": False, "duration": None, "drm": False}
+            cookie_file = self.work / "cookies-test.txt"
+            _add_hls_details(summary, info, {"url": "https://www.bitfan.net/live/1", "kind": "stream"}, cookie_file)
+        self.assertEqual(fetch.call_args.args[0], "https://cdn.bitfan.net/720.m3u8")
+        self.assertEqual(fetch.call_args.args[2], cookie_file)
 
     def test_rejects_non_public_urls_without_spawning_ytdlp(self):
         cases = (
@@ -149,6 +168,23 @@ class RunProbeTest(unittest.TestCase):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
+
+
+class IsSameSiteTest(unittest.TestCase):
+    def test_same_site_and_cross_site(self):
+        self.assertTrue(is_same_site("https://www.bitfan.net/live/1", "https://cdn.bitfan.net/a.m3u8"))
+        self.assertTrue(is_same_site("https://www.foo.co.uk/a", "https://cdn.foo.co.uk/b"))
+        self.assertTrue(is_same_site("http://127.0.0.1:8000/a", "http://127.0.0.1:9000/b"))
+        self.assertTrue(is_same_site("http://localhost:8000/a", "http://localhost:9000/b"))
+        self.assertTrue(is_same_site("http://[::1]:8000/a", "http://[::1]:9000/b"))
+
+        self.assertFalse(is_same_site("http://www.bitfan.net/live/1", "https://cdn.bitfan.net/a.m3u8"))
+        self.assertFalse(is_same_site("https://vimeo.com/1", "https://c/720.m3u8"))
+        self.assertFalse(is_same_site("https://foo.co.uk/a", "https://bar.co.uk/b"))
+        self.assertFalse(is_same_site("http://127.0.0.1/a", "http://127.0.0.2/b"))
+        self.assertFalse(is_same_site("https://attacker.example/", "http://127.0.0.1:8080/protected.m3u8"))
+        self.assertFalse(is_same_site(None, "https://bitfan.net/a"))
+        self.assertFalse(is_same_site("file:///etc/passwd", "file:///etc/hosts"))
 
 
 class VimeoPlayerUrlTest(unittest.TestCase):

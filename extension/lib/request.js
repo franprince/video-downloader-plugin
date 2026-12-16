@@ -11,29 +11,97 @@ export function pickReplayHeaders(requestHeaders) {
   return picked;
 }
 
-// URLs to ask chrome.cookies.getAll({url}) about: the page and the media. That yields
-// exactly the cookies Brave itself would send there, including parent-domain login
-// cookies such as .bitfan.net, and nothing for unrelated sites.
+// Common two-label public suffixes so e.g. foo.co.uk and bar.co.uk are not treated as same-site.
+const MULTI_PART_SUFFIXES = new Set([
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
+  "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.nz", "net.nz", "org.nz",
+  "com.br", "net.br", "org.br",
+  "com.cn", "net.cn", "org.cn",
+  "com.tw", "com.hk", "com.sg", "com.mx",
+  "co.kr", "co.in", "co.za", "co.id", "co.il",
+  "com.ar", "com.tr", "com.ua",
+]);
+
+function parseHttpUrl(url) {
+  if (typeof url !== "string") return null;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  return parsed;
+}
+
+function isIpHost(host) {
+  return host.includes(":") || /^\d+(?:\.\d+){3}$/.test(host);
+}
+
+function siteKey(host) {
+  const normalized = host.toLowerCase().replace(/\.+$/, "");
+  if (!normalized) return null;
+  if (normalized === "localhost" || isIpHost(normalized)) return normalized;
+  const labels = normalized.split(".");
+  if (labels.length <= 2) return normalized;
+  const lastTwo = labels.slice(-2).join(".");
+  if (MULTI_PART_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+    return labels.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+// Schemefully same-site check: matching http/https scheme and either exact IP/localhost host
+// or matching registrable site (eTLD+1).
+export function isSameSite(urlA, urlB) {
+  const a = parseHttpUrl(urlA);
+  const b = parseHttpUrl(urlB);
+  if (!a || !b || a.protocol !== b.protocol) return false;
+  const hostA = a.hostname.toLowerCase().replace(/\.+$/, "");
+  const hostB = b.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!hostA || !hostB) return false;
+  if (hostA === hostB) return true;
+  if (hostA === "localhost" || hostB === "localhost" || isIpHost(hostA) || isIpHost(hostB)) return false;
+  if (!hostA.includes(".") || !hostB.includes(".")) return false;
+  return siteKey(hostA) === siteKey(hostB);
+}
+
+// URLs to ask chrome.cookies.getAll({url}) about: unique http(s) URLs with fragments stripped.
 export function cookieUrls(urls) {
   const out = new Set();
   for (const url of urls) {
-    let parsed;
-    try {
-      parsed = new URL(url);
-    } catch {
-      continue;
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+    const parsed = parseHttpUrl(url);
+    if (!parsed) continue;
     parsed.hash = "";
     out.add(parsed.href);
   }
   return [...out];
 }
 
-export function wireCookies(chromeCookies) {
+// Scope cookie lookup URLs to the target request. Only include pageUrl when it is same-site
+// with targetUrl so cross-site targets never receive the embedding page's cookies.
+export function cookieUrlsForRequest({ targetUrl, pageUrl } = {}) {
+  return isSameSite(pageUrl, targetUrl) ? cookieUrls([targetUrl, pageUrl]) : cookieUrls([targetUrl]);
+}
+
+// Enforce browser SameSite rules: cross-site requests may only carry cookies with
+// sameSite === "no_restriction" and secure === true over HTTPS. Unspecified SameSite
+// is treated as Lax (excluded cross-site), matching Chromium/Brave.
+export function filterCookiesForRequest(cookies, { pageUrl, targetUrl } = {}) {
+  const list = cookies || [];
+  if (isSameSite(pageUrl, targetUrl)) return [...list];
+  const target = parseHttpUrl(targetUrl);
+  if (!target || target.protocol !== "https:") return [];
+  return list.filter((c) => c.sameSite === "no_restriction" && c.secure === true);
+}
+
+export function wireCookies(chromeCookies, context = null) {
+  const eligible = context ? filterCookiesForRequest(chromeCookies, context) : chromeCookies;
   const seen = new Set();
   const out = [];
-  for (const c of chromeCookies) {
+  for (const c of eligible) {
     const id = `${c.domain}|${c.path}|${c.name}`;
     if (seen.has(id)) continue;
     seen.add(id);
