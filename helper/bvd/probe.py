@@ -1,4 +1,4 @@
-"""Probe a URL with yt-dlp -J and summarize it for the popup."""
+"""Probe a URL with yt-dlp --print templates and summarize it for the popup."""
 
 import ipaddress
 import json
@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -16,7 +17,7 @@ from pathlib import Path
 from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary
-from .netguard import validate_public_url
+from .netguard import is_public_ip, validate_public_url
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 from .psl_data import PSL_RULES
 
@@ -129,11 +130,29 @@ def _safe_thumbnail_url(value: object) -> str | None:
         return None
     try:
         parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
     except ValueError:
         return None
-    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
-        return url
-    return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        return None
+    bare_host = hostname.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(bare_host)
+    except ValueError:
+        if bare_host.isascii():
+            try:
+                packed = socket.inet_aton(bare_host)
+            except OSError:
+                packed = None
+            if packed is not None and not is_public_ip(str(ipaddress.IPv4Address(packed))):
+                return None
+    else:
+        if not is_public_ip(bare_host):
+            return None
+    return url
 
 
 def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dict:
@@ -211,6 +230,53 @@ def _terminate_process(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+_decoder = json.JSONDecoder()
+
+
+def _json_values(text: str) -> list:
+    """Parse whitespace-separated JSON values using JSONDecoder.raw_decode."""
+    values, pos = [], 0
+    while True:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            return values
+        value, pos = _decoder.raw_decode(text, pos)
+        values.append(value)
+
+
+def _parse_probe_stdout(stdout: str) -> dict | None:
+    """Parse BVD-PROBE / BVD-PROBE-PLAYLIST lines from yt-dlp stdout."""
+    playlist_info: dict | None = None
+    video_info: dict | None = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("BVD-PROBE-PLAYLIST "):
+            try:
+                values = _json_values(line[len("BVD-PROBE-PLAYLIST "):])
+            except ValueError:
+                continue
+            if len(values) == 1 and isinstance(values[0], dict):
+                playlist_info = {**values[0], "_type": "playlist"}
+        elif line.startswith("BVD-PROBE "):
+            payload = line[len("BVD-PROBE "):]
+            try:
+                meta, end = _decoder.raw_decode(payload)
+            except ValueError:
+                continue
+            try:
+                values = [meta, *_json_values(payload[end:])]
+            except ValueError:
+                # yt-dlp prints a bare NA for a missing field; that means no formats.
+                values = [meta]
+            if len(values) in (1, 2) and isinstance(values[0], dict):
+                info = dict(values[0])
+                raw_formats = values[1] if len(values) == 2 else None
+                info["formats"] = [f for f in raw_formats if isinstance(f, dict)] if isinstance(raw_formats, list) else []
+                video_info = info
+    return playlist_info if playlist_info is not None else video_info
+
+
 def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | None = None,
                 *, proxy_url: str | None = None) -> tuple[dict | None, str]:
     """Run a probe command. Returns (info, "") on success, (None, output) on failure."""
@@ -257,10 +323,10 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
         raise _Cancelled
     if proc.returncode != 0:
         return None, stderr + stdout
-    try:
-        return json.loads(stdout), ""
-    except ValueError:
+    info = _parse_probe_stdout(stdout)
+    if info is None:
         return None, "ERROR: yt-dlp returned unreadable output"
+    return info, ""
 
 
 def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 30,

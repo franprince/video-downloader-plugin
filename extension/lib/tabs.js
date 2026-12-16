@@ -26,6 +26,16 @@ export function visibleItems(items) {
   });
 }
 
+function initialSiteTitle(title, url) {
+  const trimmed = typeof title === "string" ? title.trim() : "";
+  if (trimmed) return trimmed;
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
+}
+
 function baseItem(fields) {
   return {
     referer: null, headers: {}, extractor: null, title: "", thumbnail: null,
@@ -79,8 +89,11 @@ export class TabStore {
     return this._add(tabId, baseItem({ key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "" }));
   }
 
-  addSite(tabId, { url, pageUrl, referer, extractor }) {
-    return this._add(tabId, baseItem({ key: url, source: "site", kind: "site", url, pageUrl, referer, extractor, title: url }));
+  addSite(tabId, { url, pageUrl, referer, extractor, title } = {}) {
+    return this._add(tabId, baseItem({
+      key: url, source: "site", kind: "site", url, pageUrl, referer, extractor,
+      title: initialSiteTitle(title, url),
+    }));
   }
 
   get(tabId, key) {
@@ -108,7 +121,8 @@ export class TabStore {
     } else if (ok) {
       Object.assign(item, { status: "ready", info, error: null, drm: false, deferred: false });
       if (item.source === "site") {
-        item.title = info.title || item.url;
+        const probeTitle = typeof info.title === "string" ? info.title.trim() : "";
+        item.title = probeTitle || item.title || item.url;
         item.thumbnail = info.thumbnail || null;
       }
     } else {

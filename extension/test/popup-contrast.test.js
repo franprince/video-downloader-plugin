@@ -85,6 +85,11 @@ test("popup.css defines dedicated --error-text token and explicit foreground col
   const errorColor = getProperty(errorBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i);
   assert.equal(errorColor, "var(--error-text)");
 
+  assert.ok(tokens.has("--success-text"), "Expected :root to define --success-text");
+  const savedBlock = extractBlock(css, /(?:^|\n)\s*\.status-saved\s*\{/);
+  const savedColor = getProperty(savedBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i);
+  assert.equal(savedColor, "var(--success-text)");
+
   const liveTagBlock = extractBlock(css, /(?:^|\n)\s*\.tag\.live\s*\{/);
   const liveTagColor = getProperty(liveTagBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i);
   assert.match(liveTagColor, /^#(?:fff|ffffff)$/i);
@@ -118,6 +123,8 @@ test("popup.css meets WCAG 2.1 AA (4.5:1) contrast for all button, hover, badge,
     { name: ".pct over .bar (--track)", fg: ruleFg(/(?:^|\n)\s*\.pct\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.bar\s*\{/) },
     { name: ".error on .card", fg: ruleFg(/(?:^|\n)\s*\.error\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.card\s*\{/) },
     { name: ".error on .card:hover", fg: ruleFg(/(?:^|\n)\s*\.error\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.card:hover\s*\{/) },
+    { name: ".status-saved on .card", fg: ruleFg(/(?:^|\n)\s*\.status-saved\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.card\s*\{/) },
+    { name: ".status-saved on .card:hover", fg: ruleFg(/(?:^|\n)\s*\.status-saved\s*\{/), bg: ruleBg(/(?:^|\n)\s*\.card:hover\s*\{/) },
   ];
 
   for (const { name, fg, bg } of pairs) {

@@ -5,6 +5,7 @@ import struct
 from typing import BinaryIO
 
 MAX_OUTGOING = 1024 * 1024  # Brave drops host-to-browser messages above 1 MB.
+MAX_INCOMING = 4 * 1024 * 1024  # Cap incoming frames to prevent memory exhaustion.
 
 _HEADER = struct.Struct("=I")
 
@@ -18,13 +19,15 @@ class MessageTooLarge(FramingError):
 
 
 def _read_exact(stream: BinaryIO, size: int) -> bytes:
-    data = b""
-    while len(data) < size:
-        chunk = stream.read(size - len(data))
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
         if not chunk:
             break
-        data += chunk
-    return data
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def read_message(stream: BinaryIO) -> dict | None:
@@ -35,6 +38,10 @@ def read_message(stream: BinaryIO) -> dict | None:
     if len(header) < _HEADER.size:
         raise FramingError("truncated length prefix")
     (length,) = _HEADER.unpack(header)
+    if length == 0:
+        raise FramingError("empty message")
+    if length > MAX_INCOMING:
+        raise MessageTooLarge(f"incoming message is {length} bytes, limit is {MAX_INCOMING}")
     body = _read_exact(stream, length)
     if len(body) < length:
         raise FramingError(f"truncated body: expected {length} bytes, got {len(body)}")
