@@ -558,3 +558,118 @@ test("tab item quality menu toggles open and closed and survives download progre
   assert.equal(caret.getAttribute("aria-expanded"), "false");
   assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "multi", height: 720 });
 });
+
+test("downloading and merging progress bars expose ARIA role, scoped label, bounds, and decorative fill", async () => {
+  const { list, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("d1", { title: "Ocean Documentary", state: "downloading", percent: 42.8 }),
+      makeDownload("d2", { title: "Mountain Timelapse", state: "merging" }),
+    ],
+  });
+
+  assert.equal(list.children.length, 2);
+
+  const downloadingBar = list.children[0].querySelector(".bar");
+  const downloadingFill = list.children[0].querySelector(".fill");
+  const downloadingPct = list.children[0].querySelector(".pct");
+  assert.equal(downloadingBar.getAttribute("role"), "progressbar");
+  assert.equal(downloadingBar.getAttribute("aria-label"), "Download progress for Ocean Documentary");
+  assert.equal(downloadingBar.getAttribute("aria-valuemin"), "0");
+  assert.equal(downloadingBar.getAttribute("aria-valuemax"), "100");
+  assert.equal(downloadingBar.getAttribute("aria-valuenow"), "42");
+  assert.equal(downloadingBar.getAttribute("aria-valuetext"), null);
+  assert.equal(downloadingFill.getAttribute("aria-hidden"), "true");
+  assert.equal(downloadingFill.getAttribute("style"), "width: 42.8%");
+  assert.equal(downloadingPct.textContent, "42%");
+
+  const mergingBar = list.children[1].querySelector(".bar");
+  const mergingFill = list.children[1].querySelector(".fill");
+  const mergingPct = list.children[1].querySelector(".pct");
+  assert.equal(mergingBar.getAttribute("role"), "progressbar");
+  assert.equal(mergingBar.getAttribute("aria-label"), "Merging Mountain Timelapse");
+  assert.equal(mergingBar.getAttribute("aria-valuetext"), "Merging");
+  assert.equal(mergingBar.getAttribute("aria-valuemin"), null);
+  assert.equal(mergingBar.getAttribute("aria-valuemax"), null);
+  assert.equal(mergingBar.getAttribute("aria-valuenow"), null);
+  assert.equal(mergingFill.getAttribute("aria-hidden"), "true");
+  assert.equal(mergingPct.textContent, "Merging…");
+});
+
+test("downloading progress bar clamps out-of-bounds and non-finite percentages on initial render and patch", async () => {
+  const { list, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("neg", { percent: -15 }),
+      makeDownload("over", { percent: 142.7 }),
+      makeDownload("nan", { percent: Number.NaN }),
+      makeDownload("inf", { percent: Number.POSITIVE_INFINITY }),
+    ],
+  });
+
+  const checkBar = (index, expectedVal, expectedStyle) => {
+    const card = list.children[index];
+    const bar = card.querySelector(".bar");
+    const fill = card.querySelector(".fill");
+    const pct = card.querySelector(".pct");
+    assert.equal(bar.getAttribute("aria-valuenow"), String(expectedVal));
+    assert.equal(fill.getAttribute("style"), expectedStyle);
+    assert.equal(pct.textContent, `${expectedVal}%`);
+  };
+
+  checkBar(0, 0, "width: 0%");
+  checkBar(1, 100, "width: 100%");
+  checkBar(2, 0, "width: 0%");
+  checkBar(3, 0, "width: 0%");
+
+  // Patch existing rows with out-of-bounds and non-finite values.
+  emitState({
+    downloads: [
+      makeDownload("neg", { percent: 120 }),
+      makeDownload("over", { percent: -3 }),
+      makeDownload("nan", { percent: 55.4 }),
+      makeDownload("inf", { percent: undefined }),
+    ],
+  });
+
+  checkBar(0, 100, "width: 100%");
+  checkBar(1, 0, "width: 0%");
+  checkBar(2, 55, "width: 55.4%");
+  checkBar(3, 0, "width: 0%");
+});
+
+test("progress bar aria-label falls back to request URL or generic label when title is missing", async () => {
+  const { list, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("url-dl", {
+        title: "",
+        state: "downloading",
+        request: { kind: "stream", streamKind: "hls", extractor: null, url: "https://cdn.example.com/clip.m3u8" },
+      }),
+      makeDownload("url-merge", {
+        title: "   ",
+        state: "merging",
+        request: { kind: "stream", streamKind: "hls", extractor: null, url: "https://cdn.example.com/movie.m3u8" },
+      }),
+      makeDownload("generic-dl", {
+        title: null,
+        state: "downloading",
+        request: null,
+      }),
+      makeDownload("generic-merge", {
+        title: undefined,
+        state: "merging",
+        request: { kind: "site", url: "   " },
+      }),
+    ],
+  });
+
+  assert.equal(list.children[0].querySelector(".bar").getAttribute("aria-label"), "Download progress for https://cdn.example.com/clip.m3u8");
+  assert.equal(list.children[1].querySelector(".bar").getAttribute("aria-label"), "Merging https://cdn.example.com/movie.m3u8");
+  assert.equal(list.children[2].querySelector(".bar").getAttribute("aria-label"), "Download progress");
+  assert.equal(list.children[3].querySelector(".bar").getAttribute("aria-label"), "Merging download");
+});
