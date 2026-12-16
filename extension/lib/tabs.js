@@ -15,7 +15,7 @@ export function visibleItems(items) {
 function baseItem(fields) {
   return {
     referer: null, headers: {}, extractor: null, title: "", thumbnail: null,
-    status: "probing", info: null, error: null, drm: false, ...fields,
+    status: "probing", info: null, error: null, drm: false, deferred: false, ...fields,
   };
 }
 
@@ -63,10 +63,16 @@ export class TabStore {
     return this._tabs.get(tabId)?.items.get(key);
   }
 
+  setDeferred(tabId, key, deferred = true) {
+    const item = this.get(tabId, key);
+    if (!item) return;
+    item.deferred = !!deferred;
+  }
+
   setProbing(tabId, key) {
     const item = this.get(tabId, key);
     if (!item) return;
-    Object.assign(item, { status: "probing", error: null, drm: false });
+    Object.assign(item, { status: "probing", error: null, drm: false, deferred: false });
     this._changed(tabId);
   }
 
@@ -76,13 +82,13 @@ export class TabStore {
     if (ok && info.isPlaylist) {
       this._tabs.get(tabId).items.delete(key);
     } else if (ok) {
-      Object.assign(item, { status: "ready", info, error: null, drm: false });
+      Object.assign(item, { status: "ready", info, error: null, drm: false, deferred: false });
       if (item.source === "site") {
         item.title = info.title || item.url;
         item.thumbnail = info.thumbnail || null;
       }
     } else {
-      Object.assign(item, { status: "failed", error: error || "Couldn't check this video", drm: !!drm });
+      Object.assign(item, { status: "failed", error: error || "Couldn't check this video", drm: !!drm, deferred: false });
     }
     this._changed(tabId);
   }
@@ -111,6 +117,13 @@ export class TabStore {
     this._tabs.delete(tabId);
   }
 
+  hasSite(tabId) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return false;
+    for (const item of tab.items.values()) if (item.source === "site") return true;
+    return false;
+  }
+
   items(tabId) {
     return visibleItems([...(this._tabs.get(tabId)?.items.values() ?? [])]);
   }
@@ -121,5 +134,20 @@ export class TabStore {
 
   allItems() {
     return [...this._tabs].flatMap(([tabId, tab]) => [...tab.items.values()].map((item) => [tabId, item]));
+  }
+
+  visibleAllItems() {
+    return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
+  }
+
+  takeDeferredVisibleStreams(tabId) {
+    const ready = [];
+    for (const item of this.items(tabId)) {
+      if (item.source === "stream" && item.deferred) {
+        item.deferred = false;
+        ready.push(item);
+      }
+    }
+    return ready;
   }
 }

@@ -1,0 +1,186 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createProbeController } from "../lib/probe.js";
+import { TabStore } from "../lib/tabs.js";
+
+const SITE_A = "https://www.youtube.com/watch?v=aaa";
+const SITE_B = "https://www.youtube.com/watch?v=bbb";
+const PLAYLIST = "https://www.youtube.com/@channel/videos";
+const OTHER_PAGE = "https://www.youtube.com/feed/subscriptions";
+const STREAM_1 = "https://cdn.example.com/1/master.m3u8";
+const STREAM_2 = "https://cdn.example.com/2/master.m3u8";
+
+function okInfo(extra = {}) {
+  return {
+    isPlaylist: false, title: "Video", thumbnail: null, duration: 60, extractor: "Generic",
+    live: false, drm: false, heights: [720], childUrls: [], useCookies: false, ...extra,
+  };
+}
+
+function makeHarness({ checkSiteImpl, probeImpl, tabUrl = SITE_A, tabTitle = "Page" } = {}) {
+  const tabs = new TabStore();
+  const thumbnails = [];
+  const cookieCalls = [];
+  const probeCalls = [];
+
+  const helper = {
+    async request(method, payload) {
+      assert.equal(method, "probe");
+      probeCalls.push(payload);
+      if (probeImpl) return probeImpl(payload);
+      return { info: okInfo({ title: payload.title || "Video" }) };
+    },
+  };
+
+  let controller;
+  controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: tabUrl, title: tabTitle }),
+    addThumbnail: async (tabId, key) => {
+      thumbnails.push([tabId, key]);
+      tabs.setItemMeta(tabId, key, { thumbnail: "https://cdn.example.com/thumb.jpg" });
+    },
+    collectCookies: async (req) => {
+      cookieCalls.push(req);
+      return [];
+    },
+    helper,
+    checkSite: async (tabId, frameId, url) => {
+      if (checkSiteImpl) return checkSiteImpl({ tabs, controller, tabId, frameId, url });
+    },
+  });
+
+  return { tabs, controller, thumbnails, cookieCalls, probeCalls };
+}
+
+test("hidden streams on a site-matched tab trigger 0 thumbnail, cookie, and probe calls", async () => {
+  const { tabs, controller, thumbnails, cookieCalls, probeCalls } = makeHarness();
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+
+  for (let i = 0; i < 10; i++) {
+    await controller.onStreamFound(1, { kind: "hls", url: `https://cdn.example.com/s${i}.m3u8`, size: null }, {});
+  }
+
+  assert.equal(thumbnails.length, 0);
+  assert.equal(cookieCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
+  // Streams are still stored and marked deferred so SPA/playlist fallbacks preserve them.
+  assert.equal(tabs.allItems().length, 11);
+  assert.equal(tabs.items(1).length, 1);
+  assert.equal(tabs.get(1, "https://cdn.example.com/s0.m3u8").status, "probing");
+  assert.equal(tabs.get(1, "https://cdn.example.com/s0.m3u8").deferred, true);
+});
+
+test("visible streams on a non-site tab run addThumbnail and probe immediately", async () => {
+  const { tabs, controller, thumbnails, cookieCalls, probeCalls } = makeHarness({ tabUrl: OTHER_PAGE, tabTitle: "Live" });
+
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+  assert.deepEqual(cookieCalls, [{ targetUrl: STREAM_1, pageUrl: OTHER_PAGE, tabId: 1 }]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+  assert.equal(probeCalls[0].pageUrl, OTHER_PAGE);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+});
+
+test("onStreamFound ignores local or private stream URLs", async () => {
+  const { tabs, controller, thumbnails, cookieCalls, probeCalls } = makeHarness({ tabUrl: OTHER_PAGE });
+
+  await controller.onStreamFound(1, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
+
+  assert.equal(tabs.allItems().length, 0);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(cookieCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
+});
+
+test("reprobeAll skips hidden streams on site-matched tabs and reprobes only visible non-ready items", async () => {
+  const { tabs, controller, probeCalls } = makeHarness();
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  tabs.setProbe(1, SITE_A, { ok: false, error: "Helper disconnected", drm: false });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  // Tab 2 has a visible non-ready stream and a ready stream.
+  tabs.addStream(2, { kind: "hls", url: STREAM_1, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "T1" });
+  tabs.setProbe(2, STREAM_1, { ok: false, error: "timeout", drm: false });
+  tabs.addStream(2, { kind: "hls", url: STREAM_2, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "T2" });
+  tabs.setProbe(2, STREAM_2, { ok: true, info: okInfo() });
+
+  await controller.reprobeAll();
+
+  assert.deepEqual(probeCalls.map((p) => p.url), [SITE_A, STREAM_1]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+});
+
+test("resetSite followed by non-matching checkSite flushes and probes retained streams once", async () => {
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    checkSiteImpl: async () => {
+      // No extractor match on the new SPA route.
+    },
+    probeImpl: async (payload) => {
+      if (payload.url === STREAM_2) throw new Error("403 Forbidden");
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+  assert.equal(probeCalls.length, 0);
+
+  await controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+
+  assert.deepEqual(thumbnails, [[1, STREAM_1], [1, STREAM_2]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1, STREAM_2]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).status, "failed");
+
+  // Calling flush again does not duplicate probes.
+  await controller.flushDeferredStreams(1);
+  assert.equal(probeCalls.length, 2);
+});
+
+test("resetSite followed by matching checkSite (site-to-site SPA nav) triggers 0 stream probes", async () => {
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    checkSiteImpl: async ({ tabs: store, controller: ctrl, tabId, url }) => {
+      // Simulate async matchUrl latency before adding the new site item.
+      await Promise.resolve();
+      const item = store.addSite(tabId, { url, pageUrl: url, referer: null, extractor: "Youtube" });
+      if (item) await ctrl.probe(tabId, item);
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  await controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: SITE_B });
+
+  assert.equal(thumbnails.length, 0);
+  assert.deepEqual(probeCalls.map((p) => p.url), [SITE_B]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+});
+
+test("setProbe with isPlaylist: true removes site item and flushes newly visible deferred streams", async () => {
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      if (payload.url === PLAYLIST) return { info: okInfo({ isPlaylist: true }) };
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  const siteItem = tabs.addSite(1, { url: PLAYLIST, pageUrl: PLAYLIST, referer: null, extractor: "YoutubeTab" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(probeCalls.length, 0);
+
+  await controller.probe(1, siteItem);
+
+  assert.equal(tabs.hasSite(1), false);
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [PLAYLIST, STREAM_1]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+});

@@ -136,3 +136,52 @@ test("allItems lists every tab", () => {
   stream(store, MEDIA, 2);
   assert.deepEqual(store.allItems().map(([tabId, item]) => [tabId, item.url]), [[1, MASTER], [2, MEDIA]]);
 });
+
+test("hasSite reports whether a tab has a site item", () => {
+  const store = new TabStore();
+  assert.equal(store.hasSite(1), false);
+  stream(store, MASTER, 1);
+  assert.equal(store.hasSite(1), false);
+  store.addSite(1, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
+  assert.equal(store.hasSite(1), true);
+  assert.equal(store.hasSite(2), false);
+  store.resetSite(1);
+  assert.equal(store.hasSite(1), false);
+});
+
+test("visibleAllItems excludes streams hidden behind a site match", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  stream(store, MEDIA, 2);
+  assert.deepEqual(
+    store.visibleAllItems().map(([tabId, item]) => [tabId, item.url]),
+    [[1, siteUrl], [2, MEDIA]],
+  );
+});
+
+test("takeDeferredVisibleStreams claims visible deferred streams once and respects site visibility", () => {
+  const store = new TabStore();
+  const siteUrl = "https://www.youtube.com/@x/videos";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "YoutubeTab" });
+  const s1 = stream(store, MASTER, 1);
+  const s2 = stream(store, MEDIA, 1);
+  store.setDeferred(1, s1.key, true);
+  store.setDeferred(1, s2.key, true);
+
+  // Hidden behind site item: nothing claimed, deferred flags preserved.
+  assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+  assert.equal(store.get(1, MASTER).deferred, true);
+  assert.equal(store.get(1, MEDIA).deferred, true);
+
+  // Playlist probe removes site item -> streams become visible and claimable once.
+  store.setProbe(1, siteUrl, { ok: true, info: info({ isPlaylist: true }) });
+  const claimed = store.takeDeferredVisibleStreams(1);
+  assert.deepEqual(claimed.map((i) => i.url), [MASTER, MEDIA]);
+  assert.equal(store.get(1, MASTER).deferred, false);
+  assert.equal(store.get(1, MEDIA).deferred, false);
+
+  // Second call returns empty (no duplicate probes).
+  assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+});
