@@ -65,6 +65,15 @@ export function buildPopupState({ helper, items, downloads }) {
   };
 }
 
+function postToPopup(popups, port, message) {
+  if (!popups.has(port)) return;
+  try {
+    port.postMessage(message);
+  } catch {
+    popups.delete(port);
+  }
+}
+
 export function broadcastState(popups, stateFor, targetTabId = null) {
   const snapshots = new Map();
   for (const [port, tabId] of popups) {
@@ -75,11 +84,7 @@ export function broadcastState(popups, stateFor, targetTabId = null) {
       state = stateFor(tabId);
       snapshots.set(tabId, state);
     }
-    try {
-      port.postMessage(state);
-    } catch {
-      popups.delete(port);
-    }
+    postToPopup(popups, port, state);
   }
 }
 
@@ -87,11 +92,7 @@ export function broadcastProgress(popups, { downloadId, percent, speed }) {
   const msg = { type: "progress", downloadId, percent, speed };
   for (const [port, tabId] of popups) {
     if (tabId === null) continue;
-    try {
-      port.postMessage(msg);
-    } catch {
-      popups.delete(port);
-    }
+    postToPopup(popups, port, msg);
   }
 }
 
@@ -128,12 +129,7 @@ export function createBadgeUpdater({ setBadgeText }) {
 export function handleRevealRequest({ helper, downloads, popups, port, msg, warn = console.warn }) {
   const sendError = (message) => {
     warn("reveal failed:", message);
-    if (!popups.has(port)) return;
-    try {
-      port.postMessage({ type: "reveal_error", downloadId: msg?.downloadId, message });
-    } catch {
-      popups.delete(port);
-    }
+    postToPopup(popups, port, { type: "reveal_error", downloadId: msg?.downloadId, message });
   };
 
   const downloadId = msg?.downloadId;
@@ -155,12 +151,7 @@ export function handleCancelRequest({ downloads, helper, popups, port, msg, warn
     downloads.revertCancelling(msg.downloadId);
     const message = e?.message || "Could not cancel download";
     warn("cancel failed:", message);
-    if (!popups.has(port)) return;
-    try {
-      port.postMessage({ type: "cancel_error", downloadId: msg.downloadId, message });
-    } catch {
-      popups.delete(port);
-    }
+    postToPopup(popups, port, { type: "cancel_error", downloadId: msg.downloadId, message });
   });
 }
 
@@ -174,12 +165,7 @@ export function handleFetchThumbnailRequest({
 }) {
   const rawUrl = typeof msg?.url === "string" ? msg.url : null;
   const sendReply = (url, dataUrl) => {
-    if (!popups.has(port)) return;
-    try {
-      port.postMessage({ type: "thumbnail", url, dataUrl });
-    } catch {
-      popups.delete(port);
-    }
+    postToPopup(popups, port, { type: "thumbnail", url, dataUrl });
   };
 
   const parsed = rawUrl ? parseHttpUrl(rawUrl) : null;
