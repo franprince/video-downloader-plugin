@@ -14,6 +14,7 @@ import { createMenuController } from "./menu-controller.js";
 const list = document.getElementById("list");
 const empty = document.getElementById("empty");
 const banner = document.getElementById("banner");
+const copyCommandBtn = document.getElementById("copy-command");
 const liveAnnouncer = createLiveAnnouncer({
   politeEl: document.getElementById("live-polite"),
   assertiveEl: document.getElementById("live-assertive"),
@@ -23,8 +24,12 @@ list.setAttribute("tabindex", "-1");
 let port;
 let tabId;
 let prevState = null;
+let currentFix = "";
+let copyResetTimer = null;
 const menuController = createMenuController({ doc: document });
-const rendered = new Map(); // row key -> {signature, element, refs, lastPercent, lastSpeed}
+const rendered = new Map(); // row key -> {signature, element, refs, lastPercent, lastSpeed, overflowChecked}
+const expandedErrors = new Set(); // row keys with inline expanded error details
+const revealErrors = new Map(); // downloadId -> transient reveal failure message
 
 function send(msg) {
   port.postMessage(msg);
@@ -71,7 +76,7 @@ export function safeThumbnailUrl(value) {
   }
 }
 
-function card({ titleId, thumbnail, duration, tag, live, title, actions, onDismiss }) {
+function card({ titleId, thumbnail, duration, tag, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   return el("li", { className: "card" },
@@ -83,11 +88,86 @@ function card({ titleId, thumbnail, duration, tag, live, title, actions, onDismi
         live ? el("span", { className: "tag live" }, "LIVE") : null,
         el("span", { className: "tag" }, tag),
         el("span", { id: titleId }, title)),
-      el("div", { className: "actions" }, actions)),
+      el("div", { className: actionsClass }, actions)),
     onDismiss ? button("×", "dismiss", onDismiss, { title: "Dismiss", "aria-label": dismissLabel }) : null);
 }
 
-const errorText = (message) => el("span", { className: "error", title: message }, message);
+const errorText = (message, attrs = {}) => el("span", { className: "error", title: message, ...attrs }, message);
+
+function applyErrorExpandedState(refs, expanded) {
+  const { errorEl, toggleBtn, actionsEl } = refs;
+  if (!errorEl || !toggleBtn) return;
+  errorEl.className = expanded ? "error expanded" : "error";
+  toggleBtn.textContent = expanded ? "Hide details" : "Show details";
+  toggleBtn.setAttribute("aria-expanded", String(expanded));
+  if (actionsEl) {
+    const showDetails = expanded || !toggleBtn.hidden;
+    actionsEl.className = showDetails ? "actions has-error-details" : "actions";
+  }
+}
+
+function toggleErrorDetails(key) {
+  const entry = rendered.get(key);
+  if (!entry?.refs?.errorEl || !entry.refs.toggleBtn) return;
+  const nextExpanded = !expandedErrors.has(key);
+  if (nextExpanded) expandedErrors.add(key);
+  else expandedErrors.delete(key);
+  applyErrorExpandedState(entry.refs, nextExpanded);
+}
+
+function measureErrorOverflow(errorEl, message) {
+  if (typeof errorEl.scrollHeight === "number" && typeof errorEl.clientHeight === "number") {
+    if (errorEl.clientHeight === 0) return null;
+    return errorEl.scrollHeight > errorEl.clientHeight + 1;
+  }
+  const text = typeof message === "string" ? message : "";
+  return text.length > 90 || text.includes("\n");
+}
+
+function syncErrorOverflow(key, entry) {
+  const { refs } = entry;
+  if (!refs?.errorEl || !refs.toggleBtn) return;
+  const expanded = expandedErrors.has(key);
+  if (expanded) {
+    refs.toggleBtn.hidden = false;
+    applyErrorExpandedState(refs, true);
+    entry.overflowChecked = true;
+    return;
+  }
+  if (entry.overflowChecked) return;
+  const overflows = measureErrorOverflow(refs.errorEl, refs.errorMessage);
+  if (overflows === null) return;
+  entry.overflowChecked = true;
+  refs.toggleBtn.hidden = !overflows;
+  applyErrorExpandedState(refs, false);
+}
+
+function buildErrorActions({ key, idPrefix, titleId, message, onRetry }) {
+  const expanded = expandedErrors.has(key);
+  const errorId = `${idPrefix}-error`;
+  const errorEl = errorText(message, {
+    id: errorId,
+    className: expanded ? "error expanded" : "error",
+  });
+  const toggleBtn = scopedButton(
+    expanded ? "Hide details" : "Show details",
+    "error-toggle",
+    () => toggleErrorDetails(key),
+    `${idPrefix}-details`,
+    titleId,
+    {
+      "aria-expanded": String(expanded),
+      "aria-controls": errorId,
+    },
+  );
+  toggleBtn.hidden = !expanded;
+  const retryBtn = scopedButton("Retry", "secondary", onRetry, `${idPrefix}-retry`, titleId);
+  return {
+    actions: [errorEl, el("div", { className: "error-actions" }, toggleBtn, retryBtn)],
+    actionsClass: expanded ? "actions has-error-details" : "actions",
+    refs: { errorEl, toggleBtn, errorMessage: message },
+  };
+}
 
 function clampPercent(value) {
   return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
@@ -130,7 +210,7 @@ function progressBar({ label, percent, indeterminate = false }) {
 
 const drmErrorResult = () => ({ actions: [errorText(DRM_MESSAGE)], refs: {} });
 
-function buildItemActions(item, { title, idPrefix, titleId }) {
+function buildItemActions(item, { key, title, idPrefix, titleId }) {
   if (item.status === "probing") {
     return {
       actions: [
@@ -142,13 +222,13 @@ function buildItemActions(item, { title, idPrefix, titleId }) {
   }
   if (item.status === "failed") {
     if (item.drm) return drmErrorResult();
-    return {
-      actions: [
-        errorText(item.error),
-        scopedButton("Retry", "secondary", () => send({ type: "reprobe", tabId, key: item.key }), `${idPrefix}-retry`, titleId),
-      ],
-      refs: {},
-    };
+    return buildErrorActions({
+      key,
+      idPrefix,
+      titleId,
+      message: item.error,
+      onRetry: () => send({ type: "reprobe", tabId, key: item.key }),
+    });
   }
   const info = item.info;
   if (info.live) {
@@ -164,7 +244,8 @@ function buildItemActions(item, { title, idPrefix, titleId }) {
     menuController.close({ restoreFocus });
     send({ type: "download", tabId, key: item.key, height });
   };
-  const qualitiesLabel = title ? `Other qualities for ${title}` : "Other qualities";
+  const labelTarget = typeof title === "string" ? title.trim() : "";
+  const qualitiesLabel = labelTarget ? `Other qualities for ${labelTarget}` : "Other qualities";
   let caret = null;
   let menu = null;
   if (heights.length > 1) {
@@ -181,7 +262,7 @@ function buildItemActions(item, { title, idPrefix, titleId }) {
         caret),
       menu,
     ],
-    refs: caret && menu ? { caret, menu } : {},
+    refs: caret && menu ? { caret, menu, label: qualitiesLabel } : {},
   };
 }
 
@@ -192,7 +273,7 @@ function itemActions(item, ctx) {
   return result;
 }
 
-function downloadActions(d, { idPrefix, titleId }) {
+function downloadActions(d, { key, idPrefix, titleId }) {
   const cancel = scopedButton("Cancel", "danger", () => send({ type: "cancel", downloadId: d.downloadId }), `${idPrefix}-cancel`, titleId);
   const labelTarget = progressLabelTarget(d);
   switch (d.state) {
@@ -213,16 +294,35 @@ function downloadActions(d, { idPrefix, titleId }) {
         refs: {},
       };
     }
-    case "done":
+    case "done": {
+      const revealError = revealErrors.get(d.downloadId) || null;
+      const showBtn = scopedButton(
+        "Show in folder",
+        "primary reveal",
+        () => {
+          if (revealErrors.delete(d.downloadId) && prevState) render(prevState);
+          send({ type: "reveal", downloadId: d.downloadId, path: d.path });
+        },
+        `${idPrefix}-reveal`,
+        titleId,
+        { title: d.path },
+      );
       return {
-        actions: [scopedButton("Show in folder", "primary", () => send({ type: "reveal", path: d.path }), `${idPrefix}-reveal`, titleId, { title: d.path })],
+        actions: [
+          revealError ? el("span", { className: "error reveal-error", title: revealError }, revealError) : null,
+          showBtn,
+        ],
         refs: {},
       };
+    }
     default:
-      return {
-        actions: [errorText(d.error), scopedButton("Retry", "secondary", () => send({ type: "retry", downloadId: d.downloadId }), `${idPrefix}-retry`, titleId)],
-        refs: {},
-      };
+      return buildErrorActions({
+        key,
+        idPrefix,
+        titleId,
+        message: d.error,
+        onRetry: () => send({ type: "retry", downloadId: d.downloadId }),
+      });
   }
 }
 
@@ -257,20 +357,25 @@ function rowView(row) {
     const titleId = `${idPrefix}-title`;
     const title = d.title || "";
     const finished = d.state === "done" || d.state === "error";
+    if (d.state !== "done") revealErrors.delete(d.downloadId);
+    if (d.state !== "error") expandedErrors.delete(key);
     return {
       key,
       itemKey: d.itemKey ?? null,
-      signature: JSON.stringify([d.state, d.error, d.path, d.title, d.thumbnail, d.request?.url]),
+      signature: JSON.stringify([d.state, d.error, d.path, d.title, d.thumbnail, d.request?.url, revealErrors.get(d.downloadId) || null]),
       build: () => {
-        const { actions, refs } = downloadActions(d, { idPrefix, titleId });
+        const { actions, actionsClass, refs } = downloadActions(d, { key, idPrefix, titleId });
         const element = card({
           titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
           actions,
+          actionsClass,
           onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
         });
+        if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
         return {
           element,
           refs,
+          overflowChecked: false,
           lastPercent: d.state === "downloading" ? clampPercent(d.percent) : undefined,
           lastSpeed: d.state === "downloading" ? d.speed : undefined,
         };
@@ -286,17 +391,19 @@ function rowView(row) {
   const idPrefix = rowIdPrefix(key);
   const titleId = `${idPrefix}-title`;
   const title = item.title || item.url;
+  if (item.status !== "failed" || item.drm) expandedErrors.delete(key);
   return {
     key,
     itemKey: item.key,
     signature: JSON.stringify([item.status, item.title, item.thumbnail, item.error, item.drm, item.info]),
     build: () => {
-      const { actions, refs } = itemActions(item, { title, idPrefix, titleId });
+      const { actions, actionsClass, refs } = itemActions(item, { key, title, idPrefix, titleId });
       const element = card({
         titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
-        title, actions,
+        title, actions, actionsClass,
       });
-      return { element, refs };
+      if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
+      return { element, refs, overflowChecked: false };
     },
     patch: () => {
       menuController.sync(item.key);
@@ -306,10 +413,17 @@ function rowView(row) {
 
 // --------------------------------------------------------------- focus helpers
 
+function isFocusableButton(btn) {
+  return Boolean(btn && !btn.hidden && btn.getAttribute("disabled") === null);
+}
+
 function findPrimaryControl(cardEl) {
-  return cardEl.querySelector("button.primary:not(:disabled)")
-    || cardEl.querySelector("button:not(:disabled):not(.dismiss)")
-    || cardEl.querySelector("button:not(:disabled)");
+  const candidates = [
+    ...cardEl.querySelectorAll("button.primary:not(:disabled)"),
+    ...cardEl.querySelectorAll("button:not(:disabled):not(.dismiss)"),
+    ...cardEl.querySelectorAll("button:not(:disabled)"),
+  ];
+  return candidates.find(isFocusableButton) || null;
 }
 
 function captureFocusContext() {
@@ -322,13 +436,14 @@ function captureFocusContext() {
         if (entry.element === child) {
           return {
             active,
+            activeId: active.id || null,
             key,
             index,
             itemKey: key.startsWith("item:") ? key.slice(5) : null,
           };
         }
       }
-      return { active, key: null, index, itemKey: null };
+      return { active, activeId: active.id || null, key: null, index, itemKey: null };
     }
     index++;
   }
@@ -349,6 +464,17 @@ function focusRenderedKey(key) {
 function restoreFocusAfterRender(focusCtx, views) {
   if (!focusCtx) return;
   if (list.contains(focusCtx.active) && document.activeElement === focusCtx.active) return;
+
+  if (focusCtx.activeId && focusCtx.key) {
+    const cardEl = rendered.get(focusCtx.key)?.element;
+    const sameControl = cardEl
+      ? cardEl.querySelectorAll("button").find((btn) => btn.id === focusCtx.activeId)
+      : null;
+    if (isFocusableButton(sameControl)) {
+      sameControl.focus();
+      return;
+    }
+  }
 
   if (focusRenderedKey(focusCtx.key)) return;
 
@@ -373,22 +499,78 @@ function restoreFocusAfterRender(focusCtx, views) {
 
 // --------------------------------------------------------------- render
 
+function resetCopyButton() {
+  if (copyResetTimer) {
+    clearTimeout(copyResetTimer);
+    copyResetTimer = null;
+  }
+  if (copyCommandBtn) copyCommandBtn.textContent = "Copy command";
+}
+
 function renderBanner(helper) {
-  const show = helper.status === "missing" || helper.status === "deps";
+  const status = helper?.status;
+  const isError = status === "missing" || status === "deps";
+  const isConnecting = status === "connecting";
+  const show = isError || isConnecting;
   banner.hidden = !show;
-  if (!show) return;
+  const fixEl = banner.querySelector(".banner-fix");
+  const actionsEl = banner.querySelector(".banner-actions");
+  if (!show) {
+    banner.className = "banner";
+    currentFix = "";
+    resetCopyButton();
+    return false;
+  }
+  if (isConnecting) {
+    banner.className = "banner connecting";
+    banner.querySelector(".banner-message").textContent = "Connecting to helper…";
+    if (fixEl) fixEl.hidden = true;
+    if (actionsEl) actionsEl.hidden = true;
+    const codeEl = banner.querySelector("code");
+    if (codeEl) codeEl.textContent = "";
+    currentFix = "";
+    resetCopyButton();
+    return true;
+  }
+  banner.className = "banner";
   banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
-  banner.querySelector("code").textContent = helper.fix;
+  const nextFix = helper.fix || "";
+  const codeEl = banner.querySelector("code");
+  if (codeEl) codeEl.textContent = nextFix;
+  if (fixEl) fixEl.hidden = !nextFix;
+  if (actionsEl) actionsEl.hidden = false;
+  if (nextFix !== currentFix) {
+    currentFix = nextFix;
+    resetCopyButton();
+  }
+  return true;
+}
+
+function syncAllErrorOverflows() {
+  let pendingLayout = false;
+  for (const [key, entry] of rendered) {
+    syncErrorOverflow(key, entry);
+    if (entry.refs?.errorEl && entry.refs?.toggleBtn && !entry.overflowChecked) {
+      pendingLayout = true;
+    }
+  }
+  if (pendingLayout && typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      for (const [key, entry] of rendered) syncErrorOverflow(key, entry);
+    });
+  }
 }
 
 function render(state) {
-  renderBanner(state.helper);
+  const bannerVisible = renderBanner(state.helper);
   const focusCtx = captureFocusContext();
   const views = buildRows(state.items, state.downloads).map(rowView);
   const keep = new Set(views.map((v) => v.key));
   for (const [key, { element }] of rendered) {
     if (!keep.has(key)) {
       if (key.startsWith("item:")) menuController.unregister(key.slice(5));
+      if (key.startsWith("download:")) revealErrors.delete(key.slice(9));
+      expandedErrors.delete(key);
       element.remove();
       rendered.delete(key);
     }
@@ -411,14 +593,46 @@ function render(state) {
     }
   }
   list.hidden = views.length === 0;
-  empty.hidden = views.length > 0;
+  empty.hidden = views.length > 0 || bannerVisible;
+  syncAllErrorOverflows();
   restoreFocusAfterRender(focusCtx, views);
   const announcements = diffAnnouncements(prevState, state);
   prevState = state;
   liveAnnouncer.announce(announcements);
 }
 
+function handleRevealError({ downloadId, message }) {
+  if (!downloadId) return;
+  const text = (typeof message === "string" && message.trim()) || "Could not open folder";
+  revealErrors.set(downloadId, text);
+  if (prevState) {
+    render(prevState);
+    const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
+    const title = download?.title || download?.request?.url || "Download";
+    liveAnnouncer.announce([{ politeness: "assertive", text: `${title}: ${text}` }]);
+  } else {
+    liveAnnouncer.announce([{ politeness: "assertive", text }]);
+  }
+}
+
 document.getElementById("reconnect").addEventListener("click", () => send({ type: "reconnect" }));
+if (copyCommandBtn) {
+  copyCommandBtn.addEventListener("click", async () => {
+    if (!currentFix) return;
+    try {
+      await navigator.clipboard.writeText(currentFix);
+      resetCopyButton();
+      copyCommandBtn.textContent = "Copied";
+      liveAnnouncer.announce([{ politeness: "polite", text: "Command copied to clipboard" }]);
+      copyResetTimer = setTimeout(() => {
+        copyCommandBtn.textContent = "Copy command";
+        copyResetTimer = null;
+      }, 2000);
+    } catch {
+      liveAnnouncer.announce([{ politeness: "polite", text: "Could not copy command" }]);
+    }
+  });
+}
 
 async function init() {
   // ?tab=<id> lets the popup be opened as a normal page for debugging.
@@ -436,6 +650,8 @@ async function init() {
     } else if (msg.type === "progress") {
       const entry = rendered.get(`download:${msg.downloadId}`);
       if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
+    } else if (msg.type === "reveal_error") {
+      handleRevealError(msg);
     }
   });
   send({ type: "subscribe", tabId });

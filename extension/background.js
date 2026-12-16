@@ -5,7 +5,7 @@ import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
-import { broadcastProgress, broadcastState, buildPopupState } from "./lib/popup-state.js";
+import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest } from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
@@ -261,7 +261,7 @@ function handlePopup(port, msg) {
       break;
     }
     case "reveal":
-      helper.request("reveal", { path: msg.path }).catch((e) => console.warn("reveal failed:", e.message));
+      handleRevealRequest({ helper, popups, port, msg });
       break;
     case "dismiss":
       downloads.dismiss(msg.downloadId);

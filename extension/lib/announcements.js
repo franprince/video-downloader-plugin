@@ -123,10 +123,13 @@ export function diffAnnouncements(prevState, nextState) {
     }
   }
 
-  // 4. Empty-state transition: non-empty list -> empty list.
+  // 4. Empty-state transition: non-empty list -> empty list (only when #empty is visible).
+  const helperBlocking = Boolean(
+    nextHelper && (HELPER_ERROR_STATUSES.has(nextHelper.status) || nextHelper.status === "connecting"),
+  );
   const prevRows = buildRows(prevState.items || [], prevState.downloads || []);
   const nextRows = buildRows(nextItems, nextDownloads);
-  if (prevRows.length > 0 && nextRows.length === 0) {
+  if (!helperBlocking && prevRows.length > 0 && nextRows.length === 0) {
     events.push({ politeness: "polite", text: EMPTY_MESSAGE });
   }
 
