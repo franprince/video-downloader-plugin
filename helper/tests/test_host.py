@@ -469,8 +469,10 @@ class HostTest(unittest.TestCase):
                 "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
                 "title": "Clip", "height": None,
             })
-            while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":
+            while (frame := read_message(proc.stdout)) is not None and frame.get("event") not in ("progress", "error"):
                 pass
+            # Fail instead of hanging if the download errored before reporting progress.
+            self.assertEqual((frame or {}).get("event"), "progress", frame)
 
             t_start = time.monotonic()
             write_message(proc.stdin, {"id": 2, "type": "cancel", "downloadId": "d1"})
@@ -505,7 +507,9 @@ class HostTest(unittest.TestCase):
             proc.stdout.close()
 
     def test_shutdown_cancels_multiple_downloads_in_parallel(self):
-        self.env.update({"FAKE_YTDLP_MODE": "dl-slow-sigterm"})
+        # Each fake download takes 1.5 s to exit on SIGTERM: serial cleanup would take >= 3 s,
+        # which leaves a wide margin for a loaded machine when checking for parallel cleanup.
+        self.env.update({"FAKE_YTDLP_MODE": "dl-slow-sigterm", "FAKE_YTDLP_SIGTERM_DELAY": "1.5"})
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
@@ -528,8 +532,8 @@ class HostTest(unittest.TestCase):
             elapsed = time.monotonic() - t_shutdown
 
             self.assertEqual(exit_code, 0)
-            self.assertGreaterEqual(elapsed, 0.4)
-            self.assertLess(elapsed, 0.85, f"2-download shutdown took {elapsed:.3f}s; expected parallel cleanup")
+            self.assertGreaterEqual(elapsed, 1.4)
+            self.assertLess(elapsed, 2.5, f"2-download shutdown took {elapsed:.3f}s; expected parallel cleanup")
             work = Path(self.env["XDG_CACHE_HOME"]) / "brave-video-downloader" / "work"
             self.assertEqual(list(work.iterdir()) if work.exists() else [], [])
         finally:
