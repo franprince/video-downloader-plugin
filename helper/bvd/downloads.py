@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 from collections import deque
@@ -83,8 +84,15 @@ class DownloadManager:
             elif not ok:
                 self._send(download, {"event": "error", "message": DRM_MESSAGE if is_drm_error(output) else output})
             else:
-                final = place_file(Path(output), self._downloads_dir, sanitize_title(download.req.get("title")))
-                self._send(download, {"event": "done", "path": str(final)})
+                try:
+                    done_file = _validate_done_path(output, download.temp)
+                except ValueError as e:
+                    log.warning("rejecting output path %r for download %s: %s",
+                                output, download.req.get("downloadId"), e)
+                    self._send(download, {"event": "error", "message": str(e)})
+                else:
+                    final = place_file(done_file, self._downloads_dir, sanitize_title(download.req.get("title")))
+                    self._send(download, {"event": "done", "path": str(final)})
         except Exception as e:
             log.exception("download %s crashed", download.req.get("downloadId"))
             self._send(download, {"event": "error", "message": f"Helper error: {e}"})
@@ -108,25 +116,62 @@ class DownloadManager:
             if download.cancelled:
                 return False, ""
             download.process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                 encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
                 env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        with download.process.stdout as stdout:
-            for line in stdout:
-                event = tracker.feed(line)
-                if event is None:
-                    other_lines.append(line)
-                    continue
-                if event["event"] == "done":
-                    done_path = event["path"]  # still in the temp dir; reported once it's placed
-                elif not download.cancelled:
-                    self._send(download, event)
+        stderr_lines: deque[str] = deque(maxlen=50)
+        stderr_thread = threading.Thread(
+            target=_drain_stream,
+            args=(download.process.stderr, stderr_lines),
+            name=f"stderr-{download.req['downloadId']}",
+            daemon=True,
+        )
+        stderr_thread.start()
+        try:
+            with download.process.stdout as stdout:
+                for line in stdout:
+                    event = tracker.feed(line)
+                    if event is None:
+                        other_lines.append(line)
+                        continue
+                    if event["event"] == "done":
+                        done_path = event["path"]  # still in the temp dir; reported once it's placed
+                    elif not download.cancelled:
+                        self._send(download, event)
+        finally:
+            stderr_thread.join()
         code = download.process.wait()
         if code == 0 and done_path:
             return True, done_path
         if code == 0:
             return False, "yt-dlp finished without producing a file"
-        return False, short_error("".join(other_lines))
+        return False, short_error("".join(other_lines) + "".join(stderr_lines))
+
+
+def _drain_stream(stream, sink: deque[str]) -> None:
+    with stream:
+        for line in stream:
+            sink.append(line)
+
+
+def _validate_done_path(output: str, temp_dir: Path) -> Path:
+    """Ensure yt-dlp's reported output is a regular, non-symlink file inside temp_dir."""
+    if not output:
+        raise ValueError("yt-dlp reported an empty output path")
+    raw = Path(output)
+    if raw.is_symlink():
+        raise ValueError("yt-dlp reported a symlink output path")
+    try:
+        temp_root = temp_dir.resolve(strict=True)
+        resolved = raw.resolve(strict=True)
+        mode = resolved.lstat().st_mode
+    except OSError as e:
+        raise ValueError("yt-dlp reported an unreadable output path") from e
+    if not resolved.is_relative_to(temp_root):
+        raise ValueError("yt-dlp reported an output path outside the download directory")
+    if not stat.S_ISREG(mode):
+        raise ValueError("yt-dlp reported a non-regular output file")
+    return resolved
 
 
 def place_file(src: Path, directory: Path, stem: str) -> Path:

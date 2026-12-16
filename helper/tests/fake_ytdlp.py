@@ -88,6 +88,30 @@ def main():
         print("ERROR: This format is DRM protected; Try selecting another format with --format or add "
               "--check-formats to automatically fallback to the next best format", flush=True)
         return 1
+    elif mode == "dl-done-external":
+        print('BVD-PARTS "1" []', flush=True)
+        print(f"BVD-DONE {json.dumps(os.environ['FAKE_YTDLP_TARGET'])}", flush=True)
+        return 0
+    elif mode == "dl-done-symlink":
+        _, _, final = paths(args)
+        os.symlink(os.environ["FAKE_YTDLP_TARGET"], final)
+        print('BVD-PARTS "1" []', flush=True)
+        print(f"BVD-DONE {json.dumps(str(final))}", flush=True)
+        return 0
+    elif mode == "dl-done-stderr":
+        _, _, final = paths(args)
+        final.write_bytes(b"video")
+        target = os.environ.get("FAKE_YTDLP_TARGET") or str(final)
+        print('BVD-PARTS "1" []', flush=True)
+        sys.stderr.write(f"BVD-DONE {json.dumps(target)}\n")
+        sys.stderr.flush()
+        return 0
+    elif mode == "dl-stderr-fail":
+        for i in range(2000):
+            sys.stderr.write(f"ffmpeg warning line {i:04d} " + ("x" * 80) + "\n")
+        sys.stderr.write("ERROR: [vimeo] 999: Stream failed on stderr\n")
+        sys.stderr.flush()
+        return 1
     elif mode == "dl-slow":
         if os.environ.get("FAKE_YTDLP_PIDFILE"):
             Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))
