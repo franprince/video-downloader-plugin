@@ -134,3 +134,12 @@ test("start again reconnects", async () => {
   await hello;
   assert.equal(client.status.status, "ok");
 });
+
+test("request invokes onId synchronously with sent id", async () => {
+  const { client, ports } = await started();
+  let seenId = null;
+  const p = client.request("probe", { url: "https://a/1.m3u8" }, { onId: (id) => { seenId = id; } });
+  assert.equal(seenId, ports[0].last().id);
+  ports[0].reply({ id: seenId, ok: true, info: {} });
+  await p;
+});

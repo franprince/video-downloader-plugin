@@ -66,7 +66,13 @@ def main():
     elif mode == "probe-drm":
         sys.stderr.write("ERROR: [generic] x: This video is DRM protected\n")
         return 1
+    elif mode == "probe-slow-url":
+        if "slow-probe" in args[-1]:
+            time.sleep(float(os.environ.get("FAKE_YTDLP_SLEEP", "1.5")))
+        print(json.dumps(INFO))
     elif mode == "hang":
+        if os.environ.get("FAKE_YTDLP_PIDFILE"):
+            Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))
         time.sleep(30)
     elif mode == "dl-ok":
         return download(args)
