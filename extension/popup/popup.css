@@ -23,9 +23,10 @@
 
 body {
   margin: 0;
+  /* Fixed sizes only: a browser popup sizes itself to its content, and its viewport
+     starts out tiny, so vw/vh caps would shrink the popup to almost nothing. */
   width: 420px;
-  max-width: 100vw;
-  max-height: min(580px, 100vh);
+  max-height: 580px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
