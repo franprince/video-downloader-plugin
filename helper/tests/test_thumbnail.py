@@ -350,6 +350,61 @@ class FetchThumbnailTest(unittest.TestCase):
                     pinned_addrs=("93.184.216.34",),
                 )
 
+    def test_https_reuses_shared_ssl_context_across_redirects_and_requests(self):
+        class ChainHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                step = int(self.path.rsplit("/", 1)[-1])
+                if step > 0:
+                    self.send_response(302)
+                    self.send_header("Location", f"https://public.example:{port}/{step - 1}")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(ChainHandler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_getaddrinfo = socket.getaddrinfo
+        wrapped_hostnames = []
+
+        class FakeSSLContext:
+            post_handshake_auth = None
+
+            def set_alpn_protocols(self, protocols):
+                pass
+
+            def wrap_socket(self, sock, *, server_hostname=None):
+                wrapped_hostnames.append(server_hostname)
+                return sock
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "public.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch(
+                 "bvd.hls.socket.create_connection",
+                 side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+             ), \
+             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()) as create_ctx:
+            data_url_1 = fetch_thumbnail(f"https://public.example:{port}/2")
+            data_url_2 = fetch_thumbnail(f"https://public.example:{port}/0")
+
+        expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+        self.assertEqual(data_url_1, expected)
+        self.assertEqual(data_url_2, expected)
+        self.assertEqual(create_ctx.call_count, 1)
+        self.assertEqual(wrapped_hostnames, ["public.example"] * 4)
+
 
 if __name__ == "__main__":
     unittest.main()

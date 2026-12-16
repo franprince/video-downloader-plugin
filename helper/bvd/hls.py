@@ -5,6 +5,7 @@ import http.client
 import http.cookiejar
 import re
 import socket
+import ssl
 import sys
 import threading
 import urllib.request
@@ -170,16 +171,34 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         )
 
 
+_DEFAULT_HTTPS_CONTEXT: ssl.SSLContext | None = None
+_DEFAULT_HTTPS_CONTEXT_LOCK = threading.Lock()
+
+
+def _get_default_https_context() -> ssl.SSLContext:
+    global _DEFAULT_HTTPS_CONTEXT
+    context = _DEFAULT_HTTPS_CONTEXT
+    if context is not None:
+        return context
+    with _DEFAULT_HTTPS_CONTEXT_LOCK:
+        context = _DEFAULT_HTTPS_CONTEXT
+        if context is None:
+            context = http.client._create_https_context(http.client.HTTPSConnection._http_vsn)
+            _DEFAULT_HTTPS_CONTEXT = context
+        return context
+
+
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, debuglevel=0, context=None):
-        super().__init__(debuglevel=debuglevel, context=context)
-        self._explicit_context = context
+        urllib.request.AbstractHTTPHandler.__init__(self, debuglevel)
+        self._context = context
 
     def https_open(self, req):
+        context = self._context if self._context is not None else _get_default_https_context()
         return self.do_open(
             _PinnedHTTPSConnection,
             req,
-            context=self._explicit_context,
+            context=context,
             pinned_addrs=_pinned_addrs_for(req),
             cancel_state=getattr(req, "_bvd_cancel_state", None),
         )
