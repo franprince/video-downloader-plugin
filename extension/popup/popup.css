@@ -98,7 +98,6 @@ main {
   flex-direction: column;
   gap: 8px;
 }
-.card-list[hidden] { display: none; }
 #empty:focus-visible,
 #banner:focus-visible,
 #list:focus-visible {
@@ -214,7 +213,7 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  flex: 1;
+  flex: 1 1 100%;
   min-width: 0;
   word-break: break-word;
 }
@@ -222,10 +221,6 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
   display: block;
   -webkit-line-clamp: unset;
   overflow: visible;
-  flex: 1 1 100%;
-}
-.actions.has-error-details .error {
-  flex: 1 1 100%;
 }
 .error-actions {
   display: flex;
@@ -337,13 +332,24 @@ button:focus-visible {
   border-radius: 5px;
   background: var(--track);
   overflow: hidden;
+  contain: layout paint;
 }
-.fill { position: absolute; inset: 0 auto 0 0; background: var(--progress-fill); transition: width 0.3s; }
+.fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 100%;
+  background: var(--progress-fill);
+  transform-origin: left center;
+  transition: transform 0.3s;
+  will-change: transform;
+}
 .bar.indeterminate .fill {
+  left: 0;
   width: 35%;
   animation: slide 1.2s ease-in-out infinite;
+  will-change: transform;
 }
-@keyframes slide { from { left: -35%; } to { left: 100%; } }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(285.714%); } }
 @media (prefers-reduced-motion: reduce) {
   .fill { transition: none; }
   .split .caret-icon { transition: none; }
@@ -351,6 +357,7 @@ button:focus-visible {
     animation: none;
     left: 0;
     width: 100%;
+    transform: none;
     /* Fill against track, so the stripes are visible and a static bar doesn't read as 100%. */
     background-image: repeating-linear-gradient(
       -45deg,
@@ -396,6 +403,13 @@ button:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+#copy-command[data-copy-state="error"] {
+  background: var(--danger);
+  color: #fff;
+}
+#copy-command[data-copy-state="error"]:not(:disabled):hover {
+  background: var(--danger-hover);
 }
 .banner code {
   display: block;
@@ -454,6 +468,12 @@ button:focus-visible {
 
   button:not(:disabled):not([aria-disabled="true"]):hover,
   .split .caret[aria-expanded="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  #copy-command[data-copy-state="error"]:not(:disabled):hover {
     background-color: Highlight;
     color: HighlightText;
     border-color: Highlight;

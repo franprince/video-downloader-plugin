@@ -38,6 +38,9 @@ class RunProbeTest(unittest.TestCase):
         offline = mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests"))
         offline.start()
         self.addCleanup(offline.stop)
+        offline_hls = mock.patch("bvd.probe.probe_hls", return_value=None)
+        offline_hls.start()
+        self.addCleanup(offline_hls.stop)
         dns = mock.patch(
             "bvd.netguard.socket.getaddrinfo",
             return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
@@ -674,6 +677,387 @@ class VimeoPlayerUrlTest(unittest.TestCase):
         for url, expected in cases.items():
             with self.subTest(url=url):
                 self.assertEqual(vimeo_player_url(url), expected)
+
+
+class HlsFastPathProbeTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name) / "work"
+        self.work.mkdir()
+        self.log = Path(self._tmp.name) / "calls.log"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _start_server(self, routes: dict[str, tuple[int, dict[str, str], bytes]]):
+        hits: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                status, headers, body = routes.get(self.path, (404, {}, b"not found"))
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return port, hits
+
+    def _patch_loopback_connect(self, port: int):
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address in (("93.184.216.34", port), ("93.184.216.35", port)):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        return mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection)
+
+    def test_direct_media_hls_probe_single_request_zero_subprocesses_and_no_proxy(self):
+        vod = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:4.5,\nb.ts\n#EXT-X-ENDLIST\n"
+        port, hits = self._start_server({"/stream.m3u8": (200, {}, vod.encode())})
+        url = f"http://93.184.216.34:{port}/stream.m3u8"
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url=url,
+            title="Live Tab",
+            referer="https://page.example/watch",
+            cookies=[],
+        )
+
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            reply = run_probe(stream_req, self.work, FAKE)
+
+        self.assertEqual(hits, ["/stream.m3u8"])
+        self.assertEqual(reply, {
+            "ok": True,
+            "info": {
+                "isPlaylist": False,
+                "title": "Live Tab",
+                "thumbnail": None,
+                "duration": 10.5,
+                "extractor": "Generic",
+                "live": False,
+                "drm": False,
+                "heights": [],
+                "childUrls": [url],
+                "useCookies": False,
+                "url": url,
+                "referer": "https://page.example/watch",
+            },
+        })
+
+    def test_master_hls_probe_resolves_after_redirect_zero_subprocesses_and_no_proxy(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500,RESOLUTION=1920x1080\n"
+            "1080.m3u8\n"
+        ).encode()
+        routes = {}
+        port, hits = self._start_server(routes)
+        routes["/entry.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/cdn/master.m3u8"}, b"")
+        routes["/cdn/master.m3u8"] = (200, {}, master)
+        routes["/cdn/1080.m3u8"] = (200, {}, LIVE_PLAYLIST.encode())
+        url = f"http://93.184.216.34:{port}/entry.m3u8"
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url=url,
+            title=None,
+            referer="https://page.example/watch",
+            cookies=[],
+        )
+
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            reply = run_probe(stream_req, self.work, FAKE)
+
+        self.assertEqual(hits, ["/entry.m3u8", "/cdn/master.m3u8", "/cdn/1080.m3u8"])
+        self.assertEqual(reply, {
+            "ok": True,
+            "info": {
+                "isPlaylist": False,
+                "title": "entry",
+                "thumbnail": None,
+                "duration": 6.0,
+                "extractor": "Generic",
+                "live": True,
+                "drm": False,
+                "heights": [1080, 720],
+                "childUrls": [
+                    f"http://93.184.216.35:{port}/cdn/720.m3u8",
+                    f"http://93.184.216.35:{port}/cdn/1080.m3u8",
+                ],
+                "useCookies": False,
+                "url": url,
+                "referer": "https://page.example/watch",
+            },
+        })
+
+    def test_non_m3u8_and_http_403_fall_back_to_ytdlp(self):
+        routes = {
+            "/not-hls.m3u8": (200, {}, b"<html>not hls</html>"),
+            "/blocked.m3u8": (403, {}, b"forbidden"),
+        }
+        port, _hits = self._start_server(routes)
+        for path in ("/not-hls.m3u8", "/blocked.m3u8"):
+            with self.subTest(path=path):
+                if self.log.exists():
+                    self.log.unlink()
+                stream_req = req(
+                    kind="stream",
+                    streamKind="hls",
+                    extractor=None,
+                    url=f"http://93.184.216.34:{port}{path}",
+                    title="Fallback Tab",
+                    cookies=[],
+                )
+                def fake_dns(host, p, *args, **kwargs):
+                    if host == "127.0.0.1":
+                        return _REAL_GETADDRINFO(host, p, *args, **kwargs)
+                    return [(2, 1, 6, "", ("93.184.216.34", p))]
+
+                with self._patch_loopback_connect(port), \
+                     mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns), \
+                     mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests")), \
+                     mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "probe-ok", "FAKE_YTDLP_LOG": str(self.log)}):
+                    reply = run_probe(stream_req, self.work, FAKE)
+                self.assertTrue(reply["ok"])
+                self.assertEqual(reply["info"]["title"], "Fallback Tab")
+                self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_ssrf_value_error_in_master_variant_does_not_fall_back_to_ytdlp(self):
+        evil_master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "http://127.0.0.1:8080/secret.m3u8\n"
+        ).encode()
+        port, _hits = self._start_server({"/evil.m3u8": (200, {}, evil_master)})
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url=f"http://93.184.216.34:{port}/evil.m3u8",
+            cookies=[],
+        )
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            reply = run_probe(stream_req, self.work, FAKE)
+        self.assertFalse(reply["ok"])
+        self.assertFalse(reply["drm"])
+        self.assertIn("non-public", reply["error"])
+
+    def test_cancel_during_in_process_hls_fetch_aborts_without_spawning_ytdlp(self):
+        accepted = threading.Event()
+        release = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                accepted.set()
+                release.wait(timeout=5.0)
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(release.set)
+        self.addCleanup(srv.close)
+
+        cancel = threading.Event()
+        result = {}
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url=f"http://93.184.216.34:{port}/stalled.m3u8",
+            cookies=[],
+        )
+
+        def worker():
+            result["reply"] = run_probe(stream_req, self.work, FAKE, timeout=30, cancel_event=cancel)
+
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(accepted.wait(timeout=2.0), "server did not accept connection")
+            started = time.monotonic()
+            cancel.set()
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - started
+            release.set()
+
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
+
+    def test_cancel_during_variant_fetch_aborts_without_spawning_ytdlp(self):
+        variant_accepted = threading.Event()
+        release = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        master_body = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+        ).encode()
+
+        def serve():
+            for _ in range(2):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(2.0)
+                    try:
+                        data = conn.recv(4096)
+                    except OSError:
+                        return
+                    if b"GET /master.m3u8" in data:
+                        resp = (
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Length: " + str(len(master_body)).encode() + b"\r\n\r\n"
+                            + master_body
+                        )
+                        try:
+                            conn.sendall(resp)
+                        except OSError:
+                            return
+                    else:
+                        variant_accepted.set()
+                        release.wait(timeout=5.0)
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(release.set)
+        self.addCleanup(srv.close)
+
+        cancel = threading.Event()
+        result = {}
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url=f"http://93.184.216.34:{port}/master.m3u8",
+            cookies=[],
+        )
+
+        def worker():
+            result["reply"] = run_probe(stream_req, self.work, FAKE, timeout=30, cancel_event=cancel)
+
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(variant_accepted.wait(timeout=2.0), "server did not accept variant connection")
+            started = time.monotonic()
+            cancel.set()
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - started
+            release.set()
+
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
+
+    def test_in_process_direct_hls_probe_reuses_single_dns_lookup(self):
+        port, hits = self._start_server({"/live.m3u8": (200, {}, LIVE_PLAYLIST.encode())})
+        lookups: list[str] = []
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "127.0.0.1":
+                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
+            lookups.append(host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url=f"http://stream.example:{port}/live.m3u8",
+            cookies=[],
+        )
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            reply = run_probe(stream_req, self.work, FAKE)
+
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["live"])
+        self.assertEqual(hits, ["/live.m3u8"])
+        self.assertEqual(lookups, ["stream.example"])
+
+    def test_timeout_during_in_process_hls_fetch_does_not_fall_back_to_ytdlp(self):
+        stream_req = req(
+            kind="stream",
+            streamKind="hls",
+            extractor=None,
+            url="http://93.184.216.34/slow.m3u8",
+            cookies=[],
+        )
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=TimeoutError("timed out")), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            reply = run_probe(stream_req, self.work, FAKE, timeout=1)
+        self.assertEqual(reply, {"ok": False, "error": "Timed out while checking this video", "drm": False})
+
+    def test_non_hls_streams_stay_on_ytdlp_path(self):
+        for stream_kind in ("dash", "mp4"):
+            with self.subTest(streamKind=stream_kind):
+                stream_req = req(
+                    kind="stream",
+                    streamKind=stream_kind,
+                    extractor=None,
+                    url="http://93.184.216.34/video.mpd",
+                    cookies=[],
+                )
+                with mock.patch("bvd.probe.probe_hls", side_effect=AssertionError("probe_hls must not run")), \
+                     mock.patch("bvd.netguard.socket.getaddrinfo",
+                                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]), \
+                     mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests")), \
+                     mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "probe-ok", "FAKE_YTDLP_LOG": str(self.log)}):
+                    reply = run_probe(stream_req, self.work, FAKE)
+                self.assertTrue(reply["ok"])
 
 
 if __name__ == "__main__":

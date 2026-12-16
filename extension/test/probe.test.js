@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
+import { classifyRequest } from "../lib/media.js";
 import { createProbeController } from "../lib/probe.js";
-import { TabStore } from "../lib/tabs.js";
+import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "../lib/request.js";
+import { MAX_STREAMS_PER_TAB, TabStore } from "../lib/tabs.js";
 
 const SITE_A = "https://www.youtube.com/watch?v=aaa";
 const SITE_B = "https://www.youtube.com/watch?v=bbb";
@@ -769,4 +771,161 @@ test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemove
   // clear() drops remaining queued probes on disconnect and preserves active tab 3.
   controller.clear();
   assert.equal(controller.isActiveTab(3), true);
+});
+
+test("onStreamFound invokes getTab once for duplicate live refreshes and zero additional times past MAX_STREAMS_PER_TAB", async () => {
+  const tabs = new TabStore();
+  let getTabCalls = 0;
+  const probeCalls = [];
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => {
+      getTabCalls++;
+      return { url: OTHER_PAGE, title: "Live" };
+    },
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probeCalls.push(payload.url);
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  // Repeated refreshes of the same live stream URL call getTab only once.
+  for (let i = 0; i < 10; i++) {
+    await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  }
+  assert.equal(getTabCalls, 1);
+  assert.equal(probeCalls.length, 1);
+  assert.equal(tabs.count(1), 1);
+
+  // Fill remaining capacity up to MAX_STREAMS_PER_TAB, then send extra distinct streams.
+  for (let i = 1; i < MAX_STREAMS_PER_TAB + 15; i++) {
+    await controller.onStreamFound(1, { kind: "hls", url: `https://cdn.example.com/s-${i}.m3u8`, size: null }, {});
+  }
+  assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
+  assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
+  assert.equal(tabs.count(1), MAX_STREAMS_PER_TAB);
+
+  // Private/local URLs still exit before getTab when urlValidated is false (default).
+  await controller.onStreamFound(2, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
+  assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
+  assert.equal(tabs.count(2), 0);
+});
+
+test("concurrent first-seen onStreamFound calls for the same URL store and probe only once", async () => {
+  const tabs = new TabStore();
+  const pendingGetTabs = [];
+  const probeCalls = [];
+
+  const controller = createProbeController({
+    tabs,
+    getTab: () => {
+      const d = deferred();
+      pendingGetTabs.push(d);
+      return d.promise;
+    },
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probeCalls.push(payload.url);
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  const p1 = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {}, { urlValidated: true });
+  const p2 = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {}, { urlValidated: true });
+
+  assert.equal(pendingGetTabs.length, 2);
+  pendingGetTabs[0].resolve({ url: OTHER_PAGE, title: "Live" });
+  pendingGetTabs[1].resolve({ url: OTHER_PAGE, title: "Live" });
+  await Promise.all([p1, p2]);
+
+  assert.equal(tabs.count(1), 1);
+  assert.deepEqual(probeCalls, [STREAM_1]);
+});
+
+test("background onHeadersReceived gating skips pickReplayHeaders and getTab on duplicate and post-cap streams", async () => {
+  const tabs = new TabStore();
+  let getTabCalls = 0;
+  let pickHeadersCalls = 0;
+  const probeCalls = [];
+
+  const probeController = createProbeController({
+    tabs,
+    getTab: async () => {
+      getTabCalls++;
+      return { url: OTHER_PAGE, title: "Live" };
+    },
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probeCalls.push(payload.url);
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  const requestHeaders = new Map();
+  const sentHeaders = [
+    { name: "Referer", value: OTHER_PAGE },
+    { name: "User-Agent", value: "TestAgent/1.0" },
+  ];
+  const responseHeaders = [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }];
+
+  // Mirrors extension/background.js:L81-L91.
+  function onHeadersReceived(d) {
+    if (d.tabId < 0 || d.method !== "GET" || (d.statusCode !== 200 && d.statusCode !== 206)) return Promise.resolve();
+    const parsedUrl = parseHttpUrl(d.url);
+    if (!parsedUrl || isLocalOrPrivateUrl(parsedUrl)) return Promise.resolve();
+    const sent = requestHeaders.get(d.requestId);
+    const media = classifyRequest({
+      url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
+    });
+    if (!media || !tabs.canAddStream(d.tabId, media.url)) return Promise.resolve();
+    pickHeadersCalls++;
+    return probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
+  }
+
+  // 50 live playlist refreshes for the same URL on tab 1 -> 1 pickReplayHeaders, 1 getTab, 1 probe.
+  for (let i = 0; i < 50; i++) {
+    const requestId = `dup-${i}`;
+    requestHeaders.set(requestId, sentHeaders);
+    await onHeadersReceived({
+      tabId: 1, requestId, method: "GET", statusCode: 200, url: STREAM_1, responseHeaders,
+    });
+    requestHeaders.delete(requestId);
+  }
+  assert.equal(pickHeadersCalls, 1);
+  assert.equal(getTabCalls, 1);
+  assert.equal(probeCalls.length, 1);
+
+  // 40 distinct streams on tab 2 -> capped at MAX_STREAMS_PER_TAB (20).
+  pickHeadersCalls = 0;
+  getTabCalls = 0;
+  probeCalls.length = 0;
+  for (let i = 0; i < 40; i++) {
+    const requestId = `distinct-${i}`;
+    requestHeaders.set(requestId, sentHeaders);
+    await onHeadersReceived({
+      tabId: 2, requestId, method: "GET", statusCode: 200, url: `https://cdn.example.com/live-${i}.m3u8`, responseHeaders,
+    });
+    requestHeaders.delete(requestId);
+  }
+  assert.equal(pickHeadersCalls, MAX_STREAMS_PER_TAB);
+  assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
+  assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
+  assert.equal(tabs.count(2), MAX_STREAMS_PER_TAB);
 });

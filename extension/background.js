@@ -1,11 +1,12 @@
 // Service worker: finds videos (path A: yt-dlp extractor match, path B: stream sniffing),
 // keeps the badge up to date, and relays between the popup and the native helper.
 
+import { createCookieStoreCache } from "./lib/cookie-store.js";
 import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
-import { createTabThumbnailCache, readPageMeta } from "./lib/pagemeta.js";
+import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
   broadcastState,
@@ -87,7 +88,8 @@ chrome.webRequest.onHeadersReceived.addListener(
     const media = classifyRequest({
       url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
-    if (media) probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
+    if (!media || !tabs.canAddStream(d.tabId, media.url)) return;
+    probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
   },
   STREAM_REQUEST_FILTER,
   ["responseHeaders", "extraHeaders"],
@@ -96,15 +98,14 @@ chrome.webRequest.onHeadersReceived.addListener(
 const thumbnailCache = createTabThumbnailCache({
   fetchThumbnail: async (tabId) => {
     const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
-    const thumbnail = frame?.result?.thumbnail ?? null;
-    return thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null;
+    return pickThumbnail(frame?.result);
   },
 });
 
 async function addThumbnail(tabId, key) {
   try {
     const thumbnail = await thumbnailCache.get(tabId);
-    tabs.setItemMeta(tabId, key, { thumbnail: thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null });
+    tabs.setItemMeta(tabId, key, { thumbnail });
   } catch {
     // Some pages can't be scripted; the popup shows a placeholder instead.
   }
@@ -163,6 +164,7 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
   thumbnailCache.clear(tabId);
+  cookieStoreCache.clear(tabId);
   siteMatcher.onTabRemoved(tabId);
   probeController.onTabRemoved(tabId);
   tabs.removeTab(tabId);
@@ -170,10 +172,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // ---------------------------------------------------------------- probing
 
+const cookieStoreCache = createCookieStoreCache({
+  getAllCookieStores: () => chrome.cookies.getAllCookieStores(),
+});
+
 async function cookieStoreId(tabId) {
-  if (typeof tabId !== "number" || tabId < 0) return null;
-  const stores = await chrome.cookies.getAllCookieStores().catch(() => []);
-  return stores.find((s) => s.tabIds?.includes(tabId))?.id ?? null;
+  return cookieStoreCache.get(tabId);
 }
 
 async function collectCookies({ targetUrl, pageUrl, tabId }) {
