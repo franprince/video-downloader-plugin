@@ -14,7 +14,7 @@ import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 
-from .commands import build_probe_cmd
+from .commands import build_probe_cmd, validate_headers
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary
 from .netguard import is_public_ip, validate_public_url
@@ -335,6 +335,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     try:
         req_addrs = validate_public_url(req["url"])
+        validate_headers(req.get("headers"), req.get("referer"))
     except ValueError as e:
         log.warning("refusing to probe %s: %s", req.get("url"), e)
         return {"ok": False, "error": str(e), "drm": False}
@@ -424,11 +425,11 @@ def _add_hls_details(
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("height")]
     hls_video = [f for f in video if (f.get("protocol") or "").startswith("m3u8") and f.get("url")]
     url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
-    headers = dict(req.get("headers") or {})
-    if req.get("referer") and not any(k.lower() == "referer" for k in headers):
-        headers["Referer"] = req["referer"]
     hls_cookies = cookie_path if is_same_site(req["url"], url) else None
     try:
+        headers, referer = validate_headers(req.get("headers"), req.get("referer"))
+        if referer:
+            headers["Referer"] = referer
         addrs = validated_addrs if (validated_addrs and url == req["url"]) else validate_public_url(url)
         hls = hls_summary(fetch_text(url, headers, hls_cookies, pinned_addrs=addrs, cancel_event=cancel_event))
     except FetchCancelled as e:
