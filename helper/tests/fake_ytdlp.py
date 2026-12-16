@@ -10,6 +10,20 @@ from pathlib import Path
 INFO = {"title": "Clip", "extractor_key": "Youtube", "thumbnail": "https://i.ytimg.com/vi/x/maxres.jpg",
         "duration": 60, "formats": [{"format_id": "hls-720", "height": 720, "vcodec": "avc1",
                                      "protocol": "m3u8_native", "url": "https://c/720.m3u8"}]}
+_META_KEYS = ("_type", "title", "thumbnail", "duration", "extractor_key", "extractor", "is_live", "live_status")
+_FORMAT_KEYS = ("has_drm", "height", "vcodec", "protocol", "url")
+
+
+def emit_probe(info, formats=None):
+    meta = {k: info[k] for k in _META_KEYS if k in info}
+    if formats is None and "formats" in info:
+        formats = [{k: f[k] for k in _FORMAT_KEYS if k in f} for f in info["formats"]]
+    print(f"BVD-PROBE {json.dumps(meta)} {json.dumps(formats)}")
+
+
+def emit_playlist_probe(info):
+    meta = {k: info[k] for k in _META_KEYS if k in info}
+    print(f"BVD-PROBE-PLAYLIST {json.dumps(meta)}")
 
 
 def paths(args):
@@ -53,24 +67,33 @@ def main():
     mode = os.environ.get("FAKE_YTDLP_MODE", "probe-ok")
 
     if mode == "probe-ok":
-        print(json.dumps(INFO))
+        emit_probe(INFO)
+    elif mode == "probe-playlist":
+        emit_probe({"_type": "url", "title": "First entry", "extractor_key": "YoutubeTab"}, [])
+        emit_playlist_probe({"_type": "playlist", "title": "My Playlist", "extractor_key": "YoutubeTab"})
+    elif mode == "probe-empty-formats":
+        emit_probe({k: v for k, v in INFO.items() if k != "formats"}, [])
+    elif mode == "probe-null-formats":
+        emit_probe({k: v for k, v in INFO.items() if k != "formats"}, None)
+    elif mode == "probe-unreadable":
+        print("not a valid probe line")
     elif mode == "probe-login":
         if "--cookies" not in args:
             sys.stderr.write("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video\n")
             return 1
-        print(json.dumps(INFO))
+        emit_probe(INFO)
     elif mode == "probe-vimeo":
         if not args[-1].startswith("https://player.vimeo.com/"):
             sys.stderr.write("ERROR: [vimeo] 76979871: The web client only works when logged-in\n")
             return 1
-        print(json.dumps(INFO))
+        emit_probe(INFO)
     elif mode == "probe-drm":
         sys.stderr.write("ERROR: [generic] x: This video is DRM protected\n")
         return 1
     elif mode == "probe-slow-url":
         if "slow-probe" in args[-1]:
             time.sleep(float(os.environ.get("FAKE_YTDLP_SLEEP", "1.5")))
-        print(json.dumps(INFO))
+        emit_probe(INFO)
     elif mode == "hang":
         if os.environ.get("FAKE_YTDLP_PIDFILE"):
             Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))

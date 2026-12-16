@@ -283,6 +283,126 @@ class DownloadManagerTest(unittest.TestCase):
         finally:
             manager.cancel_all()
 
+    def test_download_passes_proxy_flag_and_env(self):
+        proxy = "http://bvd:dlsecret@127.0.0.1:45555"
+        manager = DownloadManager(self.events.put, self.dl, self.work, FAKE, proxy_url=proxy)
+        seen_env = {}
+        real_popen = __import__("subprocess").Popen
+
+        def spy_popen(cmd, *args, **kwargs):
+            seen_env.update(kwargs.get("env") or {})
+            return real_popen(cmd, *args, **kwargs)
+
+        try:
+            os.environ["FAKE_YTDLP_MODE"] = "dl-ok"
+            with mock.patch("bvd.downloads.subprocess.Popen", side_effect=spy_popen):
+                manager.start({"downloadId": "d-proxy", "url": "https://vimeo.com/1", "kind": "site",
+                               "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                               "cookies": [], "useCookies": False, "title": "Proxied", "height": None})
+                wait_for(self.events, "done")
+        finally:
+            manager.cancel_all()
+
+        call = self.calls()[0]
+        self.assertIn("--proxy", call)
+        self.assertEqual(call[call.index("--proxy") + 1], proxy)
+        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
+        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertEqual(seen_env.get("NO_PROXY"), "")
+
+    def test_rejects_invalid_download_ids_without_touching_external_dirs(self):
+        canary_rel = Path(self._tmp.name) / "canary"
+        canary_rel.mkdir()
+        (canary_rel / "keep.txt").write_text("rel-intact")
+
+        canary_abs = Path(self._tmp.name) / "canary-abs"
+        canary_abs.mkdir()
+        (canary_abs / "keep.txt").write_text("abs-intact")
+
+        invalid_ids = [
+            "../canary",
+            str(canary_abs),
+            "/tmp/canary",
+            ".",
+            "..",
+            "",
+            "a/b",
+            "a\\b",
+            "d1\n",
+            "d1\x00",
+            "a" * 129,
+            None,
+            123,
+            ["d1"],
+        ]
+        for bad_id in invalid_ids:
+            with self.subTest(download_id=bad_id):
+                with self.assertRaises(ValueError):
+                    self.start("dl-ok", download_id=bad_id)
+
+        with self.assertRaises(ValueError):
+            self.manager.start({"url": "https://vimeo.com/1", "kind": "site", "title": "NoId"})
+
+        self.assertTrue((canary_rel / "keep.txt").exists())
+        self.assertEqual((canary_rel / "keep.txt").read_text(), "rel-intact")
+        self.assertTrue((canary_abs / "keep.txt").exists())
+        self.assertEqual((canary_abs / "keep.txt").read_text(), "abs-intact")
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.manager._active, {})
+
+    def test_accepts_uuid_and_short_download_ids(self):
+        for valid_id in ("550e8400-e29b-41d4-a716-446655440000", "d1", "job_42-ok"):
+            with self.subTest(download_id=valid_id):
+                self.start("dl-ok", download_id=valid_id, title=f"Clip-{valid_id}")
+                done = wait_for(self.events, "done")[-1]
+                self.assertEqual(done["downloadId"], valid_id)
+                self.assertTrue(Path(done["path"]).exists())
+
+    def test_rejects_duplicate_active_download_id(self):
+        self.start("dl-slow", download_id="dup-1")
+        wait_for(self.events, "progress")
+        with self.assertRaises(ValueError):
+            self.start("dl-ok", download_id="dup-1")
+        self.manager.cancel("dup-1")
+        wait_for(self.events, "cancelled")
+
+    def test_rejects_symlink_temp_dir_on_start(self):
+        external = Path(self._tmp.name) / "external-target"
+        external.mkdir()
+        (external / "keep.txt").write_text("safe")
+        self.work.mkdir(parents=True, exist_ok=True)
+        os.symlink(external, self.work / "sym-id")
+        with self.assertRaises(ValueError):
+            self.start("dl-ok", download_id="sym-id")
+        self.assertTrue((external / "keep.txt").exists())
+
+    def test_cleanup_skips_rmtree_for_symlink_or_external_temp_dir(self):
+        from bvd.downloads import _Download
+
+        external = Path(self._tmp.name) / "external-cleanup"
+        external.mkdir()
+        (external / "keep.txt").write_text("untouched")
+
+        # 1. Direct external path in _Download.temp
+        req_ext = {"downloadId": "ext1", "url": "http://127.0.0.1/invalid", "kind": "site",
+                   "headers": {}, "cookies": [], "useCookies": False, "title": "Ext"}
+        self.manager._active["ext1"] = _Download(req_ext, external)
+        self.manager._run(self.manager._active["ext1"])
+        self.assertTrue((external / "keep.txt").exists())
+        self.assertNotIn("ext1", self.manager._active)
+
+        # 2. Symlink inside work_dir pointing to external dir
+        self.work.mkdir(parents=True, exist_ok=True)
+        sym_temp = self.work / "sym-cleanup"
+        os.symlink(external, sym_temp)
+        req_sym = {"downloadId": "sym1", "url": "http://127.0.0.1/invalid", "kind": "site",
+                   "headers": {}, "cookies": [], "useCookies": False, "title": "Sym"}
+        self.manager._active["sym1"] = _Download(req_sym, sym_temp)
+        self.manager._run(self.manager._active["sym1"])
+        self.assertTrue((external / "keep.txt").exists())
+        self.assertTrue(sym_temp.is_symlink())
+        self.assertNotIn("sym1", self.manager._active)
+
 
 class SweepTest(unittest.TestCase):
     def test_sweep_keeps_only_live_helpers_dirs(self):
