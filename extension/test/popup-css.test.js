@@ -277,3 +277,18 @@ test("button allows text wrapping at enlarged font sizes", () => {
   const block = extractBlock(css, /(?:^|\n)\s*button\s*\{/);
   assert.doesNotMatch(block, /\bwhite-space\s*:\s*nowrap\b/i);
 });
+
+test(".duration renders as an in-flow pill without absolute thumbnail positioning", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.duration\s*\{/);
+  assert.doesNotMatch(block, /\bposition\s*:\s*absolute\b/i);
+  assert.doesNotMatch(block, /\bright\s*:/i);
+  assert.doesNotMatch(block, /\bbottom\s*:/i);
+  assert.match(block, /\balign-self\s*:\s*flex-start\b/i);
+  assert.match(block, /\bwidth\s*:\s*fit-content\b/i);
+  assert.match(block, /\bmax-width\s*:\s*100%\s*(?:;|$)/i);
+  assert.match(block, /\bbackground\s*:\s*var\(--track\)/i);
+  assert.match(block, /\bcolor\s*:\s*var\(--text\)/i);
+  assert.match(block, /\bfont-size\s*:\s*0\.6875rem\b/i);
+  assert.match(block, /\bfont-variant-numeric\s*:\s*tabular-nums\b/i);
+  assert.match(block, /\bborder\s*:\s*1px\s+solid\s+transparent\b/i);
+});

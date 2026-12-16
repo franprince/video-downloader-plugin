@@ -296,13 +296,18 @@ test("failed thumbnail removes img, preserves duration, skips re-creating on re-
   const brokenItemThumbBox = brokenItemImg.parentNode;
   const brokenDlThumbBox = brokenDlImg.parentNode;
 
+  const brokenItemCard = brokenItemThumbBox.parentNode;
+  const brokenDlCard = brokenDlThumbBox.parentNode;
+
   brokenItemImg.dispatch("error");
   brokenDlImg.dispatch("error");
 
   assert.equal(brokenItemThumbBox.querySelector("img"), null);
-  assert.equal(brokenItemThumbBox.querySelector(".duration")?.textContent, "2:05");
+  assert.equal(brokenItemThumbBox.querySelector(".duration"), null);
+  assert.equal(brokenItemCard.querySelector(".body").querySelector(".duration")?.textContent, "2:05");
   assert.equal(brokenDlThumbBox.querySelector("img"), null);
-  assert.equal(brokenDlThumbBox.querySelector(".duration")?.textContent, "5:05");
+  assert.equal(brokenDlThumbBox.querySelector(".duration"), null);
+  assert.equal(brokenDlCard.querySelector(".body").querySelector(".duration")?.textContent, "5:05");
   assert.deepEqual(
     Array.from(localEnv.list.querySelectorAll("img"), (img) => img.getAttribute("src")),
     [SAMPLE_PNG_3],
@@ -317,7 +322,12 @@ test("failed thumbnail removes img, preserves duration, skips re-creating on re-
   const thumbs = Array.from(localEnv.list.querySelectorAll(".thumb"));
   assert.equal(thumbs.length, 3);
   assert.deepEqual(
-    thumbs.map((t) => t.querySelector(".duration")?.textContent),
+    thumbs.map((t) => t.querySelector(".duration")),
+    [null, null, null],
+  );
+  const cards = Array.from(localEnv.list.querySelectorAll("li.card"));
+  assert.deepEqual(
+    cards.map((c) => c.querySelector(".body").querySelector(".duration")?.textContent),
     ["2:05", "1:30", "5:05"],
   );
 
