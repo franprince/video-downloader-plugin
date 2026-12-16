@@ -325,13 +325,13 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         # YouTube goes without them unless the video needs a login.
         use_cookies = cookie_path is not None and not youtube
         info, output = _ytdlp_json(
-            build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd, proxy_url=active_proxy_url),
+            build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd),
             timeout, cancel_event, proxy_url=active_proxy_url,
         )
         if info is None and youtube and cookie_path and needs_login(output):
             use_cookies = True
             info, output = _ytdlp_json(
-                build_probe_cmd(req, cookie_path, ytdlp_cmd, proxy_url=active_proxy_url),
+                build_probe_cmd(req, cookie_path, ytdlp_cmd),
                 timeout, cancel_event, proxy_url=active_proxy_url,
             )
         used = req
@@ -349,7 +349,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             # but public videos still work through the embed player.
             player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
             player_info, _ = _ytdlp_json(
-                build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd, proxy_url=active_proxy_url),
+                build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
                 timeout, cancel_event, proxy_url=active_proxy_url,
             )
             if player_info is not None:

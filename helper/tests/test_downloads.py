@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from bvd.downloads import DownloadManager, sweep_stale_work_dirs
+from bvd.netguard import clear_dns_cache
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 
@@ -30,6 +31,8 @@ def wait_for(q, event, timeout=10):
 
 class DownloadManagerTest(unittest.TestCase):
     def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.dl = root / "Descargas"
@@ -303,7 +306,7 @@ class DownloadManagerTest(unittest.TestCase):
         finally:
             manager.cancel_all()
 
-    def test_download_passes_proxy_flag_and_env(self):
+    def test_download_passes_proxy_only_via_env(self):
         proxy = "http://bvd:dlsecret@127.0.0.1:45555"
         manager = DownloadManager(self.events.put, self.dl, self.work, FAKE, proxy_url=proxy)
         seen_env = {}
@@ -324,11 +327,13 @@ class DownloadManagerTest(unittest.TestCase):
             manager.cancel_all()
 
         call = self.calls()[0]
-        self.assertIn("--proxy", call)
-        self.assertEqual(call[call.index("--proxy") + 1], proxy)
-        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
-        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertIn("--ignore-config", call)
+        self.assertNotIn("--proxy", call)
+        self.assertFalse(any("dlsecret" in arg or proxy in arg for arg in call))
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            self.assertEqual(seen_env.get(key), proxy)
         self.assertEqual(seen_env.get("NO_PROXY"), "")
+        self.assertEqual(seen_env.get("no_proxy"), "")
 
     def test_rejects_invalid_download_ids_without_touching_external_dirs(self):
         canary_rel = Path(self._tmp.name) / "canary"
