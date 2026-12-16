@@ -19,10 +19,13 @@ function baseItem(fields) {
   };
 }
 
+export const MAX_STREAMS_PER_TAB = 20;
+
 export class TabStore {
-  constructor() {
+  constructor({ maxStreams = MAX_STREAMS_PER_TAB } = {}) {
     this._tabs = new Map(); // tabId -> {items: Map<key, Item>}
     this._listeners = [];
+    this._maxStreams = maxStreams;
   }
 
   onChange(fn) {
@@ -45,6 +48,13 @@ export class TabStore {
   _add(tabId, item) {
     const tab = this._tab(tabId);
     if (tab.items.has(item.key)) return null;
+    if (item.source === "stream") {
+      let streamCount = 0;
+      for (const existing of tab.items.values()) {
+        if (existing.source === "stream") streamCount++;
+      }
+      if (streamCount >= this._maxStreams) return null;
+    }
     tab.items.set(item.key, item);
     this._changed(tabId);
     return item;

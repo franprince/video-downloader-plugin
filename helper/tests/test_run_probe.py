@@ -2,6 +2,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -73,6 +75,32 @@ class RunProbeTest(unittest.TestCase):
     def test_probe_timeout(self):
         self.assertEqual(self.run_probe("hang", req(), timeout=1),
                          {"ok": False, "error": "Timed out while checking this video", "drm": False})
+
+    def test_probe_cancel_terminates_subprocess(self):
+        pidfile = Path(self._tmp.name) / "probe.pid"
+        cancel = threading.Event()
+        result = {}
+
+        def worker():
+            with mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "hang", "FAKE_YTDLP_LOG": str(self.log),
+                                              "FAKE_YTDLP_PIDFILE": str(pidfile)}):
+                result["reply"] = run_probe(req(), self.work, FAKE, timeout=30, cancel_event=cancel)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        deadline = time.monotonic() + 5
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists(), "fake_ytdlp did not start")
+        pid = int(pidfile.read_text())
+        started = time.monotonic()
+        cancel.set()
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_reports_the_url_that_worked(self):
         reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1", referer="https://blog/x"))

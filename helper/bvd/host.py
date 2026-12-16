@@ -7,6 +7,7 @@ import shutil
 import signal
 import sys
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -22,22 +23,52 @@ from .reveal import reveal
 log = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
+PROBE_WORKERS = 4
+MAX_PENDING_PROBES = 8
+REVEAL_WORKERS = 2
+
+
+class _ProbeJob:
+    def __init__(self, msg: dict, key: str):
+        self.msg = msg
+        self.key = key
+        self.waiters: list = [msg.get("id")]
+        self.cancel_event = threading.Event()
+        self.started = False
 
 
 class Host:
     def __init__(self, inp: BinaryIO, out: BinaryIO, *, ytdlp_cmd: Sequence[str], downloads_dir: Path,
-                 work_dir: Path):
+                 work_dir: Path, max_probe_workers: int = PROBE_WORKERS,
+                 max_pending_probes: int = MAX_PENDING_PROBES):
         self._in = inp
         self._out = out
         self._ytdlp_cmd = list(ytdlp_cmd)
         self._downloads_dir = downloads_dir
         self._work_dir = work_dir
         self._write_lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="request")
+        self._reveal_pool = ThreadPoolExecutor(max_workers=REVEAL_WORKERS, thread_name_prefix="reveal")
+        self._max_pending_probes = max_pending_probes
+        self._probe_cond = threading.Condition()
+        self._probe_queue: deque[_ProbeJob] = deque()
+        self._probe_active = 0
+        self._probe_shutdown = False
+        self._in_flight_by_url: dict[str, _ProbeJob] = {}
+        self._jobs_by_id: dict[object, _ProbeJob] = {}
+        self._probe_threads = [
+            threading.Thread(target=self._probe_worker, name=f"probe-{i}", daemon=True)
+            for i in range(max_probe_workers)
+        ]
+        for thread in self._probe_threads:
+            thread.start()
         self._manager = DownloadManager(self._send, downloads_dir, work_dir, ytdlp_cmd)
         self._inline: dict[str, Callable[[dict], dict]] = {
-            "hello": self._hello, "match": self._match, "download": self._download, "cancel": self._cancel}
-        self._background: dict[str, Callable[[dict], dict]] = {"probe": self._probe, "reveal": self._reveal}
+            "hello": self._hello,
+            "match": self._match,
+            "download": self._download,
+            "cancel": self._cancel,
+            "cancel_probe": self._cancel_probe,
+        }
 
     def run(self) -> int:
         try:
@@ -56,7 +87,8 @@ class Host:
         finally:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
             self._manager.cancel_all()
-            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._shutdown_probes()
+            self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
@@ -75,8 +107,10 @@ class Host:
         kind = msg.get("type")
         if kind in self._inline:
             self._reply(msg, self._inline[kind])
-        elif kind in self._background:
-            self._pool.submit(self._reply, msg, self._background[kind])
+        elif kind == "probe":
+            self._submit_probe(msg)
+        elif kind == "reveal":
+            self._reveal_pool.submit(self._reply, msg, self._reveal)
         else:
             self._send({"id": msg.get("id"), "ok": False, "error": f"unknown request type: {kind}"})
 
@@ -88,14 +122,105 @@ class Host:
             body = {"ok": False, "error": str(e) or type(e).__name__}
         self._send({"id": msg.get("id"), "ok": True, **body})
 
+    def _submit_probe(self, msg: dict) -> None:
+        req_id = msg.get("id")
+        url = msg.get("url")
+        key = url if isinstance(url, str) and url else f"__anon_{req_id}"
+        rejected = False
+        with self._probe_cond:
+            if self._probe_shutdown:
+                rejected = True
+            elif key in self._in_flight_by_url:
+                job = self._in_flight_by_url[key]
+                job.waiters.append(req_id)
+                self._jobs_by_id[req_id] = job
+            elif self._probe_active + len(self._probe_queue) >= self._max_pending_probes:
+                rejected = True
+            else:
+                job = _ProbeJob(msg, key)
+                self._in_flight_by_url[key] = job
+                self._jobs_by_id[req_id] = job
+                if msg.get("priority"):
+                    self._probe_queue.appendleft(job)
+                else:
+                    self._probe_queue.append(job)
+                self._probe_cond.notify()
+        if rejected:
+            self._send({"id": req_id, "ok": False, "error": "probe queue full"})
+
+    def _probe_worker(self) -> None:
+        while True:
+            with self._probe_cond:
+                while not self._probe_queue and not self._probe_shutdown:
+                    self._probe_cond.wait()
+                if self._probe_shutdown:
+                    return
+                job = self._probe_queue.popleft()
+                if job.cancel_event.is_set() or not job.waiters:
+                    continue
+                job.started = True
+                self._probe_active += 1
+            try:
+                body = self._probe(job.msg, job.cancel_event)
+            except Exception as e:
+                log.exception("probe failed")
+                body = {"ok": False, "error": str(e) or type(e).__name__}
+            with self._probe_cond:
+                self._probe_active -= 1
+                if self._in_flight_by_url.get(job.key) is job:
+                    del self._in_flight_by_url[job.key]
+                waiters = list(job.waiters)
+                job.waiters.clear()
+                for wid in waiters:
+                    if self._jobs_by_id.get(wid) is job:
+                        del self._jobs_by_id[wid]
+            for wid in waiters:
+                self._send({"id": wid, "ok": True, **body})
+
+    def _cancel_probe_id(self, req_id: object) -> None:
+        cancelled = False
+        with self._probe_cond:
+            job = self._jobs_by_id.pop(req_id, None)
+            if job is not None:
+                if req_id in job.waiters:
+                    job.waiters.remove(req_id)
+                cancelled = True
+                if not job.waiters:
+                    job.cancel_event.set()
+                    if self._in_flight_by_url.get(job.key) is job:
+                        del self._in_flight_by_url[job.key]
+                    if not job.started:
+                        try:
+                            self._probe_queue.remove(job)
+                        except ValueError:
+                            pass
+        if cancelled:
+            self._send({"id": req_id, "ok": False, "error": "Probe cancelled", "cancelled": True})
+
+    def _shutdown_probes(self) -> None:
+        with self._probe_cond:
+            self._probe_shutdown = True
+            for job in list(self._jobs_by_id.values()):
+                job.cancel_event.set()
+                job.waiters.clear()
+            for job in self._probe_queue:
+                job.cancel_event.set()
+                job.waiters.clear()
+            self._probe_queue.clear()
+            self._in_flight_by_url.clear()
+            self._jobs_by_id.clear()
+            self._probe_cond.notify_all()
+        for thread in self._probe_threads:
+            thread.join()
+
     def _hello(self, msg: dict) -> dict:
         return {"version": PROTOCOL_VERSION, **find_tools(), "downloadDir": str(self._downloads_dir)}
 
     def _match(self, msg: dict) -> dict:
         return {"extractor": match_url(msg["url"])}
 
-    def _probe(self, msg: dict) -> dict:
-        return run_probe(msg, self._work_dir, self._ytdlp_cmd)
+    def _probe(self, msg: dict, cancel_event: threading.Event | None = None) -> dict:
+        return run_probe(msg, self._work_dir, self._ytdlp_cmd, cancel_event=cancel_event)
 
     def _download(self, msg: dict) -> dict:
         self._manager.start(msg)
@@ -103,6 +228,14 @@ class Host:
 
     def _cancel(self, msg: dict) -> dict:
         self._manager.cancel(msg["downloadId"])
+        return {}
+
+    def _cancel_probe(self, msg: dict) -> dict:
+        ids = msg.get("requestIds")
+        if ids is None and "requestId" in msg:
+            ids = [msg["requestId"]]
+        for req_id in ids or []:
+            self._cancel_probe_id(req_id)
         return {}
 
     def _reveal(self, msg: dict) -> dict:

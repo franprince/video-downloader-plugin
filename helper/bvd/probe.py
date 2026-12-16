@@ -2,8 +2,12 @@
 
 import json
 import logging
+import os
 import re
+import signal
 import subprocess
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -71,22 +75,83 @@ class _Timeout(Exception):
     pass
 
 
-def _ytdlp_json(cmd: list[str], timeout: float) -> tuple[dict | None, str]:
+class _Cancelled(Exception):
+    pass
+
+
+_CANCEL_POLL_SECONDS = 0.1
+_KILL_GRACE_SECONDS = 1.0
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=_KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | None = None) -> tuple[dict | None, str]:
     """Run a probe command. Returns (info, "") on success, (None, output) on failure."""
+    if cancel_event and cancel_event.is_set():
+        raise _Cancelled
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + timeout
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        raise _Timeout from e
-    if result.returncode != 0:
-        return None, result.stderr + result.stdout
+        while True:
+            if cancel_event and cancel_event.is_set():
+                _terminate_process(proc)
+                proc.communicate()
+                raise _Cancelled
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_process(proc)
+                proc.communicate()
+                raise _Timeout
+            step = min(remaining, _CANCEL_POLL_SECONDS) if cancel_event is not None else remaining
+            try:
+                stdout, stderr = proc.communicate(timeout=step)
+                break
+            except subprocess.TimeoutExpired as e:
+                if cancel_event is None:
+                    _terminate_process(proc)
+                    proc.communicate()
+                    raise _Timeout from e
+    except BaseException:
+        if proc.poll() is None:
+            _terminate_process(proc)
+            proc.communicate()
+        raise
+    if cancel_event and cancel_event.is_set():
+        raise _Cancelled
+    if proc.returncode != 0:
+        return None, stderr + stdout
     try:
-        return json.loads(result.stdout), ""
+        return json.loads(stdout), ""
     except ValueError:
         return None, "ERROR: yt-dlp returned unreadable output"
 
 
-def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 90) -> dict:
+def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 30,
+              cancel_event: threading.Event | None = None) -> dict:
+    if cancel_event and cancel_event.is_set():
+        return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     work_dir.mkdir(parents=True, exist_ok=True)
     cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
     try:
@@ -94,10 +159,11 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         # yt-dlp warns that account cookies can get a YouTube account flagged, so
         # YouTube goes without them unless the video needs a login.
         use_cookies = cookie_path is not None and not youtube
-        info, output = _ytdlp_json(build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd), timeout)
+        info, output = _ytdlp_json(build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd),
+                                   timeout, cancel_event)
         if info is None and youtube and cookie_path and needs_login(output):
             use_cookies = True
-            info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout)
+            info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout, cancel_event)
         used = req
         player_url = vimeo_player_url(req["url"]) if info is None else None
         if player_url:
@@ -105,7 +171,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             # but public videos still work through the embed player.
             player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
             player_info, _ = _ytdlp_json(build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
-                                         timeout)
+                                         timeout, cancel_event)
             if player_info is not None:
                 info, used = player_info, player_req
         if info is None:
@@ -115,9 +181,13 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         summary["useCookies"] = use_cookies
         summary["url"] = used["url"]  # downloads must use the URL and Referer that worked
         summary["referer"] = used.get("referer")
+        if cancel_event and cancel_event.is_set():
+            raise _Cancelled
         if summary["childUrls"] or req.get("streamKind") == "hls":
             _add_hls_details(summary, info, used, cookie_path if use_cookies else None)
         return {"ok": True, "info": summary}
+    except _Cancelled:
+        return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     except _Timeout:
         return {"ok": False, "error": "Timed out while checking this video", "drm": False}
     finally:

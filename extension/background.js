@@ -5,6 +5,7 @@ import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
+import { ProbeScheduler } from "./lib/probes.js";
 import { cookieUrls, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
@@ -79,6 +80,7 @@ async function onStreamFound(tabId, media, sent) {
   });
   if (!item) return;
   await addThumbnail(tabId, item.key);
+  if (!tabs.get(tabId, item.key)) return;
   probe(tabId, item);
 }
 
@@ -126,7 +128,10 @@ async function checkOpenTabs() {
 }
 
 chrome.webNavigation.onCommitted.addListener((d) => {
-  if (d.frameId === 0) tabs.reset(d.tabId);
+  if (d.frameId === 0) {
+    probes.cancelTab(d.tabId);
+    tabs.reset(d.tabId);
+  }
   checkSite(d.tabId, d.frameId, d.url);
 });
 
@@ -137,7 +142,10 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
   checkSite(d.tabId, d.frameId, d.url);
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => tabs.removeTab(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  probes.cancelTab(tabId);
+  tabs.removeTab(tabId);
+});
 
 // ---------------------------------------------------------------- probing
 
@@ -157,16 +165,26 @@ async function collectCookies(urls) {
   return wireCookies(lists.flat());
 }
 
-async function probe(tabId, item) {
-  try {
+const probes = new ProbeScheduler({
+  runProbe: async (_tabId, item, { priority, isCancelled, onRequestId }) => {
     const cookies = await collectCookies([item.pageUrl, item.url]);
-    const reply = await helper.request("probe", {
-      ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null,
-    });
-    tabs.setProbe(tabId, item.key, { ok: true, info: reply.info });
-  } catch (err) {
-    tabs.setProbe(tabId, item.key, { ok: false, error: err.message, drm: !!err.reply?.drm });
-  }
+    if (isCancelled()) return null;
+    return helper.request(
+      "probe",
+      { ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null, priority },
+      { onId: onRequestId },
+    );
+  },
+  cancelRequests: (requestIds) => {
+    helper.request("cancel_probe", { requestIds }).catch(() => {});
+  },
+  onResult: (tabId, key, result) => {
+    tabs.setProbe(tabId, key, result);
+  },
+});
+
+function probe(tabId, item, options) {
+  probes.enqueue(tabId, item, options);
 }
 
 function reprobeAll() {
@@ -269,7 +287,7 @@ function handlePopup(port, msg) {
       const item = tabs.get(msg.tabId, msg.key);
       if (!item) break;
       tabs.setProbing(msg.tabId, msg.key);
-      probe(msg.tabId, item);
+      probe(msg.tabId, item, { priority: true });
       break;
     }
     case "reveal":
