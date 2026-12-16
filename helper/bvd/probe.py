@@ -10,6 +10,7 @@ from pathlib import Path
 from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
 from .hls import fetch_text, hls_summary
+from .netguard import validate_public_url
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +88,11 @@ def _ytdlp_json(cmd: list[str], timeout: float) -> tuple[dict | None, str]:
 
 
 def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 90) -> dict:
+    try:
+        validate_public_url(req["url"])
+    except ValueError as e:
+        log.warning("refusing to probe %s: %s", req.get("url"), e)
+        return {"ok": False, "error": str(e), "drm": False}
     work_dir.mkdir(parents=True, exist_ok=True)
     cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
     try:
@@ -100,6 +106,12 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout)
         used = req
         player_url = vimeo_player_url(req["url"]) if info is None else None
+        if player_url:
+            try:
+                validate_public_url(player_url)
+            except ValueError as e:
+                log.warning("refusing to probe Vimeo fallback %s: %s", player_url, e)
+                player_url = None
         if player_url:
             # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
             # but public videos still work through the embed player.
@@ -136,6 +148,7 @@ def _add_hls_details(summary: dict, info: dict, req: dict, cookie_path: Path | N
     if req.get("referer") and not any(k.lower() == "referer" for k in headers):
         headers["Referer"] = req["referer"]
     try:
+        validate_public_url(url)
         hls = hls_summary(fetch_text(url, headers, cookie_path))
     except Exception as e:  # The probe result is still useful without these details.
         log.warning("could not read HLS playlist %s: %s", url, e)

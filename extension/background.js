@@ -5,7 +5,7 @@ import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
-import { cookieUrls, pickReplayHeaders, wireCookies } from "./lib/request.js";
+import { cookieUrls, isLocalOrPrivateUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
@@ -59,7 +59,7 @@ chrome.webRequest.onErrorOccurred.addListener(forgetRequest, ALL_URLS);
 
 chrome.webRequest.onHeadersReceived.addListener(
   (d) => {
-    if (d.tabId < 0) return;
+    if (d.tabId < 0 || isLocalOrPrivateUrl(d.url)) return;
     const sent = requestHeaders.get(d.requestId);
     const media = classifyRequest({
       url: d.url, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
@@ -71,6 +71,7 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 async function onStreamFound(tabId, media, sent) {
+  if (isLocalOrPrivateUrl(media.url)) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) return;
   const item = tabs.addStream(tabId, {
@@ -104,7 +105,7 @@ async function matchUrl(url) {
 }
 
 async function checkSite(tabId, frameId, url) {
-  if (!/^https?:/.test(url)) return;
+  if (!/^https?:/.test(url) || isLocalOrPrivateUrl(url)) return;
   let extractor;
   try {
     extractor = await matchUrl(url);

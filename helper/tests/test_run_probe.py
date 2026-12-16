@@ -29,6 +29,12 @@ class RunProbeTest(unittest.TestCase):
         offline = mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests"))
         offline.start()
         self.addCleanup(offline.stop)
+        dns = mock.patch(
+            "bvd.netguard.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        )
+        dns.start()
+        self.addCleanup(dns.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -107,6 +113,42 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["info"]["live"])
         self.assertEqual(reply["info"]["title"], "Tab")
         self.assertEqual(fetch.call_args.args[0], "https://c/720.m3u8")
+
+    def test_rejects_non_public_urls_without_spawning_ytdlp(self):
+        cases = (
+            "http://127.0.0.1/video.m3u8",
+            "http://[::1]/video.m3u8",
+            "http://[::ffff:127.0.0.1]/video.m3u8",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/stream.m3u8",
+            "http://172.16.0.1/stream.m3u8",
+            "http://192.168.1.1/stream.m3u8",
+            "http://[fc00::1]/stream.m3u8",
+            "http://[fe80::1]/stream.m3u8",
+            "file:///etc/passwd",
+        )
+        for url in cases:
+            with self.subTest(url=url):
+                reply = self.run_probe("probe-ok", req(url=url))
+                self.assertFalse(reply["ok"])
+                self.assertFalse(reply["drm"])
+                self.assertIn("refusing", reply["error"])
+        self.assertFalse(self.log.exists())
+
+    def test_rejects_hostname_resolving_to_private_ip_without_spawning_ytdlp(self):
+        with mock.patch("bvd.netguard.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 80))]):
+            reply = self.run_probe("probe-ok", req(url="http://rebind.example/video.m3u8"))
+        self.assertFalse(reply["ok"])
+        self.assertIn("non-public", reply["error"])
+        self.assertFalse(self.log.exists())
+
+    def test_hls_details_skips_non_public_format_url(self):
+        with mock.patch("bvd.probe.fetch_text") as fetch, \
+             mock.patch("bvd.netguard.socket.getaddrinfo",
+                        side_effect=lambda host, port, **kw: [(2, 1, 6, "", ("127.0.0.1" if host == "c" else "93.184.216.34", port))]):
+            reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
+        self.assertTrue(reply["ok"])
+        fetch.assert_not_called()
 
 
 class VimeoPlayerUrlTest(unittest.TestCase):

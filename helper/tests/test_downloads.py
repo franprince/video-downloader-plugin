@@ -39,9 +39,15 @@ class DownloadManagerTest(unittest.TestCase):
         self.manager = DownloadManager(self.events.put, self.dl, self.work, FAKE)
         self.env = mock.patch.dict(os.environ, {"FAKE_YTDLP_LOG": str(self.log)})
         self.env.start()
+        self.dns = mock.patch(
+            "bvd.netguard.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        )
+        self.dns.start()
 
     def tearDown(self):
         self.manager.cancel_all()
+        self.dns.stop()
         self.env.stop()
         self._tmp.cleanup()
 
@@ -131,6 +137,16 @@ class DownloadManagerTest(unittest.TestCase):
         self.start("dl-ok", "b")
         paths = {wait_for(self.events, "done")[-1]["path"], wait_for(self.events, "done")[-1]["path"]}
         self.assertEqual(paths, {str(self.dl / "Clip.mp4"), str(self.dl / "Clip (1).mp4")})
+
+    def test_rejects_non_public_url_without_spawning_ytdlp(self):
+        os.environ["FAKE_YTDLP_MODE"] = "dl-ok"
+        self.manager.start({"downloadId": "d-ssrf", "url": "http://127.0.0.1/secret.m3u8", "kind": "stream",
+                            "streamKind": "hls", "extractor": None, "referer": None, "headers": {},
+                            "cookies": [], "useCookies": False, "title": "Secret", "height": None})
+        err = wait_for(self.events, "error")[-1]
+        self.assertEqual(err["downloadId"], "d-ssrf")
+        self.assertIn("non-public", err["message"])
+        self.assertFalse(self.log.exists())
 
 
 class SweepTest(unittest.TestCase):
