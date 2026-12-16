@@ -4,11 +4,20 @@ import http.client
 import http.server
 import socket
 import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
 
-from bvd.proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
+from bvd import netguard
+from bvd.proxy import (
+    SSRFGuardProxy,
+    _connect_pinned,
+    _order_connect_candidates,
+    clear_failed_addr_cache,
+    proxy_env,
+    redact_proxy_credentials,
+)
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -33,6 +42,10 @@ def _raw_proxy_request(host: str, port: int, request_bytes: bytes) -> bytes:
 
 class SSRFGuardProxyTest(unittest.TestCase):
     def setUp(self):
+        netguard.clear_dns_cache()
+        clear_failed_addr_cache()
+        self.addCleanup(netguard.clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
         self.proxy = SSRFGuardProxy()
         self.addCleanup(self.proxy.close)
 
@@ -501,6 +514,218 @@ class ProxyHelpersTest(unittest.TestCase):
         redacted = redact_proxy_credentials(msg, proxy_url)
         self.assertNotIn("supersecret123", redacted)
         self.assertIn("127.0.0.1:9999", redacted)
+
+
+class NetguardDnsCacheTest(unittest.TestCase):
+    def setUp(self):
+        netguard.clear_dns_cache()
+        self.addCleanup(netguard.clear_dns_cache)
+
+    def test_dns_cache_hit_normalizes_hostname_and_reuses_result(self):
+        calls = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            first = netguard.validate_public_url("http://CDN.Example/seg1.ts")
+            second = netguard.validate_public_url("https://cdn.example:8443/seg2.ts")
+
+        self.assertEqual(first, ("93.184.216.34",))
+        self.assertEqual(second, ("93.184.216.34",))
+        self.assertEqual(len(calls), 1)
+
+    def test_dns_cache_expires_after_ttl(self):
+        now = [1000.0]
+        calls = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            calls.append(host)
+            ip = "93.184.216.34" if len(calls) == 1 else "93.184.216.35"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+        with mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            self.assertEqual(netguard.validate_public_url("https://ttl.example/a"), ("93.184.216.34",))
+            now[0] += netguard._DNS_CACHE_TTL - 0.5
+            self.assertEqual(netguard.validate_public_url("https://ttl.example/b"), ("93.184.216.34",))
+            self.assertEqual(len(calls), 1)
+            now[0] += 1.0
+            self.assertEqual(netguard.validate_public_url("https://ttl.example/c"), ("93.184.216.35",))
+            self.assertEqual(len(calls), 2)
+
+    def test_dns_cache_coalesces_concurrent_misses(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        calls_lock = threading.Lock()
+
+        def slow_getaddrinfo(host, port, *args, **kwargs):
+            with calls_lock:
+                calls.append(host)
+            entered.set()
+            release.wait(timeout=5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=slow_getaddrinfo):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [pool.submit(netguard.validate_public_url, f"https://coalesce.example/frag-{i}.ts") for i in range(8)]
+                self.assertTrue(entered.wait(timeout=2.0))
+                time.sleep(0.05)
+                release.set()
+                results = [f.result(timeout=5.0) for f in futures]
+
+        self.assertEqual(results, [("93.184.216.34",)] * 8)
+        self.assertEqual(calls, ["coalesce.example"])
+
+    def test_dns_cache_never_caches_private_mixed_empty_or_failed_lookups(self):
+        cases = [
+            ("private.example", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]),
+            ("mixed.example", [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443)),
+            ]),
+            ("empty.example", []),
+        ]
+        for host, return_value in cases:
+            with self.subTest(host=host):
+                calls = []
+
+                def fake_getaddrinfo(h, p, *args, _rv=return_value, **kwargs):
+                    calls.append(h)
+                    return _rv
+
+                with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    with self.assertRaises(ValueError):
+                        netguard.validate_public_url(f"https://{host}/a")
+                    with self.assertRaises(ValueError):
+                        netguard.validate_public_url(f"https://{host}/b")
+                self.assertEqual(len(calls), 2)
+
+        error_calls = []
+
+        def failing_getaddrinfo(h, p, *args, **kwargs):
+            error_calls.append(h)
+            raise socket.gaierror("temporary failure")
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=failing_getaddrinfo):
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("https://err.example/a")
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("https://err.example/b")
+        self.assertEqual(len(error_calls), 2)
+
+    def test_dns_cache_bypasses_ip_literals_and_validates_port_before_hit(self):
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            self.assertEqual(netguard.validate_public_url("http://93.184.216.34/a"), ("93.184.216.34",))
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("http://127.0.0.1/a")
+        self.assertEqual(len(netguard._DNS_CACHE), 0)
+
+        with mock.patch(
+            "bvd.netguard.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+        ):
+            self.assertEqual(netguard.validate_public_url("http://portcheck.example/a"), ("93.184.216.34",))
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("http://portcheck.example:99999/a")
+
+
+class ConnectPinnedRacingTest(unittest.TestCase):
+    def setUp(self):
+        clear_failed_addr_cache()
+        self.addCleanup(clear_failed_addr_cache)
+
+    def test_interleaves_ipv6_and_ipv4_and_demotes_recently_failed(self):
+        addrs = ("93.184.216.34", "93.184.216.35", "2606:2800:220:1::1", "2606:2800:220:1::2")
+        self.assertEqual(
+            _order_connect_candidates(addrs, 443),
+            ["2606:2800:220:1::1", "93.184.216.34", "2606:2800:220:1::2", "93.184.216.35"],
+        )
+
+    def test_staggered_multi_ip_fallback_and_late_socket_cleanup(self):
+        dead_release = threading.Event()
+        late_sock = mock.MagicMock(spec=socket.socket)
+        good_sock = mock.MagicMock(spec=socket.socket)
+        attempts = []
+
+        def fake_create_connection(address, timeout=None):
+            attempts.append(address)
+            if address[0] == "198.51.100.1":
+                dead_release.wait(timeout=5.0)
+                return late_sock
+            if address[0] == "198.51.100.2":
+                return good_sock
+            raise AssertionError(f"unexpected address {address}")
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+            started = time.monotonic()
+            sock = _connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
+            elapsed = time.monotonic() - started
+
+        self.assertIs(sock, good_sock)
+        self.assertGreaterEqual(elapsed, 0.06)
+        self.assertLess(elapsed, 1.0)
+        good_sock.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.assertEqual(attempts, [("198.51.100.1", 443), ("198.51.100.2", 443)])
+
+        # Release the slow losing attempt and verify its late socket is closed cleanly.
+        dead_release.set()
+        deadline = time.monotonic() + 2.0
+        while not late_sock.close.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+        late_sock.close.assert_called()
+
+    def test_demotes_unreachable_ip_across_consecutive_requests(self):
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        attempts = []
+
+        def fake_create_connection(address, timeout=None):
+            attempts.append(address)
+            if address[0] == "198.51.100.10":
+                hang.wait(timeout=5.0)
+                raise TimeoutError("blackhole")
+            return mock.MagicMock(spec=socket.socket)
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+            # First request hits dead IP first, then falls back after stagger delay.
+            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            self.assertEqual(attempts, [("198.51.100.10", 443), ("198.51.100.11", 443)])
+
+            # Second request tries the healthy IP immediately without stalling on the dead IP.
+            attempts.clear()
+            started = time.monotonic()
+            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.05)
+        self.assertEqual(attempts, [("198.51.100.11", 443)])
+
+    def test_fast_failure_launches_next_ip_immediately_and_all_failed_raises(self):
+        good_sock = mock.MagicMock(spec=socket.socket)
+
+        def refuse_first(address, timeout=None):
+            if address[0] == "198.51.100.20":
+                raise ConnectionRefusedError("refused")
+            return good_sock
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 1.0), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=refuse_first):
+            started = time.monotonic()
+            sock = _connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
+            elapsed = time.monotonic() - started
+
+        self.assertIs(sock, good_sock)
+        self.assertLess(elapsed, 0.2)
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.05), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
+            with self.assertRaises(ConnectionRefusedError):
+                _connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
 
 
 if __name__ == "__main__":

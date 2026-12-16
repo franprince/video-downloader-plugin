@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from bvd.downloads import DownloadManager, sweep_stale_work_dirs
+from bvd.netguard import clear_dns_cache
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 
@@ -30,6 +31,8 @@ def wait_for(q, event, timeout=10):
 
 class DownloadManagerTest(unittest.TestCase):
     def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.dl = root / "Descargas"
