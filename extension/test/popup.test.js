@@ -1189,6 +1189,13 @@ test("popup.html defines header h1, single main landmark containing banner/list/
   assert.match(mainBody, /id="list"/);
   assert.match(mainBody, /id="empty"/);
 
+  const emptySection = mainBody.match(/<section\b[^>]*id="empty"[^>]*>([\s\S]*?)<\/section>/i);
+  assert.ok(emptySection);
+  assert.match(
+    emptySection[1],
+    /<p\b[^>]*class="empty-hint"[^>]*>Play a video on this page or open a supported video site\.<\/p>/i,
+  );
+
   const bannerTag = mainBody.match(/<section\b[^>]*id="banner"[^>]*>/i);
   assert.ok(bannerTag);
   assert.match(bannerTag[0], /\brole="region"/);
