@@ -412,8 +412,10 @@ test("markCancelling and revertCancelling transition active downloads and restor
 
   assert.equal(store.markCancelling("d1"), true);
   assert.equal(store.get("d1").state, "cancelling");
+  assert.equal(store.get("d1").cancellingFrom, "downloading");
   assert.equal(store.markCancelling("d2"), true);
   assert.equal(store.get("d2").state, "cancelling");
+  assert.equal(store.get("d2").cancellingFrom, "merging");
 
   // Non-active or already-cancelling downloads return false without emitting changes.
   assert.equal(store.markCancelling("d1"), false);
@@ -421,11 +423,13 @@ test("markCancelling and revertCancelling transition active downloads and restor
   assert.equal(store.markCancelling("missing"), false);
   assert.equal(changes.length, 2);
 
-  // Rollback restores each download to its prior active state.
+  // Rollback restores each download to its prior active state and clears cancellingFrom.
   assert.equal(store.revertCancelling("d1"), true);
   assert.equal(store.get("d1").state, "downloading");
+  assert.equal("cancellingFrom" in store.get("d1"), false);
   assert.equal(store.revertCancelling("d2"), true);
   assert.equal(store.get("d2").state, "merging");
+  assert.equal("cancellingFrom" in store.get("d2"), false);
   assert.equal(store.revertCancelling("d1"), false);
   assert.equal(store.revertCancelling("missing"), false);
   assert.equal(changes.length, 4);
@@ -452,14 +456,16 @@ test("late progress and merging events are ignored while cancelling, while termi
   assert.equal(store.get("d1").speed, 3_200_000);
   assert.equal(changes.length, 0);
 
-  // Terminal events override cancelling cleanly.
+  // Terminal events override cancelling cleanly and clear cancellingFrom.
   store.apply({ event: "done", downloadId: "d1", path: "/finished.mp4" });
   assert.equal(store.get("d1").state, "done");
   assert.equal(store.get("d1").path, "/finished.mp4");
+  assert.equal("cancellingFrom" in store.get("d1"), false);
 
   store.apply({ event: "error", downloadId: "d2", message: "Process crashed" });
   assert.equal(store.get("d2").state, "error");
   assert.equal(store.get("d2").error, "Process crashed");
+  assert.equal("cancellingFrom" in store.get("d2"), false);
 
   store.apply({ event: "cancelled", downloadId: "d3" });
   assert.equal(store.get("d3"), undefined);
@@ -470,6 +476,9 @@ test("late progress and merging events are ignored while cancelling, while termi
     storage.data.downloads.map((x) => [x.downloadId, x.state]),
     [["d2", "error"], ["d1", "done"]],
   );
+  for (const saved of storage.data.downloads) {
+    assert.equal("cancellingFrom" in saved, false);
+  }
 });
 
 test("failActive transitions cancelling downloads to error", () => {
@@ -482,5 +491,6 @@ test("failActive transitions cancelling downloads to error", () => {
   store.failActive("The helper stopped, so this download stopped.");
   assert.equal(store.get("d1").state, "error");
   assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
+  assert.equal("cancellingFrom" in store.get("d1"), false);
   assert.equal(store.get("d2").state, "done");
 });
