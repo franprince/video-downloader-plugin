@@ -115,6 +115,12 @@ export function createFakeDom() {
       return this.attrs.has(name) ? this.attrs.get(name) : null;
     }
 
+    removeAttribute(name) {
+      if (name === "id") this.id = "";
+      if (name === "class") this.className = "";
+      this.attrs.delete(name);
+    }
+
     _detachChild(node) {
       if (node instanceof FakeElement && node.parentNode) {
         const idx = node.parentNode.childNodes.indexOf(node);

@@ -396,6 +396,13 @@ button:focus-visible {
   align-items: center;
   gap: 8px;
 }
+#copy-command[data-copy-state="error"] {
+  background: var(--danger);
+  color: #fff;
+}
+#copy-command[data-copy-state="error"]:not(:disabled):hover {
+  background: var(--danger-hover);
+}
 .banner code {
   display: block;
   padding: 6px 8px;
@@ -453,6 +460,12 @@ button:focus-visible {
 
   button:not(:disabled):not([aria-disabled="true"]):hover,
   .split .caret[aria-expanded="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  #copy-command[data-copy-state="error"]:not(:disabled):hover {
     background-color: Highlight;
     color: HighlightText;
     border-color: Highlight;
