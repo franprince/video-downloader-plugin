@@ -111,8 +111,8 @@ function cachedThumbnailImg(safeThumb) {
 function requestThumbnail(safeThumb, helperReady) {
   if (!safeThumb || !helperReady) return null;
   if (failedThumbnails.has(safeThumb)) return null;
-  const cached = resolvedThumbnails.get(safeThumb);
-  if (cached) return thumbnailImg(cached, safeThumb);
+  const cached = cachedThumbnailImg(safeThumb);
+  if (cached) return cached;
   if (!pendingThumbnails.has(safeThumb) && port) {
     pendingThumbnails.add(safeThumb);
     send({ type: "fetch_thumbnail", url: safeThumb });
@@ -942,6 +942,19 @@ function resetCopyButton() {
   }
 }
 
+function showCopyFeedback({ label, announcement, politeness = "polite", isError = false }) {
+  resetCopyButton();
+  copyCommandBtn.textContent = label;
+  if (isError) {
+    copyCommandBtn.setAttribute("data-copy-state", "error");
+    selectBannerFixCommand();
+  }
+  liveAnnouncer.announce([{ politeness, text: announcement }]);
+  copyResetTimer = setTimeout(() => {
+    resetCopyButton();
+  }, 2000);
+}
+
 function selectBannerFixCommand() {
   const codeEl = banner.querySelector(".banner-fix")?.querySelector("code");
   if (!codeEl || typeof document.createRange !== "function" || typeof globalThis.getSelection !== "function") {
@@ -1005,6 +1018,13 @@ function syncAllErrorOverflows() {
   }
 }
 
+function placeChildAt(parent, element, index) {
+  const currentAtIndex = parent.children[index];
+  if (currentAtIndex === element) return;
+  if (currentAtIndex) parent.insertBefore(element, currentAtIndex);
+  else parent.append(element);
+}
+
 function render(state) {
   const focusCtx = captureFocusContext();
   const bannerVisible = renderBanner(state.helper);
@@ -1055,11 +1075,7 @@ function render(state) {
       sectionEntry = built;
       renderedSections.set(section.id, sectionEntry);
     }
-    const currentSectionAtIndex = list.children[sectionIndex];
-    if (currentSectionAtIndex !== sectionEntry.element) {
-      if (currentSectionAtIndex) list.insertBefore(sectionEntry.element, currentSectionAtIndex);
-      else list.append(sectionEntry.element);
-    }
+    placeChildAt(list, sectionEntry.element, sectionIndex);
     const cardList = sectionEntry.refs.cardList;
     for (let rowIndex = 0; rowIndex < rowViews.length; rowIndex++) {
       const view = rowViews[rowIndex];
@@ -1075,11 +1091,7 @@ function render(state) {
         view.patch?.(entry);
       }
       entry.itemKey = view.itemKey ?? null;
-      const currentAtIndex = cardList.children[rowIndex];
-      if (currentAtIndex !== entry.element) {
-        if (currentAtIndex) cardList.insertBefore(entry.element, currentAtIndex);
-        else cardList.append(entry.element);
-      }
+      placeChildAt(cardList, entry.element, rowIndex);
       scheduleThumbnail(entry, helperReady);
     }
   }
@@ -1112,21 +1124,18 @@ if (copyCommandBtn) {
     if (!currentFix) return;
     try {
       await navigator.clipboard.writeText(currentFix);
-      resetCopyButton();
-      copyCommandBtn.textContent = "Copied";
-      liveAnnouncer.announce([{ politeness: "polite", text: "Command copied to clipboard" }]);
-      copyResetTimer = setTimeout(() => {
-        resetCopyButton();
-      }, 2000);
+      showCopyFeedback({
+        label: "Copied",
+        announcement: "Command copied to clipboard",
+        politeness: "polite",
+      });
     } catch {
-      resetCopyButton();
-      copyCommandBtn.textContent = "Copy failed";
-      copyCommandBtn.setAttribute("data-copy-state", "error");
-      selectBannerFixCommand();
-      liveAnnouncer.announce([{ politeness: "assertive", text: "Could not copy command" }]);
-      copyResetTimer = setTimeout(() => {
-        resetCopyButton();
-      }, 2000);
+      showCopyFeedback({
+        label: "Copy failed",
+        announcement: "Could not copy command",
+        politeness: "assertive",
+        isError: true,
+      });
     }
   });
 }

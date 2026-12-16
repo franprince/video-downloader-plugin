@@ -250,18 +250,15 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     return Boolean(entry && target && (entry.caret.contains?.(target) || entry.menu.contains?.(target)));
   }
 
-  if (doc) {
-    doc.addEventListener("click", (e) => {
-      if (openKey === null) return;
-      if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
-      close();
-    });
+  function handleOutsideInteraction(e) {
+    if (openKey === null) return;
+    if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
+    close();
+  }
 
-    doc.addEventListener("focusin", (e) => {
-      if (openKey === null) return;
-      if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
-      close();
-    });
+  if (doc) {
+    doc.addEventListener("click", handleOutsideInteraction);
+    doc.addEventListener("focusin", handleOutsideInteraction);
 
     doc.addEventListener("keydown", (e) => {
       if (e?.key !== "Escape" || openKey === null) return;
