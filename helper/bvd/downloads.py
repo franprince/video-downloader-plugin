@@ -3,6 +3,7 @@
 import errno
 import logging
 import os
+import re
 import shutil
 import signal
 import stat
@@ -23,6 +24,7 @@ from .progress import ProgressTracker
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+_DOWNLOAD_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 DRM_MESSAGE = "DRM-protected — can't be downloaded"
 
 
@@ -46,9 +48,12 @@ class DownloadManager:
         self._active: dict[str, _Download] = {}
 
     def start(self, req: dict) -> None:
-        download_id = req["downloadId"]
+        download_id = req.get("downloadId")
+        temp_dir = _resolve_download_temp(download_id, self._work_dir)
         with self._lock:
-            download = _Download(req, self._work_dir / download_id)
+            if download_id in self._active:
+                raise ValueError(f"download already active: {download_id}")
+            download = _Download(req, temp_dir)
             self._active[download_id] = download
         threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
@@ -127,7 +132,11 @@ class DownloadManager:
             log.exception("download %s crashed", download.req.get("downloadId"))
             self._send(download, {"event": "error", "message": f"Helper error: {e}"})
         finally:
-            shutil.rmtree(download.temp, ignore_errors=True)
+            if _is_safe_work_child(download.temp, self._work_dir):
+                shutil.rmtree(download.temp, ignore_errors=True)
+            else:
+                log.warning("refusing to remove unsafe download temp path %s for %s",
+                            download.temp, download.req.get("downloadId"))
             with self._lock:
                 self._active.pop(download.req["downloadId"], None)
 
@@ -176,6 +185,32 @@ class DownloadManager:
         if code == 0:
             return False, "yt-dlp finished without producing a file"
         return False, short_error("".join(other_lines) + "".join(stderr_lines))
+
+
+def _resolve_download_temp(download_id: object, work_dir: Path) -> Path:
+    """Validate downloadId and return its direct child directory inside work_dir."""
+    if not isinstance(download_id, str) or not _DOWNLOAD_ID_RE.fullmatch(download_id):
+        raise ValueError("invalid downloadId")
+    work_root = work_dir.resolve()
+    raw_candidate = work_root / download_id
+    if raw_candidate.is_symlink():
+        raise ValueError("invalid downloadId: temp path is a symlink")
+    candidate = raw_candidate.resolve()
+    if candidate.parent != work_root or not candidate.is_relative_to(work_root):
+        raise ValueError("invalid downloadId: temp path escapes work_dir")
+    return candidate
+
+
+def _is_safe_work_child(path: Path, work_dir: Path) -> bool:
+    """Return True only if path is a non-symlink direct child inside resolved work_dir."""
+    try:
+        if path.is_symlink():
+            return False
+        work_root = work_dir.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved.parent == work_root and resolved.is_relative_to(work_root)
 
 
 def _drain_stream(stream, sink: deque[str]) -> None:
