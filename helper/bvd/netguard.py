@@ -19,12 +19,7 @@ _CONNECT_STAGGER_DELAY = 0.25
 _FAILED_ADDR_TTL = 60.0
 _FAILED_ADDR_MAX_ENTRIES = 512
 _CANCEL_POLL_INTERVAL = 0.05
-_CONNECT_IN_PROGRESS_ERRNOS = frozenset({
-    errno.EINPROGRESS,
-    errno.EWOULDBLOCK,
-    errno.EAGAIN,
-    getattr(errno, "WSAEWOULDBLOCK", 10035),
-})
+_WSAEWOULDBLOCK = 10035
 _CANCEL_SELECTOR_TOKEN = object()
 
 
@@ -310,6 +305,15 @@ def _create_nonblocking_socket(
     return sock, (addr, port)
 
 
+def _connect_in_progress(err_code: int) -> bool:
+    # A non-blocking connect that has started reports EINPROGRESS on POSIX and WSAEWOULDBLOCK on
+    # Windows. EAGAIN/EWOULDBLOCK on Linux mean no local port was free: nothing is in progress,
+    # and the unconnected socket would still poll writable, so it must count as a failure.
+    if sys.platform == "win32":
+        return err_code in (_WSAEWOULDBLOCK, errno.EINPROGRESS)
+    return err_code == errno.EINPROGRESS
+
+
 def _resolve_cancel_fd(
     cancel_event: threading.Event | None,
     cancel_fd: int | socket.socket | None,
@@ -328,11 +332,10 @@ def _resolve_cancel_fd(
 def _is_cancel_fd_signaled(cancel_fd: int | socket.socket | None) -> bool:
     if cancel_fd is None:
         return False
-    try:
-        readable, _, _ = select.select([cancel_fd], [], [], 0.0)
-        return bool(readable)
-    except (OSError, ValueError):
-        return True
+    # Errors propagate: an unusable fd (closed, or past select's FD_SETSIZE) is a caller bug,
+    # and treating it as "cancelled" would make every connect fail spuriously.
+    readable, _, _ = select.select([cancel_fd], [], [], 0.0)
+    return bool(readable)
 
 
 def connect_pinned_with_addr(
@@ -393,6 +396,8 @@ def connect_pinned_with_addr(
             abort_socket(sock)
             raise ConnectCancelled("connect cancelled")
         try:
+            # Writable with SO_ERROR 0 doesn't prove a connection: confirm there is a peer.
+            sock.getpeername()
             sock.settimeout(effective_timeout)
             _apply_tcp_nodelay(sock)
         except OSError as e:
@@ -452,7 +457,7 @@ def connect_pinned_with_addr(
                     next_launch_at = time.monotonic()
                     continue
 
-                if err_code in _CONNECT_IN_PROGRESS_ERRNOS:
+                if _connect_in_progress(err_code):
                     try:
                         if selector is not None:
                             selector.register(sock, selectors.EVENT_WRITE, (idx, addr))

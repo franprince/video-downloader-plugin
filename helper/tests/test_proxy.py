@@ -1346,6 +1346,18 @@ class _StalledConnectSocket:
         self._sock.close()
 
 
+def _fake_connect_socket(family: int, connect_result: int) -> socket.socket:
+    """A real non-blocking TCP socket whose connect_ex reports connect_result without connecting."""
+
+    class _Sock(socket.socket):
+        def connect_ex(self, _address):
+            return connect_result
+
+    sock = _Sock(family, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    return sock
+
+
 class ConnectPinnedRacingTest(unittest.TestCase):
     def setUp(self):
         netguard.clear_failed_addr_cache()
@@ -1676,6 +1688,48 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         self.assertEqual(attempts, ["198.51.100.40", "198.51.100.41"])
         self.assertTrue(first_sock.closed)
         self.assertLess(elapsed, 0.2)
+
+    def test_eagain_from_connect_is_a_failure_not_an_unconnected_winner(self):
+        # On Linux, EAGAIN from a non-blocking connect means no local port was free. The socket is
+        # unconnected yet polls writable with SO_ERROR 0, so it must never be returned as a winner.
+        _srv, ok_port = self._start_loopback_listener()
+        real_create = netguard._create_nonblocking_socket
+        unconnected: list[socket.socket] = []
+
+        def fake_create(addr, port, source_address=None):
+            if addr == "198.51.100.50":
+                sock = _fake_connect_socket(socket.AF_INET, errno.EAGAIN)
+                unconnected.append(sock)
+                return sock, (addr, port)
+            return real_create("127.0.0.1", ok_port, source_address)
+
+        with mock.patch("bvd.netguard.sys.platform", "linux"), \
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create):
+            sock, winning_addr = netguard.connect_pinned_with_addr(
+                ("198.51.100.50", "198.51.100.51"), 443, timeout=5.0, stagger_delay=2.0,
+            )
+        self.addCleanup(sock.close)
+        self.assertEqual(winning_addr, "198.51.100.51")
+        sock.getpeername()  # really connected
+        self.assertEqual(unconnected[0].fileno(), -1)
+        self.assertIn(("198.51.100.50", 443), netguard._FAILED_ADDRS)
+
+    def test_writable_socket_without_peer_is_not_returned_as_winner(self):
+        _srv, ok_port = self._start_loopback_listener()
+        real_create = netguard._create_nonblocking_socket
+
+        def fake_create(addr, port, source_address=None):
+            if addr == "198.51.100.60":
+                # Reports "connected" without ever connecting.
+                return _fake_connect_socket(socket.AF_INET, 0), (addr, port)
+            return real_create("127.0.0.1", ok_port, source_address)
+
+        with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create):
+            sock, winning_addr = netguard.connect_pinned_with_addr(
+                ("198.51.100.60", "198.51.100.61"), 443, timeout=5.0, stagger_delay=2.0,
+            )
+        self.addCleanup(sock.close)
+        self.assertEqual(winning_addr, "198.51.100.61")
 
     def test_failed_addr_cache_sweeps_expired_evicts_lru_and_updates_in_place_at_capacity(self):
         now = [2000.0]

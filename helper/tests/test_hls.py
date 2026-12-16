@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import http.server
 import socket
@@ -839,7 +840,22 @@ class ProbeHlsTest(unittest.TestCase):
                 return real_create_connection(("127.0.0.1", port), *args, **kwargs)
             return real_create_connection(address, *args, **kwargs)
 
-        return mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection)
+        import bvd.netguard as _netguard
+
+        real_create_nonblocking = _netguard._create_nonblocking_socket
+
+        def fake_create_nonblocking(addr, target_port, source_address=None):
+            # Racing and cancellable connects dial with non-blocking sockets instead.
+            if (addr, target_port) in (("93.184.216.34", port), ("93.184.216.35", port)):
+                return real_create_nonblocking("127.0.0.1", target_port, source_address)
+            return real_create_nonblocking(addr, target_port, source_address)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection))
+        stack.enter_context(
+            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking))
+        return stack
 
     def test_fetch_text_with_url_returns_final_post_redirect_url(self):
         routes: dict[str, tuple[int, dict[str, str], bytes]] = {
