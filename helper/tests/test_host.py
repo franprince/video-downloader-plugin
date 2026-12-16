@@ -264,13 +264,13 @@ class HostTest(unittest.TestCase):
             proc.stdout.close()
 
     def test_reveal_not_starved_by_slow_probes(self):
-        probe_json = json.dumps({
-            "title": "Clip",
-            "extractor_key": "Youtube",
-            "formats": [{"format_id": "22", "height": 720, "vcodec": "avc1", "protocol": "https",
-                         "url": "https://c/720.mp4"}],
-        })
-        slow_ytdlp = [sys.executable, "-c", f"import time; time.sleep(0.4); print({probe_json!r})"]
+        probe_line = (
+            "BVD-PROBE "
+            + json.dumps({"title": "Clip", "extractor_key": "Youtube"})
+            + " "
+            + json.dumps([{"height": 720, "vcodec": "avc1", "protocol": "https", "url": "https://c/720.mp4"}])
+        )
+        slow_ytdlp = [sys.executable, "-c", f"import time; time.sleep(0.4); print({probe_line!r})"]
         work_dir = Path(self._tmp.name) / "work"
         c2h_r, c2h_w = os.pipe()
         h2c_r, h2c_w = os.pipe()

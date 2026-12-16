@@ -12,6 +12,17 @@ PROGRESS_TEMPLATE = ("download:BVD-PROGRESS %(info.format_id)j "
 PARTS_PRINT = "before_dl:BVD-PARTS %(format_id)j %(requested_formats.:.{format_id,filesize,filesize_approx})j"
 DONE_PRINT = "after_move:BVD-DONE %(filepath)j"
 
+# Projected probe templates parsed by probe._parse_probe_stdout.
+PROBE_PRINT = (
+    "video:BVD-PROBE "
+    "%(.{_type,title,thumbnail,duration,extractor_key,extractor,is_live,live_status})j "
+    "%(formats.:.{has_drm,height,vcodec,protocol,url})j"
+)
+PROBE_PLAYLIST_PRINT = (
+    "playlist:BVD-PROBE-PLAYLIST "
+    "%(.{_type,title,thumbnail,duration,extractor_key,extractor,is_live,live_status})j"
+)
+
 # Highest resolution first; at equal resolution prefer H.264 + AAC.
 _SORT_TAIL = "fps,vcodec:h264,acodec:aac"
 
@@ -35,7 +46,15 @@ def _base_args(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str]) ->
 
 
 def build_probe_cmd(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str] = ("yt-dlp",)) -> list[str]:
-    return [*_base_args(req, cookie_path, ytdlp_cmd), "-J", "--flat-playlist", "--", req["url"]]
+    return [
+        *_base_args(req, cookie_path, ytdlp_cmd),
+        # No --ignore-no-formats-error: it would turn yt-dlp's DRM and sign-in errors into
+        # warnings, and run_probe relies on those errors (DRM flag, YouTube cookie retry).
+        "--skip-download", "--quiet",
+        "--flat-playlist", "--playlist-end", "1",
+        "--print", PROBE_PRINT, "--print", PROBE_PLAYLIST_PRINT,
+        "--", req["url"],
+    ]
 
 
 def build_download_cmd(req: dict, cookie_path: Path | None, work: Path, subs: bool,
