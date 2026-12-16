@@ -631,8 +631,8 @@ class HostTest(unittest.TestCase):
         inspector.write_text(
             "import base64, json, os, socket, sys, urllib.parse\n"
             "args = sys.argv[1:]\n"
-            "proxy = args[args.index('--proxy') + 1] if '--proxy' in args else None\n"
-            "proxy_env = {k: os.environ.get(k) for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy')}\n"
+            "proxy_env = {k: os.environ.get(k) for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy')}\n"
+            "proxy = proxy_env.get('HTTPS_PROXY')\n"
             "statuses = {}\n"
             "if proxy:\n"
             "    p = urllib.parse.urlsplit(proxy)\n"
@@ -673,16 +673,22 @@ class HostTest(unittest.TestCase):
         proxy_urls = {r["proxy"] for r in records}
         self.assertEqual(len(proxy_urls), 1)
         proxy_url = next(iter(proxy_urls))
+        self.assertIsNotNone(proxy_url)
         parsed = urllib.parse.urlsplit(proxy_url)
         self.assertEqual(parsed.scheme, "http")
         self.assertEqual(parsed.hostname, "127.0.0.1")
         self.assertTrue(parsed.password)
 
         for rec in records:
+            self.assertIn("--ignore-config", rec["args"])
+            self.assertNotIn("--proxy", rec["args"])
+            self.assertFalse(any(parsed.password in arg or proxy_url in arg for arg in rec["args"]))
             self.assertEqual(rec["env"]["HTTP_PROXY"], proxy_url)
             self.assertEqual(rec["env"]["HTTPS_PROXY"], proxy_url)
             self.assertEqual(rec["env"]["http_proxy"], proxy_url)
             self.assertEqual(rec["env"]["https_proxy"], proxy_url)
+            self.assertEqual(rec["env"]["ALL_PROXY"], proxy_url)
+            self.assertEqual(rec["env"]["all_proxy"], proxy_url)
             self.assertEqual(rec["env"]["NO_PROXY"], "")
             self.assertEqual(rec["env"]["no_proxy"], "")
             self.assertTrue(rec["statuses"]["http://127.0.0.1:80/secret"].startswith("HTTP/1.1 403 "))
@@ -732,6 +738,38 @@ class HostTest(unittest.TestCase):
                 c2h_in.close()
                 h2c_in.close()
                 h2c_out.close()
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "requires /proc filesystem")
+    def test_probe_child_proc_cmdline_never_contains_proxy_credentials(self):
+        pidfile = Path(self._tmp.name) / "probe_cmdline.pid"
+        self.env.update({"FAKE_YTDLP_MODE": "hang", "FAKE_YTDLP_PIDFILE": str(pidfile)})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            write_message(proc.stdin, {
+                "id": 1, "type": "probe", "url": "https://93.184.216.34/video",
+                "kind": "site", "headers": {}, "cookies": [],
+            })
+            deadline = time.monotonic() + 5
+            while (not pidfile.exists() or not pidfile.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pidfile.exists(), "probe subprocess did not start")
+            child_pid = int(pidfile.read_text().strip())
+
+            raw_cmdline = Path(f"/proc/{child_pid}/cmdline").read_bytes()
+            argv = [arg.decode("utf-8", errors="replace") for arg in raw_cmdline.split(b"\x00") if arg]
+            self.assertIn("--ignore-config", argv)
+            self.assertNotIn("--proxy", argv)
+            self.assertFalse(any("://" in tok and "@" in tok and "127.0.0.1:" in tok for tok in argv))
+
+            write_message(proc.stdin, {"id": 2, "type": "cancel_probe", "requestId": 1})
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

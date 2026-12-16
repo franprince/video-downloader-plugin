@@ -5,6 +5,7 @@ import threading
 import unittest
 from unittest import mock
 
+from bvd.netguard import clear_dns_cache
 from bvd.thumbnail import MAX_REDIRECTS, MAX_THUMBNAIL_BYTES, fetch_thumbnail
 
 PNG_1X1 = base64.b64decode(
@@ -21,6 +22,10 @@ def _start_server(handler_cls):
 
 
 class FetchThumbnailTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
+
     def _route_public_ip_to_local(self, port_map: dict[tuple[str, int], int]):
         real_create_connection = socket.create_connection
 
