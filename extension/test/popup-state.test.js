@@ -1002,3 +1002,79 @@ test("handleFetchThumbnailRequest uses LRU eviction and retains repeatedly acces
   await handleFetchThumbnailRequest({ helper, popups, port, cache, msg: { type: "fetch_thumbnail", url: hotUrl } });
   assert.equal(helperCalls.length, callsBeforeHit, "hotUrl hit must not re-fetch from helper");
 });
+
+test("handleFetchThumbnailRequest prunes a port that throws on postMessage", async () => {
+  const sampleData = "data:image/png;base64,iVBORw0KGgo=";
+  const helper = {
+    status: { status: "ok" },
+    request: () => Promise.resolve({ ok: true, dataUrl: sampleData }),
+  };
+  const brokenPort = {
+    postMessage() {
+      throw new Error("Disconnected");
+    },
+  };
+  const popups = new Map([[brokenPort, 1]]);
+
+  const result = await handleFetchThumbnailRequest({
+    helper,
+    popups,
+    port: brokenPort,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/thumb.png" },
+  });
+
+  assert.equal(result, sampleData);
+  assert.equal(popups.has(brokenPort), false);
+});
+
+test("handleFetchThumbnailRequest skips postMessage when port is absent from popups", async () => {
+  const sampleData = "data:image/png;base64,iVBORw0KGgo=";
+  let resolveRequest;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const helper = {
+    status: { status: "ok" },
+    request: () => {
+      markStarted();
+      return new Promise((resolve) => {
+        resolveRequest = resolve;
+      });
+    },
+  };
+
+  let called = 0;
+  const port = {
+    postMessage() {
+      called++;
+    },
+  };
+
+  // Absent before request (early-return path).
+  const emptyPopups = new Map();
+  const rejectedResult = await handleFetchThumbnailRequest({
+    helper,
+    popups: emptyPopups,
+    port,
+    msg: { type: "fetch_thumbnail", url: "http://127.0.0.1/internal.png" },
+  });
+  assert.equal(rejectedResult, null);
+  assert.equal(called, 0);
+
+  // Disconnected while fetch is in flight.
+  const popups = new Map([[port, 1]]);
+  const pending = handleFetchThumbnailRequest({
+    helper,
+    popups,
+    port,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/inflight.png" },
+  });
+  await started;
+  popups.delete(port);
+  resolveRequest({ ok: true, dataUrl: sampleData });
+
+  const inflightResult = await pending;
+  assert.equal(inflightResult, sampleData);
+  assert.equal(called, 0);
+});
