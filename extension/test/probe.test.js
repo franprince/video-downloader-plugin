@@ -423,3 +423,146 @@ test("hidden streams added via onStreamFound emit 0 onChange events on site-matc
   assert.equal(tabs.items(1).length, 1);
   for (let i = 0; i < 10; i++) assert.ok(tabs.get(1, `https://cdn.example.com/hidden-${i}.m3u8`));
 });
+
+test("reprobeAll dispatches active-tab items before background-tab items while preserving batched onChange", async () => {
+  const events = [];
+  const started = [];
+  const pending = new Map();
+
+  const tabs = new TabStore();
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      assert.equal(method, "probe");
+      if (onId) onId(started.length + 1);
+      started.push(payload.url);
+      events.push(`probe:${payload.url}`);
+      return new Promise((resolve, reject) => {
+        pending.set(payload.url, { resolve, reject });
+      });
+    },
+  };
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async () => {},
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+  });
+
+  // Tabs 1, 2, 3 are background; Tab 4 is active (added last in TabStore).
+  for (const tabId of [1, 2, 3, 4]) {
+    for (let i = 1; i <= 2; i++) {
+      const url = `https://cdn.example.com/t${tabId}-${i}.m3u8`;
+      tabs.addStream(tabId, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: `T${tabId}-${i}` });
+      tabs.setProbe(tabId, url, { ok: false, error: "Helper disconnected", drm: false });
+    }
+  }
+
+  controller.onTabActivated({ tabId: 4, windowId: 1 });
+  tabs.onChange((tabId) => events.push(`change:${tabId}`));
+
+  const reprobePromise = controller.reprobeAll();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Batched onChange fired once per tab before any probe started.
+  const firstProbeIdx = events.findIndex((e) => e.startsWith("probe:"));
+  assert.ok(firstProbeIdx > 0);
+  assert.deepEqual(events.slice(0, firstProbeIdx), ["change:1", "change:2", "change:3", "change:4"]);
+
+  // Active tab 4's items claimed the first 2 global slots; background tab 1 filled slots 3-4.
+  assert.deepEqual(started, [
+    "https://cdn.example.com/t4-1.m3u8",
+    "https://cdn.example.com/t4-2.m3u8",
+    "https://cdn.example.com/t1-1.m3u8",
+    "https://cdn.example.com/t1-2.m3u8",
+  ]);
+
+  // Drain all remaining probes.
+  while (started.length < 8 || pending.size > 0) {
+    const batch = [...pending.entries()];
+    pending.clear();
+    for (const [, d] of batch) d.resolve({ info: okInfo() });
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  await reprobePromise;
+  assert.equal(started.length, 8);
+});
+
+test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemoved, clear, and manual priority bypass", async () => {
+  const tabs = new TabStore();
+  const started = [];
+  const pending = new Map();
+  const cancelledIds = [];
+  let nextId = 1;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      if (method === "cancel_probe") {
+        cancelledIds.push(...payload.requestIds);
+        return Promise.resolve({});
+      }
+      assert.equal(method, "probe");
+      const id = nextId++;
+      if (onId) onId(id);
+      started.push({ id, url: payload.url, priority: payload.priority });
+      return new Promise((resolve, reject) => {
+        pending.set(payload.url, { resolve, reject });
+      });
+    },
+  };
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    queryTabs: async () => [{ id: 1, windowId: 10, active: true }],
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async () => {},
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+  });
+
+  await controller.syncActiveTabs();
+  assert.equal(controller.isActiveTab(1), true);
+  assert.equal(controller.isActiveTab(3), false);
+
+  // Fill all 4 global slots with tabs 1 and 2, queue tabs 3 and 4.
+  for (const tabId of [1, 2, 3, 4]) {
+    for (let i = 1; i <= 2; i++) {
+      const url = `https://cdn.example.com/s-${tabId}-${i}.m3u8`;
+      const item = tabs.addStream(tabId, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "V" });
+      controller.probe(tabId, item);
+    }
+  }
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(started.length, 4);
+
+  // Manual priority reprobe on queued tab 4 bypasses the global cap and sends priority: true.
+  const prioItem = tabs.get(4, "https://cdn.example.com/s-4-1.m3u8");
+  controller.probe(4, prioItem, { priority: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(started.length, 5);
+  assert.equal(started[4].url, "https://cdn.example.com/s-4-1.m3u8");
+  assert.equal(started[4].priority, true);
+
+  // Focus switches to tab 3 in window 10: tab 3 is promoted, tab 1 is demoted.
+  controller.onTabActivated({ tabId: 3, windowId: 10 });
+  assert.equal(controller.isActiveTab(3), true);
+  assert.equal(controller.isActiveTab(1), false);
+
+  // Removing tab 1 cancels its 2 active probes and drains tab 3 ahead of tab 4's remaining item.
+  controller.onTabRemoved(1);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(cancelledIds, [1, 2]);
+  assert.equal(started[5].url, "https://cdn.example.com/s-3-1.m3u8");
+  assert.equal(started[5].priority, false);
+
+  // clear() drops remaining queued probes on disconnect and preserves active tab 3.
+  controller.clear();
+  assert.equal(controller.isActiveTab(3), true);
+});

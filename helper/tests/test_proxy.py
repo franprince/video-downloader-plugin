@@ -481,7 +481,9 @@ class SSRFGuardProxyTest(unittest.TestCase):
             fail_once = [True]
 
             def flaky_start(thread_self):
-                if fail_once[0]:
+                # Only fail the proxy's own request thread: other threads (left over from
+                # earlier tests) may start while this patch is active.
+                if fail_once[0] and getattr(thread_self, "_target", None) == proxy._server.process_request_thread:
                     fail_once[0] = False
                     raise RuntimeError("simulated thread exhaustion")
                 return real_start(thread_self)
