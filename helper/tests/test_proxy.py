@@ -12,9 +12,6 @@ from unittest import mock
 from bvd import netguard, proxy as proxy_mod
 from bvd.proxy import (
     SSRFGuardProxy,
-    _connect_pinned,
-    _order_connect_candidates,
-    clear_failed_addr_cache,
     proxy_env,
     redact_proxy_credentials,
 )
@@ -43,9 +40,9 @@ def _raw_proxy_request(host: str, port: int, request_bytes: bytes) -> bytes:
 class SSRFGuardProxyTest(unittest.TestCase):
     def setUp(self):
         netguard.clear_dns_cache()
-        clear_failed_addr_cache()
+        netguard.clear_failed_addr_cache()
         self.addCleanup(netguard.clear_dns_cache)
-        self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(netguard.clear_failed_addr_cache)
         self.proxy = SSRFGuardProxy()
         self.addCleanup(self.proxy.close)
 
@@ -63,7 +60,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
 
     def test_requires_proxy_authorization_for_http_and_connect(self):
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")), \
-             mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("unexpected connect")):
+             mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("unexpected connect")):
             for req in (
                 b"GET http://example.com/video.m3u8 HTTP/1.1\r\nHost: example.com\r\n\r\n",
                 b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
@@ -93,7 +90,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             "file:///etc/passwd",
             "ftp://example.com/video.mp4",
         )
-        with mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("must not connect")):
+        with mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("must not connect")):
             for url in targets:
                 with self.subTest(url=url):
                     req = f"GET {url} HTTP/1.1\r\nHost: target\r\nProxy-Authorization: {auth}\r\n\r\n".encode("ascii")
@@ -116,7 +113,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             "[fc00::1]:443",
             "[fe80::1]:443",
         )
-        with mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("must not connect")):
+        with mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("must not connect")):
             for authority in authorities:
                 with self.subTest(authority=authority):
                     req = (
@@ -134,7 +131,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
         ]
         with mock.patch("bvd.netguard.socket.getaddrinfo", return_value=mixed), \
-             mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("must not connect")):
+             mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("must not connect")):
             http_req = (
                 f"GET http://rebind.example/stream.m3u8 HTTP/1.1\r\n"
                 f"Host: rebind.example\r\n"
@@ -805,9 +802,9 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
 
     def setUp(self):
         netguard.clear_dns_cache()
-        clear_failed_addr_cache()
+        netguard.clear_failed_addr_cache()
         self.addCleanup(netguard.clear_dns_cache)
-        self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(netguard.clear_failed_addr_cache)
         self.proxy = SSRFGuardProxy()
         self.addCleanup(self.proxy.close)
         self.auth = _auth_header(self.proxy.url)
@@ -1266,13 +1263,13 @@ class NetguardDnsCacheTest(unittest.TestCase):
 
 class ConnectPinnedRacingTest(unittest.TestCase):
     def setUp(self):
-        clear_failed_addr_cache()
-        self.addCleanup(clear_failed_addr_cache)
+        netguard.clear_failed_addr_cache()
+        self.addCleanup(netguard.clear_failed_addr_cache)
 
     def test_interleaves_ipv6_and_ipv4_and_demotes_recently_failed(self):
         addrs = ("93.184.216.34", "93.184.216.35", "2606:2800:220:1::1", "2606:2800:220:1::2")
         self.assertEqual(
-            _order_connect_candidates(addrs, 443),
+            netguard._order_connect_candidates(addrs, 443),
             ["2606:2800:220:1::1", "93.184.216.34", "2606:2800:220:1::2", "93.184.216.35"],
         )
 
@@ -1291,10 +1288,10 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 return good_sock
             raise AssertionError(f"unexpected address {address}")
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             started = time.monotonic()
-            sock = _connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
+            sock = netguard.connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
 
         self.assertIs(sock, good_sock)
@@ -1322,16 +1319,16 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 raise TimeoutError("blackhole")
             return mock.MagicMock(spec=socket.socket)
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             # First request hits dead IP first, then falls back after stagger delay.
-            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            netguard.connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
             self.assertEqual(attempts, [("198.51.100.10", 443), ("198.51.100.11", 443)])
 
             # Second request tries the healthy IP immediately without stalling on the dead IP.
             attempts.clear()
             started = time.monotonic()
-            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            netguard.connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
 
         self.assertLess(elapsed, 0.05)
@@ -1345,19 +1342,19 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 raise ConnectionRefusedError("refused")
             return good_sock
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 1.0), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=refuse_first):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 1.0), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=refuse_first):
             started = time.monotonic()
-            sock = _connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
+            sock = netguard.connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
 
         self.assertIs(sock, good_sock)
         self.assertLess(elapsed, 0.2)
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.05), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.05), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
             with self.assertRaises(ConnectionRefusedError):
-                _connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
+                netguard.connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
 
 
 if __name__ == "__main__":

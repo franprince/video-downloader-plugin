@@ -180,7 +180,7 @@ def validate_public_url(
         inflight.event.set()
 
 
-def _abort_socket(sock: socket.socket) -> None:
+def abort_socket(sock: socket.socket) -> None:
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
@@ -253,7 +253,7 @@ def _apply_tcp_nodelay(sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError as e:
         if e.errno != errno.ENOPROTOOPT:
-            _abort_socket(sock)
+            abort_socket(sock)
             raise
 
 
@@ -349,7 +349,7 @@ def connect_pinned_with_addr(
                 done_cond.notify_all()
 
         if should_close and sock is not None:
-            _abort_socket(sock)
+            abort_socket(sock)
         elif won:
             _clear_connect_failure(addr, port)
         elif err is not None and not _is_cancelled():
@@ -420,7 +420,7 @@ def connect_pinned_with_addr(
 
     if was_cancelled:
         if result_sock is not None:
-            _abort_socket(result_sock)
+            abort_socket(result_sock)
         raise ConnectCancelled("connect cancelled")
 
     if result_sock is not None:
