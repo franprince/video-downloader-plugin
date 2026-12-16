@@ -961,3 +961,40 @@ test("handleFetchThumbnailRequest validates URL, checks helper status, caches, a
   assert.deepEqual(received, [{ type: "thumbnail", url: "https://cdn.example.com/offline.png", dataUrl: null }]);
   assert.equal(cache.has("https://cdn.example.com/offline.png"), false);
 });
+
+test("handleFetchThumbnailRequest uses LRU eviction and retains repeatedly accessed URLs across 64 newer URLs", async () => {
+  const sampleData = "data:image/png;base64,iVBORw0KGgo=";
+  const cache = new Map();
+  const helperCalls = [];
+  const helper = {
+    status: { status: "ok" },
+    request(type, fields) {
+      helperCalls.push(fields.url);
+      return Promise.resolve({ ok: true, dataUrl: sampleData });
+    },
+  };
+  const port = { postMessage: () => {} };
+  const popups = new Map([[port, 1]]);
+  const hotUrl = "https://cdn.example.com/hot.png";
+
+  await handleFetchThumbnailRequest({ helper, popups, port, cache, msg: { type: "fetch_thumbnail", url: hotUrl } });
+
+  // Add 64 newer URLs while repeatedly accessing hotUrl; LRU retains hotUrl and evicts untouched older entries.
+  for (let i = 1; i <= 64; i++) {
+    await handleFetchThumbnailRequest({
+      helper, popups, port, cache,
+      msg: { type: "fetch_thumbnail", url: `https://cdn.example.com/new-${i}.png` },
+    });
+    if (i % 16 === 0) {
+      await handleFetchThumbnailRequest({ helper, popups, port, cache, msg: { type: "fetch_thumbnail", url: hotUrl } });
+    }
+  }
+
+  assert.equal(cache.size, 64);
+  assert.equal(cache.has(hotUrl), true, "frequently accessed URL must remain in LRU cache");
+  assert.equal(cache.has("https://cdn.example.com/new-1.png"), false, "oldest untouched URL must be evicted");
+
+  const callsBeforeHit = helperCalls.length;
+  await handleFetchThumbnailRequest({ helper, popups, port, cache, msg: { type: "fetch_thumbnail", url: hotUrl } });
+  assert.equal(helperCalls.length, callsBeforeHit, "hotUrl hit must not re-fetch from helper");
+});
