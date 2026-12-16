@@ -1376,31 +1376,6 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
 });
 
-test("downloading to merging keeps focus on Cancel button and updates #live-polite", async () => {
-  const { doc, list, livePolite, emitState } = await mountPopup();
-
-  emitState({
-    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "downloading", percent: 85 })],
-  });
-  const downloadingCard = list.children[1];
-  const cancelBefore = downloadingCard.querySelector("button.danger");
-  assert.ok(cancelBefore?.id);
-  cancelBefore.focus();
-  assert.equal(doc.activeElement, cancelBefore);
-
-  emitState({
-    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "merging", percent: 100 })],
-  });
-  const mergingCard = list.children[1];
-  assert.notEqual(mergingCard, downloadingCard);
-  const cancelAfter = mergingCard.querySelector("button.danger");
-  assert.ok(cancelAfter);
-  assert.notEqual(cancelAfter, cancelBefore);
-  assert.equal(cancelAfter.id, cancelBefore.id);
-  assert.equal(doc.activeElement, cancelAfter);
-  assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
-});
-
 test("helper connecting, missing, deps, and recovery disable/re-enable helper-dependent actions while keeping local controls active", async () => {
   const { list, sent, copyCommand, reconnect, livePolite, liveAssertive, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
@@ -1574,4 +1549,29 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
   assert.equal(list.children[1].querySelector(".menu").hidden, true);
   const dismissBtn = list.children[3].querySelector("button.dismiss");
   assert.equal(doc.activeElement, dismissBtn);
+});
+
+test("downloading to merging keeps focus on Cancel button and updates #live-polite", async () => {
+  const { doc, list, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "downloading", percent: 85 })],
+  });
+  const downloadingCard = list.children[1];
+  const cancelBefore = downloadingCard.querySelector("button.danger");
+  assert.ok(cancelBefore?.id);
+  cancelBefore.focus();
+  assert.equal(doc.activeElement, cancelBefore);
+
+  emitState({
+    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "merging", percent: 100 })],
+  });
+  const mergingCard = list.children[1];
+  assert.notEqual(mergingCard, downloadingCard);
+  const cancelAfter = mergingCard.querySelector("button.danger");
+  assert.ok(cancelAfter);
+  assert.notEqual(cancelAfter, cancelBefore);
+  assert.equal(cancelAfter.id, cancelBefore.id);
+  assert.equal(doc.activeElement, cancelAfter);
+  assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
 });
