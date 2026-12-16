@@ -193,6 +193,9 @@ function createFakeDom() {
     }
 
     focus() {
+      for (let cur = this; cur; cur = cur.parentNode) {
+        if (cur.hidden) return;
+      }
       this.doc.activeElement = this;
     }
 
@@ -814,7 +817,7 @@ test("multi-quality re-render preserves open menu state and id, while non-menu t
 });
 
 test("restoreFocusAfterRender restores focus on rebuild, item-to-download transition, nearby card, and empty list", async () => {
-  const { doc, list, emitState } = await mountPopup();
+  const { doc, list, empty, emitState } = await mountPopup();
 
   // 1. Same-key rebuild focuses primary control of replacement card.
   emitState({ items: [makeItem("a"), makeItem("b")] });
@@ -840,9 +843,9 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   const downloadBtnB = getCards(list)[0].querySelector("button.primary");
   assert.equal(doc.activeElement, downloadBtnB);
 
-  // 4. Removing all cards falls back to focusing the list container.
+  // 4. Removing all cards falls back to focusing the visible empty container.
   emitState({ downloads: [], items: [] });
-  assert.equal(doc.activeElement, list);
+  assert.equal(doc.activeElement, empty);
 });
 
 test("progress delta messages patch bar, fill, pct, and speed in place with zero DOM rebuilds", async () => {
@@ -941,7 +944,7 @@ test("progress delta messages ignore pre-state ticks, unknown IDs, and non-downl
 });
 
 test("renders labeled section regions with dedicated card lists, Clear finished action, and restores focus after clearing", async () => {
-  const { doc, list, sent, emitState } = await mountPopup();
+  const { doc, list, empty, sent, emitState } = await mountPopup();
 
   const activeDl = makeDownload("d-active", { state: "downloading", percent: 50 });
   const tabItem = makeItem("tab-1");
@@ -1012,13 +1015,14 @@ test("renders labeled section regions with dedicated card lists, Clear finished 
   const tabDownloadBtn = getCards(list)[1].querySelector("button.primary");
   assert.equal(doc.activeElement, tabDownloadBtn);
 
-  // Clearing Recent downloads when it is the only section moves focus to #list.
+  // Clearing Recent downloads when it is the only section hides #list, so focus moves to #empty.
   emitState({ downloads: [doneDl], items: [] });
   const onlyClearBtn = getSections(list)[0].querySelector(".section-action");
   onlyClearBtn.focus();
   onlyClearBtn.click();
   emitState({ downloads: [], items: [] });
-  assert.equal(doc.activeElement, list);
+  assert.equal(list.hidden, true);
+  assert.equal(doc.activeElement, empty);
 });
 
 test("banner handles missing, deps, and connecting statuses exclusively without showing empty state", async () => {
@@ -1600,7 +1604,7 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
 });
 
 test("helper disconnect closes open quality menu, disables Download and caret, and restores focus cleanly", async () => {
-  const { doc, list, emitState } = await mountPopup();
+  const { doc, list, copyCommand, emitState } = await mountPopup();
   const item = makeItem("multi-1");
 
   // 1. Only a tab item is present: open quality menu and focus a menuitem.
@@ -1613,7 +1617,7 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
   firstMenuItem.focus();
   assert.equal(doc.activeElement, firstMenuItem);
 
-  // Helper disconnects -> menu closes, Download and caret disable, focus falls back to #list.
+  // Helper disconnects -> menu closes, Download and caret disable, focus falls back to the first visible banner control.
   emitState({
     helper: { status: "missing", message: "Helper disconnected.", fix: "./install.sh" },
     items: [item],
@@ -1626,7 +1630,7 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
   assert.equal(disabledCaret.getAttribute("disabled"), "");
   assert.equal(closedMenu.hidden, true);
   assert.equal(disabledCaret.getAttribute("aria-expanded"), "false");
-  assert.equal(doc.activeElement, list);
+  assert.equal(doc.activeElement, copyCommand);
 
   // Clicking disabled caret does not re-open menu.
   disabledCaret.click();
@@ -1673,6 +1677,126 @@ test("downloading to merging keeps focus on Cancel button and updates #live-poli
   assert.equal(cancelAfter.id, cancelBefore.id);
   assert.equal(doc.activeElement, cancelAfter);
   assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
+});
+
+test("downloading to merging transition retains focus on Cancel button and fires live announcements", async () => {
+  const { doc, list, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("d1", { title: "Ocean Documentary", state: "downloading", percent: 80 })],
+  });
+  const cancelBefore = getCards(list)[0].querySelector("button.danger");
+  cancelBefore.focus();
+  assert.equal(doc.activeElement, cancelBefore);
+
+  // NodeList mock ensures restoreFocusAfterRender does not call Array.prototype.find on querySelectorAll().
+  emitState({
+    downloads: [makeDownload("d1", { title: "Ocean Documentary", state: "merging" })],
+  });
+  const cancelAfter = getCards(list)[0].querySelector("button.danger");
+  assert.notEqual(cancelAfter, cancelBefore);
+  assert.equal(doc.activeElement, cancelAfter);
+
+  // Subsequent completion still diffs against updated prevState and announces politely.
+  emitState({
+    downloads: [makeDownload("d1", { title: "Ocean Documentary", state: "done", path: "/tmp/ocean.mp4" })],
+  });
+  const showBtn = getCards(list)[0].querySelector("button.reveal");
+  assert.equal(doc.activeElement, showBtn);
+  assert.match(livePolite.textContent, /Ocean Documentary/);
+});
+
+test("clearFinished moving list to empty state focuses #empty instead of hidden #list", async () => {
+  const { doc, list, empty, sent, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" })],
+  });
+  assert.equal(empty.getAttribute("tabindex"), "-1");
+  const clearBtn = list.children[0].querySelector(".section-action");
+  assert.ok(clearBtn);
+  clearBtn.focus();
+  clearBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "clearFinished" });
+
+  emitState({ downloads: [], items: [] });
+  assert.equal(list.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(doc.activeElement, empty);
+});
+
+test("banner focus stays on visible button, moves to #banner during connecting, and relocates when banner hides", async () => {
+  const { doc, list, empty, banner, reconnect, copyCommand, emitState } = await mountPopup();
+  assert.equal(banner.getAttribute("tabindex"), "-1");
+
+  // 1. Focus on #reconnect stays on #reconnect when banner remains visible with actions.
+  emitState({
+    helper: { status: "missing", message: "Helper missing", fix: "./install.sh" },
+  });
+  reconnect.focus();
+  assert.equal(doc.activeElement, reconnect);
+
+  emitState({
+    helper: { status: "deps", message: "Missing: yt-dlp", fix: "sudo dnf install yt-dlp" },
+  });
+  assert.equal(doc.activeElement, reconnect);
+
+  // 2. Transition to connecting hides .banner-actions -> focus moves to #banner.
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+  });
+  assert.equal(banner.hidden, false);
+  assert.equal(doc.activeElement, banner);
+
+  // 3. Banner hides with cards present -> focus moves to first focusable card button.
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [makeItem("v1")],
+  });
+  assert.equal(banner.hidden, true);
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.primary"));
+
+  // 4. Banner hides with no cards -> focus moves from banner button to #empty.
+  emitState({
+    helper: { status: "missing", message: "Helper missing", fix: "./install.sh" },
+    items: [],
+  });
+  copyCommand.focus();
+  assert.equal(doc.activeElement, copyCommand);
+
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [],
+  });
+  assert.equal(banner.hidden, true);
+  assert.equal(list.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(doc.activeElement, empty);
+});
+
+test("non-empty list with only non-focusable cards falls back to visible #list and background updates do not steal external focus", async () => {
+  const { doc, list, empty, emitState } = await mountPopup();
+
+  // Focus a card button, then replace list with a single DRM card (list stays visible, no buttons).
+  emitState({ items: [makeItem("ready-1")] });
+  const downloadBtn = getCards(list)[0].querySelector("button.primary");
+  downloadBtn.focus();
+  assert.equal(doc.activeElement, downloadBtn);
+
+  emitState({
+    items: [makeItem("drm-1", { info: { duration: 95, live: false, drm: true, heights: [1080] } })],
+  });
+  assert.equal(list.hidden, false);
+  assert.equal(empty.hidden, true);
+  assert.equal(doc.activeElement, list);
+
+  // External focus outside #list and #banner is preserved across background state updates.
+  const externalNode = doc.createElement("button");
+  externalNode.focus();
+  assert.equal(doc.activeElement, externalNode);
+
+  emitState({ items: [makeItem("ready-2")] });
+  assert.equal(doc.activeElement, externalNode);
 });
 
 test("download cards render inline resolution tags beside source tags across all states and rebuild when height changes", async () => {

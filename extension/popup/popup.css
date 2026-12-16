@@ -80,6 +80,8 @@ main {
   gap: 8px;
 }
 .card-list[hidden] { display: none; }
+#empty:focus-visible,
+#banner:focus-visible,
 #list:focus-visible {
   outline: 2px solid #ffffff;
   outline-offset: 2px;

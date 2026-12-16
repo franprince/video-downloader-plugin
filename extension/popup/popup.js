@@ -22,6 +22,8 @@ const liveAnnouncer = createLiveAnnouncer({
   assertiveEl: document.getElementById("live-assertive"),
 });
 list.setAttribute("tabindex", "-1");
+empty.setAttribute("tabindex", "-1");
+banner.setAttribute("tabindex", "-1");
 
 let port;
 let tabId;
@@ -586,11 +588,20 @@ function allCardElements() {
   return Array.from(list.querySelectorAll("li.card"));
 }
 
-function isFocusableButton(btn) {
-  if (!btn || btn.hidden || btn.getAttribute("disabled") !== null) return false;
-  for (let node = btn.parentNode; node && node !== list; node = node.parentNode) {
-    if (node.hidden) return false;
+function isElementVisible(node) {
+  for (let cur = node; cur && cur !== document; cur = cur.parentNode) {
+    if (cur.hidden) return false;
   }
+  return Boolean(node);
+}
+
+function isFocusableButton(btn) {
+  return Boolean(btn && isElementVisible(btn) && btn.getAttribute("disabled") === null);
+}
+
+function focusIfVisible(node) {
+  if (!isElementVisible(node)) return false;
+  node.focus();
   return true;
 }
 
@@ -603,9 +614,18 @@ function findPrimaryControl(cardEl) {
   return candidates.find(isFocusableButton) || null;
 }
 
+function findFirstFocusableBannerControl() {
+  if (!isElementVisible(banner)) return null;
+  return Array.from(banner.querySelectorAll("button")).find(isFocusableButton) || null;
+}
+
 function captureFocusContext() {
   const active = document.activeElement;
-  if (!active || active === list || !list.contains(active)) return null;
+  if (!active) return null;
+  if (banner.contains(active)) {
+    return { region: "banner", active, activeId: active.id || null };
+  }
+  if (active === list || !list.contains(active)) return null;
   let cardIndex = 0;
   for (const sectionEl of list.children) {
     const cardList = sectionEl.querySelector("ul.card-list");
@@ -620,6 +640,7 @@ function captureFocusContext() {
           for (const [key, entry] of rendered) {
             if (entry.element === cardEl) {
               return {
+                region: "list",
                 active,
                 activeId: active.id || null,
                 key,
@@ -628,12 +649,12 @@ function captureFocusContext() {
               };
             }
           }
-          return { active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
+          return { region: "list", active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
         }
         cardIndex++;
       }
     }
-    return { active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
+    return { region: "list", active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
   }
   return null;
 }
@@ -645,13 +666,40 @@ function focusCard(cardEl) {
   return true;
 }
 
+function focusFirstCard() {
+  if (!isElementVisible(list)) return false;
+  for (const cardEl of allCardElements()) {
+    if (focusCard(cardEl)) return true;
+  }
+  return false;
+}
+
 function focusRenderedKey(key) {
   return Boolean(key && focusCard(rendered.get(key)?.element));
 }
 
 function restoreFocusAfterRender(focusCtx, views) {
   if (!focusCtx) return;
-  if (list.contains(focusCtx.active) && document.activeElement === focusCtx.active) return;
+
+  if (focusCtx.region === "banner") {
+    if (
+      banner.contains(focusCtx.active) &&
+      isElementVisible(focusCtx.active) &&
+      (focusCtx.active === banner || isFocusableButton(focusCtx.active))
+    ) {
+      if (document.activeElement !== focusCtx.active) focusCtx.active.focus();
+      return;
+    }
+    if (focusIfVisible(banner)) return;
+    if (focusFirstCard()) return;
+    if (focusIfVisible(empty)) return;
+    focusIfVisible(list);
+    return;
+  }
+
+  if (list.contains(focusCtx.active) && document.activeElement === focusCtx.active && isElementVisible(focusCtx.active)) {
+    return;
+  }
 
   if (focusCtx.activeId && focusCtx.key) {
     const cardEl = rendered.get(focusCtx.key)?.element;
@@ -682,7 +730,14 @@ function restoreFocusAfterRender(focusCtx, views) {
     }
   }
 
-  list.focus();
+  const bannerControl = findFirstFocusableBannerControl();
+  if (bannerControl) {
+    bannerControl.focus();
+    return;
+  }
+  if (focusIfVisible(banner)) return;
+  if (focusIfVisible(empty)) return;
+  focusIfVisible(list);
 }
 
 // --------------------------------------------------------------- render
@@ -750,8 +805,8 @@ function syncAllErrorOverflows() {
 }
 
 function render(state) {
-  const bannerVisible = renderBanner(state.helper);
   const focusCtx = captureFocusContext();
+  const bannerVisible = renderBanner(state.helper);
   const helperReady = state.helper?.status === "ok";
   const helperDisabledTitle = helperReady
     ? null
