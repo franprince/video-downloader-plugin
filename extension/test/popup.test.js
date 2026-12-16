@@ -71,7 +71,7 @@ test("progress ticks patch in place and keep card, img, and cancel button refere
   const speed = cardBefore.querySelector(".speed");
 
   assert.equal(bar.getAttribute("aria-valuenow"), "12");
-  assert.equal(fill.getAttribute("style"), "width: 12.4%");
+  assert.equal(fill.getAttribute("style"), "transform: scaleX(0.124)");
   assert.equal(pct.textContent, "12%");
   assert.equal(speed.textContent, "1.5 MB/s");
 
@@ -83,7 +83,7 @@ test("progress ticks patch in place and keep card, img, and cancel button refere
   assert.equal(cardBefore.querySelector("img"), imgBefore);
   assert.equal(cardBefore.querySelector("button.danger"), cancelBefore);
   assert.equal(bar.getAttribute("aria-valuenow"), "47");
-  assert.equal(fill.getAttribute("style"), "width: 47.9%");
+  assert.equal(fill.getAttribute("style"), "transform: scaleX(0.479)");
   assert.equal(pct.textContent, "47%");
   assert.equal(speed.textContent, "3.2 MB/s");
 
@@ -329,7 +329,7 @@ test("downloading and merging progress bars expose ARIA role, scoped label, boun
   assert.equal(downloadingBar.getAttribute("aria-valuenow"), "42");
   assert.equal(downloadingBar.getAttribute("aria-valuetext"), null);
   assert.equal(downloadingFill.getAttribute("aria-hidden"), "true");
-  assert.equal(downloadingFill.getAttribute("style"), "width: 42.8%");
+  assert.equal(downloadingFill.getAttribute("style"), "transform: scaleX(0.428)");
   assert.equal(downloadingPct.textContent, "42%");
 
   const mergingBar = cards[1].querySelector(".bar");
@@ -367,10 +367,10 @@ test("downloading progress bar clamps out-of-bounds and non-finite percentages o
     assert.equal(pct.textContent, `${expectedVal}%`);
   };
 
-  checkBar(0, 0, "width: 0%");
-  checkBar(1, 100, "width: 100%");
-  checkBar(2, 0, "width: 0%");
-  checkBar(3, 0, "width: 0%");
+  checkBar(0, 0, "transform: scaleX(0)");
+  checkBar(1, 100, "transform: scaleX(1)");
+  checkBar(2, 0, "transform: scaleX(0)");
+  checkBar(3, 0, "transform: scaleX(0)");
 
   // Patch existing rows with out-of-bounds and non-finite values.
   emitState({
@@ -382,10 +382,10 @@ test("downloading progress bar clamps out-of-bounds and non-finite percentages o
     ],
   });
 
-  checkBar(0, 100, "width: 100%");
-  checkBar(1, 0, "width: 0%");
-  checkBar(2, 55, "width: 55.4%");
-  checkBar(3, 0, "width: 0%");
+  checkBar(0, 100, "transform: scaleX(1)");
+  checkBar(1, 0, "transform: scaleX(0)");
+  checkBar(2, 55, `transform: scaleX(${55.4 / 100})`);
+  checkBar(3, 0, "transform: scaleX(0)");
 });
 
 test("progress bar aria-label falls back to request URL or generic label when title is missing", async () => {
@@ -640,7 +640,7 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
   assert.equal(card1.querySelector("img"), img1);
   assert.equal(card1.querySelector("button.danger"), cancel1);
   assert.equal(bar1.getAttribute("aria-valuenow"), "67");
-  assert.equal(fill1.getAttribute("style"), "width: 67.8%");
+  assert.equal(fill1.getAttribute("style"), `transform: scaleX(${67.8 / 100})`);
   assert.equal(pct1.textContent, "67%");
   assert.equal(speed1.textContent, "3.4 MB/s");
   assert.equal(bar2.writeCounts.setAttribute, bar2WritesBefore);
@@ -659,7 +659,7 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
   // Clamping and null speed work identically to state patches.
   emitProgress({ downloadId: "d1", percent: 150, speed: null });
   assert.equal(bar1.getAttribute("aria-valuenow"), "100");
-  assert.equal(fill1.getAttribute("style"), "width: 100%");
+  assert.equal(fill1.getAttribute("style"), "transform: scaleX(1)");
   assert.equal(pct1.textContent, "100%");
   assert.equal(speed1.textContent, "");
 

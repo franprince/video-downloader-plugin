@@ -359,7 +359,7 @@ function progressBar({ label, percent, indeterminate = false }) {
   }
   const fillPercent = clampPercent(percent);
   const pctValue = Math.floor(fillPercent);
-  const fill = el("div", { className: "fill", "aria-hidden": "true", style: `width: ${fillPercent}%` });
+  const fill = el("div", { className: "fill", "aria-hidden": "true", style: `transform: scaleX(${fillPercent / 100})` });
   const pct = el("span", { className: "pct" }, `${pctValue}%`);
   const bar = el("div", {
     className: "bar",
@@ -582,7 +582,7 @@ function patchDownloadProgress(entry, percent, speed) {
   if (entry.lastPercent !== fillPercent) {
     const pctValue = Math.floor(fillPercent);
     refs.bar.setAttribute("aria-valuenow", String(pctValue));
-    refs.fill.setAttribute("style", `width: ${fillPercent}%`);
+    refs.fill.setAttribute("style", `transform: scaleX(${fillPercent / 100})`);
     refs.pct.textContent = `${pctValue}%`;
     entry.lastPercent = fillPercent;
   }
