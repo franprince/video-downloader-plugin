@@ -701,6 +701,44 @@ class HostTest(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", parsed.port), timeout=1)
 
+    def test_fetch_thumbnail_blocks_loopback_and_returns_data_url(self):
+        # Subprocess round-trip: loopback URL is rejected before connecting.
+        frames = self.converse([
+            {"id": 1, "type": "fetch_thumbnail", "url": "http://127.0.0.1:8080/internal-canary"},
+            {"id": 2, "type": "fetch_thumbnail", "url": "http://[::7f00:1]/canary.png"},
+            {"id": 3, "type": "fetch_thumbnail", "url": "file:///etc/passwd"},
+        ])
+        for req_id in (1, 2, 3):
+            reply = self.reply(frames, req_id)
+            self.assertFalse(reply["ok"], f"expected ok=False for id={req_id}, got {reply}")
+            self.assertTrue(reply.get("error"))
+
+        # In-process Host test: valid fetch_thumbnail returns dataUrl and is not blocked by slow probes.
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        sample_data_url = "data:image/png;base64,iVBORw0KGgo="
+        with mock.patch("bvd.host.fetch_thumbnail", return_value=sample_data_url) as mock_fetch:
+            host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+            thread = threading.Thread(target=host.run, daemon=True)
+            thread.start()
+            try:
+                write_message(c2h_out, {"id": 10, "type": "fetch_thumbnail", "url": "https://cdn.example/thumb.png"})
+                reply = read_message(h2c_in)
+                self.assertEqual(reply, {"id": 10, "ok": True, "dataUrl": sample_data_url})
+                mock_fetch.assert_called_once_with("https://cdn.example/thumb.png")
+            finally:
+                c2h_out.close()
+                thread.join(timeout=10)
+                c2h_in.close()
+                h2c_in.close()
+                h2c_out.close()
+
     @unittest.skipUnless(Path("/proc").is_dir(), "requires /proc filesystem")
     def test_probe_child_proc_cmdline_never_contains_proxy_credentials(self):
         pidfile = Path(self._tmp.name) / "probe_cmdline.pid"
