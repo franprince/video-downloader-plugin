@@ -263,6 +263,52 @@ def _is_timeout_error(exc: Exception, deadline: float) -> bool:
     return time.monotonic() >= deadline
 
 
+def _check_probe_budget(deadline: float, cancel_event: threading.Event | None) -> float:
+    if cancel_event is not None and cancel_event.is_set():
+        raise FetchCancelled("HLS fetch cancelled")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HLS probe timed out")
+    return remaining
+
+
+def _fetch_probe_playlist(
+    url: str,
+    headers: dict,
+    cookie_path: Path | None,
+    *,
+    deadline: float,
+    pinned_addrs: tuple[str, ...] | None,
+    cancel_event: threading.Event | None,
+    allow_unresolvable: bool,
+    label: str,
+) -> tuple[str, str] | None:
+    remaining = _check_probe_budget(deadline, cancel_event)
+    try:
+        return fetch_text_with_url(
+            url,
+            headers,
+            cookie_path,
+            timeout=remaining,
+            pinned_addrs=pinned_addrs,
+            cancel_event=cancel_event,
+        )
+    except UnresolvableHostError as e:
+        if not allow_unresolvable:
+            raise
+        log.debug("in-process HLS %s host unresolvable for %s: %s", label, url, e)
+        return None
+    except (FetchCancelled, ValueError):
+        raise
+    except Exception as e:
+        if cancel_event is not None and cancel_event.is_set():
+            raise FetchCancelled("HLS fetch cancelled") from e
+        if _is_timeout_error(e, deadline):
+            raise TimeoutError("HLS probe timed out") from e
+        log.debug("in-process HLS %s fetch failed for %s: %s", label, url, e)
+        return None
+
+
 def probe_hls(
     url: str,
     headers: dict,
@@ -274,35 +320,21 @@ def probe_hls(
     same_site: Callable[[str, str], bool] | None = None,
 ) -> dict | None:
     """Probe an HLS stream URL in process, returning None to trigger yt-dlp fallback."""
-    if cancel_event is not None and cancel_event.is_set():
-        raise FetchCancelled("HLS fetch cancelled")
     deadline = time.monotonic() + timeout
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("HLS probe timed out")
-
-    try:
-        text, final_url = fetch_text_with_url(
-            url,
-            headers,
-            cookie_path,
-            timeout=remaining,
-            pinned_addrs=pinned_addrs,
-            cancel_event=cancel_event,
-        )
-    except (FetchCancelled, ValueError):
-        raise
-    except Exception as e:
-        if cancel_event is not None and cancel_event.is_set():
-            raise FetchCancelled("HLS fetch cancelled") from e
-        if _is_timeout_error(e, deadline):
-            raise TimeoutError("HLS probe timed out") from e
-        log.debug("in-process HLS probe fetch failed for %s: %s", url, e)
+    fetched = _fetch_probe_playlist(
+        url,
+        headers,
+        cookie_path,
+        deadline=deadline,
+        pinned_addrs=pinned_addrs,
+        cancel_event=cancel_event,
+        allow_unresolvable=False,
+        label="probe",
+    )
+    if fetched is None or not _is_m3u8(fetched[0]):
         return None
 
-    if not _is_m3u8(text):
-        return None
-
+    text, final_url = fetched
     initial = hls_summary(text)
     if not initial["master"]:
         return {
@@ -318,12 +350,7 @@ def probe_hls(
     if not best_url:
         return None
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise FetchCancelled("HLS fetch cancelled")
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("HLS probe timed out")
-
+    _check_probe_budget(deadline, cancel_event)
     try:
         variant_addrs = (
             pinned_addrs if (pinned_addrs is not None and best_url == url) else validate_public_url(best_url)
@@ -339,39 +366,24 @@ def probe_hls(
         else None
     )
 
-    try:
-        variant_text, _ = fetch_text_with_url(
-            best_url,
-            headers,
-            variant_cookies,
-            timeout=remaining,
-            pinned_addrs=variant_addrs,
-            cancel_event=cancel_event,
-        )
-    except UnresolvableHostError as e:
-        log.debug("in-process HLS variant host unresolvable for %s: %s", best_url, e)
-        return None
-    except (FetchCancelled, ValueError):
-        raise
-    except Exception as e:
-        if cancel_event is not None and cancel_event.is_set():
-            raise FetchCancelled("HLS fetch cancelled") from e
-        if _is_timeout_error(e, deadline):
-            raise TimeoutError("HLS probe timed out") from e
-        log.debug("in-process HLS variant fetch failed for %s: %s", best_url, e)
-        return None
-
-    if not _is_m3u8(variant_text):
-        return None
-
-    variant = hls_summary(variant_text)
-    if variant["master"]:
-        return None
-
-    return {
-        "live": variant["live"],
-        "duration": variant["duration"],
-        "drm": master["drm"] or variant["drm"],
-        "heights": master["heights"],
-        "childUrls": master["childUrls"],
-    }
+    variant_fetched = _fetch_probe_playlist(
+        best_url,
+        headers,
+        variant_cookies,
+        deadline=deadline,
+        pinned_addrs=variant_addrs,
+        cancel_event=cancel_event,
+        allow_unresolvable=True,
+        label="variant",
+    )
+    if variant_fetched is not None and _is_m3u8(variant_fetched[0]):
+        variant = hls_summary(variant_fetched[0])
+        if not variant["master"]:
+            return {
+                "live": variant["live"],
+                "duration": variant["duration"],
+                "drm": master["drm"] or variant["drm"],
+                "heights": master["heights"],
+                "childUrls": master["childUrls"],
+            }
+    return None

@@ -1043,6 +1043,131 @@ class ProbeHlsTest(unittest.TestCase):
                     pinned_addrs=("93.184.216.34",),
                 )
 
+    def test_pre_fetch_cancellation_skips_fetch_and_variant_dns(self):
+        cancel = threading.Event()
+        cancel.set()
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=AssertionError("should not fetch")),
+            self.assertRaises(FetchCancelled),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+                cancel_event=cancel,
+            )
+
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://variant.example/720.m3u8\n"
+        )
+        cancel_after_master = threading.Event()
+        calls: list[str] = []
+
+        def fetch_then_cancel(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            calls.append(url)
+            cancel_after_master.set()
+            return master, url
+
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=fetch_then_cancel),
+            mock.patch("bvd.hls.validate_public_url", side_effect=AssertionError("should not resolve variant")),
+            self.assertRaises(FetchCancelled),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+                cancel_event=cancel_after_master,
+            )
+        self.assertEqual(calls, ["https://93.184.216.34/master.m3u8"])
+
+    def test_post_error_cancellation_translates_to_fetch_cancelled(self):
+        cancel_initial = threading.Event()
+
+        def fail_and_cancel_initial(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            cancel_initial.set()
+            raise OSError("connection reset")
+
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=fail_and_cancel_initial),
+            self.assertRaises(FetchCancelled),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+                cancel_event=cancel_initial,
+            )
+
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://93.184.216.35/720.m3u8\n"
+        )
+        cancel_variant = threading.Event()
+
+        def fail_and_cancel_variant(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            if url.endswith("master.m3u8"):
+                return master, url
+            cancel_variant.set()
+            raise OSError("connection reset")
+
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=fail_and_cancel_variant),
+            self.assertRaises(FetchCancelled),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+                cancel_event=cancel_variant,
+            )
+
+    def test_initial_unresolvable_host_error_propagates(self):
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=UnresolvableHostError("could not resolve host")),
+            self.assertRaises(UnresolvableHostError),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+
+    def test_variant_unresolvable_host_error_during_fetch_falls_back(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://93.184.216.35/720.m3u8\n"
+        )
+
+        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            if url.endswith("master.m3u8"):
+                return master, url
+            raise UnresolvableHostError("redirect host unresolvable")
+
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=fake_fetch),
+            self.assertLogs("bvd.hls", level="DEBUG") as logs,
+        ):
+            res = probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+        self.assertIsNone(res)
+        self.assertTrue(
+            any("in-process HLS variant host unresolvable for https://93.184.216.35/720.m3u8" in m for m in logs.output)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
