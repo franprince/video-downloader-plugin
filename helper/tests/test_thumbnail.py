@@ -13,7 +13,7 @@ import types
 import unittest
 from unittest import mock
 
-from bvd import hls, thumbnail
+from bvd import http_fetch, thumbnail
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache
 from bvd.thumbnail import (
     MAX_REDIRECTS,
@@ -83,7 +83,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             for header_ct, expected_ct in cases:
@@ -124,7 +124,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             for bad_ct in ("image/svg+xml", "text/html", "application/octet-stream", "text/plain", "", None):
@@ -160,7 +160,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             state["mode"] = "declared-large"
@@ -202,7 +202,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ):
             data_url = fetch_thumbnail(f"http://rebind.example:{port}/thumb.png")
@@ -217,7 +217,7 @@ class FetchThumbnailTest(unittest.TestCase):
             connect_calls.append(args)
             raise AssertionError("socket.create_connection must not be called")
 
-        with mock.patch("bvd.hls.socket.create_connection", side_effect=fail_connect):
+        with mock.patch("bvd.netguard.socket.create_connection", side_effect=fail_connect):
             for bad_url in (
                 "http://127.0.0.1/canary.png",
                 "http://169.254.169.254/latest/meta-data/",
@@ -279,7 +279,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(redirector.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", redir_port): redir_port}),
         ):
             for code in (301, 302, 307, 308):
@@ -326,7 +326,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ):
             # Exactly MAX_REDIRECTS (3) hops succeeds without carrying cookies.
@@ -359,7 +359,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(srv.close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             with self.assertRaises(OSError):
@@ -410,10 +410,10 @@ class FetchThumbnailTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ), \
-             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()) as create_ctx:
             data_url_1 = fetch_thumbnail(f"https://public.example:{port}/2")
             data_url_2 = fetch_thumbnail(f"https://public.example:{port}/0")
@@ -459,7 +459,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             for i in range(6):
@@ -512,7 +512,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             # 1. Populate the pool with one keep-alive connection.
@@ -580,7 +580,7 @@ class FetchThumbnailTest(unittest.TestCase):
             ("93.184.216.35", port): port,
         }
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local(port_map),
         ):
             self.assertEqual(
@@ -602,6 +602,51 @@ class FetchThumbnailTest(unittest.TestCase):
                 expected,
             )
             self.assertEqual(len(accepted), 2)
+
+    def test_redirect_location_with_spaces_and_non_ascii_is_quoted_like_urllib(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append(self.path)
+                if self.path == "/start.png":
+                    self.send_response(302)
+                    # Raw, unquoted Location, as some servers send it (latin-1 on the wire).
+                    self.send_header("Location", "/im\u00e1gen file.png")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/im%E1gen%20file.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG_1X1)))
+                    self.end_headers()
+                    self.wfile.write(PNG_1X1)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(close_thumbnail_pool)
+
+        expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+        with mock.patch(
+            "bvd.netguard.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            result = fetch_thumbnail(f"http://93.184.216.34:{port}/start.png", pinned_addrs=("93.184.216.34",))
+        self.assertEqual(result, expected)
+        self.assertEqual(seen, ["/start.png", "/im%E1gen%20file.png"])
 
     def test_follows_relative_and_303_redirects_and_closes_pool_cleanly(self):
         accepted = []
@@ -656,7 +701,7 @@ class FetchThumbnailTest(unittest.TestCase):
         expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ):
             self.assertEqual(fetch_thumbnail(f"http://public.example:{port}/start/old.png"), expected)
@@ -723,10 +768,10 @@ class FetchThumbnailTest(unittest.TestCase):
 
             expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
             with mock.patch(
-                "bvd.hls.socket.create_connection",
+                "bvd.netguard.socket.create_connection",
                 side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
             ):
-                with mock.patch.object(hls, "_DEFAULT_HTTPS_CONTEXT", client_ctx_1):
+                with mock.patch.object(http_fetch, "_DEFAULT_HTTPS_CONTEXT", client_ctx_1):
                     for i in range(4):
                         self.assertEqual(
                             fetch_thumbnail(
@@ -738,7 +783,7 @@ class FetchThumbnailTest(unittest.TestCase):
                     self.assertEqual(len(accepted), 1)
 
                 # Switching SSLContext must not reuse the socket pooled under client_ctx_1.
-                with mock.patch.object(hls, "_DEFAULT_HTTPS_CONTEXT", client_ctx_2):
+                with mock.patch.object(http_fetch, "_DEFAULT_HTTPS_CONTEXT", client_ctx_2):
                     self.assertEqual(
                         fetch_thumbnail(
                             f"https://cdn.example:{port}/img-other-ctx.png",
@@ -822,7 +867,7 @@ class ThumbnailUserAgentTest(unittest.TestCase):
                 return real_create_connection(("127.0.0.1", port), *args, **kwargs)
             return real_create_connection(address, *args, **kwargs)
 
-        with mock.patch("bvd.hls.socket.create_connection", side_effect=route_local):
+        with mock.patch("bvd.netguard.socket.create_connection", side_effect=route_local):
             fetch_thumbnail(f"http://cdn.example:{port}/ua.png", pinned_addrs=("93.184.216.34",))
 
         self.assertEqual(len(seen_user_agents), 1)
@@ -925,3 +970,16 @@ class ThumbnailUserAgentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThumbnailStartupTest(unittest.TestCase):
+    def test_importing_the_host_does_not_load_yt_dlp(self):
+        # yt-dlp is only needed for the User-Agent, built on the first fetch; helper startup must not
+        # pay for importing it (this replaces #111's lazy-opener check).
+        helper_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            "import sys; import bvd.host, bvd.thumbnail; "
+            "assert not any(m == 'yt_dlp' or m.startswith('yt_dlp.') for m in sys.modules)"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=helper_dir, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)

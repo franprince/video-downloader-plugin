@@ -1,8 +1,9 @@
 // Bounded priority scheduler and exact-URL in-flight deduplication for helper "match" IPCs.
 
-import { isLocalOrPrivateUrl } from "./request.js";
+import { createActiveTabTracker } from "./active-tabs.js";
+import { isLocalOrPrivateUrl } from "./url.js";
 
-export const MAX_CONCURRENT_MATCHES = 1;
+const MAX_CONCURRENT_MATCHES = 1;
 export const MAX_MATCH_CACHE = 500;
 
 export const MATCH_PRIORITY = Object.freeze({
@@ -250,33 +251,29 @@ export class MatchScheduler {
   }
 }
 
-export function createSiteMatcher({ scheduler, tabs, getTab, queryTabs, probe }) {
-  const activeByWindow = new Map(); // windowId -> tabId
+export function createSiteMatcher({
+  scheduler,
+  tabs,
+  getTab,
+  queryTabs,
+  probe,
+  activeTabs = createActiveTabTracker({ queryTabs }),
+}) {
+  activeTabs.subscribe({
+    onPromote: (tabId) => scheduler.promoteTab(tabId),
+    onDemote: (tabId) => scheduler.demoteTab(tabId),
+  });
 
   function isActiveTab(tabId) {
-    for (const activeTabId of activeByWindow.values()) {
-      if (activeTabId === tabId) return true;
-    }
-    return false;
+    return activeTabs.isActiveTab(tabId);
   }
 
-  function onTabActivated({ tabId, windowId = 0 }) {
-    const prevTabId = activeByWindow.get(windowId);
-    if (prevTabId !== undefined && prevTabId !== tabId) {
-      activeByWindow.set(windowId, tabId);
-      if (!isActiveTab(prevTabId)) {
-        scheduler.demoteTab(prevTabId);
-      }
-    } else {
-      activeByWindow.set(windowId, tabId);
-    }
-    scheduler.promoteTab(tabId);
+  function onTabActivated(activeInfo) {
+    activeTabs.onTabActivated(activeInfo);
   }
 
   function onTabRemoved(tabId) {
-    for (const [windowId, activeTabId] of activeByWindow) {
-      if (activeTabId === tabId) activeByWindow.delete(windowId);
-    }
+    activeTabs.onTabRemoved(tabId);
     scheduler.cancelTab(tabId);
   }
 
@@ -284,12 +281,8 @@ export function createSiteMatcher({ scheduler, tabs, getTab, queryTabs, probe })
     scheduler.clear(reason);
   }
 
-  async function syncActiveTabs() {
-    const activeTabs = await queryTabs({ active: true });
-    activeByWindow.clear();
-    for (const tab of activeTabs) {
-      if (tab.id >= 0) activeByWindow.set(tab.windowId ?? 0, tab.id);
-    }
+  function syncActiveTabs() {
+    return activeTabs.syncActiveTabs();
   }
 
   async function checkSite(tabId, frameId, url, { active } = {}) {
@@ -321,20 +314,21 @@ export function createSiteMatcher({ scheduler, tabs, getTab, queryTabs, probe })
 
   async function checkOpenTabs() {
     const allTabs = await queryTabs({});
-    activeByWindow.clear();
-    const activeTabs = [];
+    const openActiveTabs = [];
+    const activeTabsToCheck = [];
     const backgroundTabs = [];
     for (const tab of allTabs) {
       if (tab.id < 0) continue;
       if (tab.active) {
-        activeByWindow.set(tab.windowId ?? 0, tab.id);
-        if (tab.url) activeTabs.push(tab);
+        openActiveTabs.push(tab);
+        if (tab.url) activeTabsToCheck.push(tab);
       } else if (tab.url) {
         backgroundTabs.push(tab);
       }
     }
+    activeTabs.replaceActiveTabs(openActiveTabs);
     const pending = [];
-    for (const tab of activeTabs) {
+    for (const tab of activeTabsToCheck) {
       pending.push(checkSite(tab.id, 0, tab.url, { active: true }));
     }
     for (const tab of backgroundTabs) {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildRows, buildSections } from "../lib/rows.js";
+import { buildSections } from "../lib/rows.js";
 
 const a = { key: "a" };
 const b = { key: "b" };
@@ -8,21 +8,33 @@ const b = { key: "b" };
 test("active downloads first, then un-hidden tab items, then finished downloads", () => {
   const dA = { downloadId: "1", itemKey: "a", state: "downloading" };
   const dZ = { downloadId: "2", itemKey: "z", state: "done" };
-  assert.deepEqual(buildRows([a, b], [dA, dZ]), [
-    { rowKind: "download", download: dA },
-    { rowKind: "item", item: b },
-    { rowKind: "download", download: dZ },
+  assert.deepEqual(buildSections([a, b], [dA, dZ]), [
+    { id: "active", title: "Active downloads", rows: [{ rowKind: "download", download: dA }] },
+    { id: "tab", title: "On this tab", rows: [{ rowKind: "item", item: b }] },
+    { id: "recent", title: "Recent downloads", rows: [{ rowKind: "download", download: dZ }] },
   ]);
 });
 
 test("an error download doesn't hide its item and appears in recent downloads after tab items", () => {
   const dA = { downloadId: "1", itemKey: "a", state: "error" };
   const dZ = { downloadId: "2", itemKey: "z", state: "done" };
-  assert.deepEqual(buildRows([a, b], [dA, dZ]), [
-    { rowKind: "item", item: a },
-    { rowKind: "item", item: b },
-    { rowKind: "download", download: dA },
-    { rowKind: "download", download: dZ },
+  assert.deepEqual(buildSections([a, b], [dA, dZ]), [
+    {
+      id: "tab",
+      title: "On this tab",
+      rows: [
+        { rowKind: "item", item: a },
+        { rowKind: "item", item: b },
+      ],
+    },
+    {
+      id: "recent",
+      title: "Recent downloads",
+      rows: [
+        { rowKind: "download", download: dA },
+        { rowKind: "download", download: dZ },
+      ],
+    },
   ]);
 });
 

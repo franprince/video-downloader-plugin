@@ -209,10 +209,6 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     return { caret, menu, menuId };
   }
 
-  function sync(key) {
-    applyState(key);
-  }
-
   function syncActiveItem(key, itemEl) {
     if (openKey !== key || !itemEl) return false;
     const entry = menus.get(key);
@@ -250,18 +246,31 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     return openKey === key;
   }
 
-  function getOpenKey() {
-    return openKey;
+  function isTargetInsideEntry(entry, target) {
+    return Boolean(entry && target && (entry.caret.contains?.(target) || entry.menu.contains?.(target)));
   }
 
   if (doc) {
     doc.addEventListener("click", (e) => {
       if (openKey === null) return;
-      const entry = menus.get(openKey);
-      if (entry && (entry.caret.contains?.(e.target) || entry.menu.contains?.(e.target))) return;
+      if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
       close();
+    });
+
+    doc.addEventListener("focusin", (e) => {
+      if (openKey === null) return;
+      if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
+      close();
+    });
+
+    doc.addEventListener("keydown", (e) => {
+      if (e?.key !== "Escape" || openKey === null) return;
+      const focusInside = isTargetInsideEntry(menus.get(openKey), e.target);
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      close({ restoreFocus: focusInside });
     });
   }
 
-  return { attach, sync, syncActiveItem, focusActiveItem, open, close, toggle, unregister, isOpen, getOpenKey };
+  return { attach, syncActiveItem, focusActiveItem, open, close, toggle, unregister, isOpen };
 }

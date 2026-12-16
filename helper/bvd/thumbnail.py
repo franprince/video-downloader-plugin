@@ -1,6 +1,7 @@
 """SSRF-guarded thumbnail fetcher: DNS-pinned, cookieless, redirect-validated, size-capped."""
 
 import base64
+import string
 import http.client
 import select
 import selectors
@@ -13,8 +14,7 @@ import urllib.parse
 from collections import OrderedDict
 from typing import NamedTuple
 
-from . import hls
-from .hls import _PinnedHTTPConnection, _PinnedHTTPSConnection
+from .http_fetch import _get_default_https_context, _PinnedHTTPConnection, _PinnedHTTPSConnection
 from .netguard import validate_public_url
 
 ALLOWED_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
@@ -339,7 +339,7 @@ def fetch_thumbnail(
         if parsed.query:
             target = f"{target}?{parsed.query}"
 
-        ssl_context = hls._get_default_https_context() if scheme == "https" else None
+        ssl_context = _get_default_https_context() if scheme == "https" else None
         conn = _THUMBNAIL_POOL.acquire(scheme, host, port, ssl_context, addrs)
         reused = conn is not None
 
@@ -388,7 +388,10 @@ def fetch_thumbnail(
                     )
                 if hops >= max_redirects:
                     raise ValueError(f"too many redirects (limit {max_redirects})")
-                next_url = urllib.parse.urljoin(current_url, location.strip())
+                # Quote the Location as urllib's HTTPRedirectHandler does, so spaces or non-ASCII
+                # characters in it don't fail the request line.
+                quoted = urllib.parse.quote(location.strip(), encoding="iso-8859-1", safe=string.punctuation)
+                next_url = urllib.parse.urljoin(current_url, quoted)
                 next_addrs = validate_public_url(next_url)
 
                 # Drain small redirect bodies so clean keep-alive sockets can return to the pool.

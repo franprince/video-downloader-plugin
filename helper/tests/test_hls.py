@@ -1,30 +1,27 @@
+import contextlib
 import errno
-import http.cookiejar
 import http.server
 import socket
 import threading
 import time
 import unittest
-import urllib.request
+import urllib.error
+from pathlib import Path
 from unittest import mock
 
-import bvd.hls as hls_mod
 from bvd.hls import (
     FetchCancelled,
-    _PinnedHTTPConnection,
-    _PinnedHTTPSConnection,
-    _PinnedHTTPSHandler,
-    _build_opener,
-    _get_default_https_context,
-    _pinned_addrs_for,
     fetch_text,
+    fetch_text_with_url,
     hls_summary,
+    parse_master_playlist,
+    probe_hls,
 )
 from bvd.netguard import (
     _FAILED_ADDRS,
+    UnresolvableHostError,
     clear_dns_cache,
     clear_failed_addr_cache,
-    connect_pinned,
     validate_public_url,
 )
 
@@ -162,7 +159,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, port, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             for code in (301, 302, 307, 308):
                 status_holder["code"] = code
                 with self.subTest(status=code), self.assertRaises(ValueError):
@@ -212,7 +209,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, p, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             body = fetch_text(f"http://cdn.example:{port}/media.m3u8", {}, None)
 
         self.assertEqual(body, "#EXTM3U\n#EXT-X-ENDLIST\n")
@@ -272,8 +269,8 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, p, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
-             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
+             mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()):
             body = fetch_text(f"https://cdn.example:{port}/media.m3u8", {}, None)
 
@@ -282,100 +279,6 @@ class FetchTextTest(unittest.TestCase):
         self.assertEqual(connected_addrs, [("93.184.216.34", port)])
         self.assertEqual(wrapped_hostnames, ["cdn.example"])
         self.assertEqual(seen_hosts, [f"cdn.example:{port}"])
-
-    def test_https_connection_audits_and_wraps_pinned_socket(self):
-        events = []
-        raw_sock = mock.Mock()
-        wrapped_sock = mock.Mock()
-
-        def record_setsockopt(level, optname, value):
-            events.append(("setsockopt", level, optname, value))
-
-        raw_sock.setsockopt.side_effect = record_setsockopt
-
-        context = mock.Mock()
-
-        def record_wrap(sock, *, server_hostname=None):
-            events.append(("wrap_socket", sock, server_hostname))
-            return wrapped_sock
-
-        context.wrap_socket.side_effect = record_wrap
-
-        def record_audit(event, *args):
-            # sys.audit is process-wide: keep only the connect event under test, not unrelated
-            # events such as the import audit that mock.patch's target lookup raises.
-            if event == "http.client.connect":
-                events.append(("audit", event, args))
-
-        def record_connect(address, timeout=None, source_address=None):
-            events.append(("create_connection", address))
-            return raw_sock
-
-        conn = _PinnedHTTPSConnection("cdn.example", 443, context=context, pinned_addrs=("93.184.216.34",))
-        with mock.patch("bvd.hls.sys.audit", side_effect=record_audit), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=record_connect):
-            conn.connect()
-
-        self.assertIs(conn.sock, wrapped_sock)
-        self.assertEqual(events, [
-            ("audit", "http.client.connect", (conn, "cdn.example", 443)),
-            ("create_connection", ("93.184.216.34", 443)),
-            ("setsockopt", socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
-            ("wrap_socket", raw_sock, "cdn.example"),
-        ])
-
-    def test_tcp_nodelay_ignores_enoprotoopt_and_reraises_other_oserror(self):
-        for scheme, conn_cls in (("http", _PinnedHTTPConnection), ("https", _PinnedHTTPSConnection)):
-            with self.subTest(scheme=scheme, case="enoprotoopt"):
-                raw_sock = mock.Mock()
-                raw_sock.setsockopt.side_effect = OSError(errno.ENOPROTOOPT, "Protocol not available")
-                wrapped_sock = mock.Mock()
-                context = mock.Mock()
-                context.wrap_socket.return_value = wrapped_sock
-                kwargs = {"context": context} if scheme == "https" else {}
-                conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
-                                pinned_addrs=("93.184.216.34",), **kwargs)
-                with mock.patch("bvd.netguard.socket.create_connection", return_value=raw_sock):
-                    conn.connect()
-                if scheme == "https":
-                    context.wrap_socket.assert_called_once_with(raw_sock, server_hostname="cdn.example")
-                    self.assertIs(conn.sock, wrapped_sock)
-                else:
-                    self.assertIs(conn.sock, raw_sock)
-
-            with self.subTest(scheme=scheme, case="other_oserror"):
-                raw_sock = mock.Mock()
-                raw_sock.setsockopt.side_effect = OSError(errno.EINVAL, "Invalid argument")
-                context = mock.Mock()
-                kwargs = {"context": context} if scheme == "https" else {}
-                conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
-                                pinned_addrs=("93.184.216.34",), **kwargs)
-                with mock.patch("bvd.netguard.socket.create_connection", return_value=raw_sock):
-                    with self.assertRaises(OSError) as cm:
-                        conn.connect()
-                self.assertEqual(cm.exception.errno, errno.EINVAL)
-                if scheme == "https":
-                    context.wrap_socket.assert_not_called()
-
-    def test_pinned_addrs_for_uses_attached_addrs_or_validates_url(self):
-        req = urllib.request.Request("https://cdn.example/playlist.m3u8")
-        req._bvd_pinned_addrs = ("93.184.216.34",)
-        with mock.patch("bvd.hls.validate_public_url") as validate_mock:
-            self.assertEqual(_pinned_addrs_for(req), ("93.184.216.34",))
-        validate_mock.assert_not_called()
-
-        for case, attached in (("missing", None), ("none", None), ("empty", ())):
-            with self.subTest(case=case):
-                fallback_req = urllib.request.Request("https://cdn.example/playlist.m3u8")
-                if case != "missing":
-                    fallback_req._bvd_pinned_addrs = attached
-                with mock.patch("bvd.hls.validate_public_url", return_value=("93.184.216.34",)) as validate_mock:
-                    self.assertEqual(_pinned_addrs_for(fallback_req), ("93.184.216.34",))
-                validate_mock.assert_called_once_with("https://cdn.example/playlist.m3u8")
-
-        private_req = urllib.request.Request("https://127.0.0.1/playlist.m3u8")
-        with self.assertRaises(ValueError):
-            _pinned_addrs_for(private_req)
 
     def test_pinned_addrs_reuses_addresses_without_dns_lookup(self):
         seen_hosts = []
@@ -414,7 +317,7 @@ class FetchTextTest(unittest.TestCase):
             return real_getaddrinfo(host, p, *args, **kwargs)
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             body = fetch_text(
                 f"http://cdn.example:{port}/media.m3u8",
                 {},
@@ -467,8 +370,8 @@ class FetchTextTest(unittest.TestCase):
                 return real_create_connection(("127.0.0.1", port), *args, **kwargs)
             return real_create_connection(address, *args, **kwargs)
 
-        with mock.patch("bvd.hls.urllib.request.OpenerDirector") as opener_cls, \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+        with mock.patch("bvd.http_fetch.urllib.request.OpenerDirector") as opener_cls, \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             self.assertEqual(fetch_text(f"http://cdn.example:{port}/a.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
             self.assertEqual(fetch_text(f"http://cdn.example:{port}/b.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
 
@@ -517,7 +420,7 @@ class FetchTextTest(unittest.TestCase):
                 return real_create_connection(("127.0.0.1", redir_port), *args, **kwargs)
             return real_create_connection(address, *args, **kwargs)
 
-        with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+        with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             with self.assertRaises(ValueError):
                 fetch_text(
                     f"http://public.example:{redir_port}/playlist.m3u8",
@@ -569,12 +472,13 @@ class FetchTextTest(unittest.TestCase):
                 self.addCleanup(release.set)
                 self.addCleanup(srv.close)
 
-                real_create_connection = socket.create_connection
+                from bvd import netguard as netguard_mod
+                real_create = netguard_mod._create_nonblocking_socket
 
-                def fake_create_connection(address, *args, **kwargs):
-                    if address == ("93.184.216.34", port):
-                        return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-                    return real_create_connection(address, *args, **kwargs)
+                def fake_create_nonblocking(addr, target_port, source_address=None):
+                    if (addr, target_port) == ("93.184.216.34", port):
+                        return real_create("127.0.0.1", port, source_address)
+                    return real_create(addr, target_port, source_address)
 
                 cancel = threading.Event()
                 outcome = {}
@@ -592,7 +496,7 @@ class FetchTextTest(unittest.TestCase):
                     except BaseException as exc:
                         outcome["exc"] = exc
 
-                with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+                with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
                     worker = threading.Thread(target=run_fetch)
                     worker.start()
                     self.assertTrue(accepted.wait(timeout=2.0), "server did not accept connection")
@@ -606,7 +510,51 @@ class FetchTextTest(unittest.TestCase):
                 self.assertIsInstance(outcome.get("exc"), FetchCancelled)
                 self.assertLess(elapsed, 0.2)
 
+    def _make_stalled_socket(self, cleanup_peers: list[socket.socket]):
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        while True:
+            try:
+                a.send(b"x" * 4096)
+            except BlockingIOError:
+                break
+        cleanup_peers.append(b)
+
+        class _Stalled:
+            def __init__(self, sock_obj):
+                self._sock = sock_obj
+                self.closed = False
+
+            def fileno(self):
+                return self._sock.fileno()
+
+            def connect_ex(self, _address):
+                return errno.EINPROGRESS
+
+            def getsockopt(self, level, optname):
+                return self._sock.getsockopt(level, optname)
+
+            def setsockopt(self, *args, **kwargs):
+                self._sock.setsockopt(*args, **kwargs)
+
+            def settimeout(self, value):
+                self._sock.settimeout(value)
+
+            def shutdown(self, how):
+                self._sock.shutdown(how)
+
+            def close(self):
+                self.closed = True
+                self._sock.close()
+
+        return _Stalled(a)
+
     def test_multi_ip_racing_staggers_past_stalled_ip_and_demotes_it(self):
+        from bvd import netguard as netguard_mod
+
         class OkHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
@@ -623,25 +571,22 @@ class FetchTextTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
 
-        hang = threading.Event()
-        self.addCleanup(hang.set)
-        real_create_connection = socket.create_connection
+        cleanup_peers: list[socket.socket] = []
+        self.addCleanup(lambda: [s.close() for s in cleanup_peers])
+        real_create = netguard_mod._create_nonblocking_socket
         attempts = []
-        attempts_lock = threading.Lock()
 
-        def fake_create_connection(address, *args, **kwargs):
-            with attempts_lock:
-                attempts.append(address)
-            if address[0] == "2606:2800:220:1::1":
-                hang.wait(timeout=5.0)
-                raise TimeoutError("blackholed ipv6")
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
+        def fake_create_nonblocking(addr, target_port, source_address=None):
+            attempts.append((addr, target_port))
+            if addr == "2606:2800:220:1::1":
+                return self._make_stalled_socket(cleanup_peers), (addr, target_port)
+            if (addr, target_port) == ("93.184.216.34", port):
+                return real_create("127.0.0.1", port, source_address)
+            return real_create(addr, target_port, source_address)
 
         addrs = ("2606:2800:220:1::1", "93.184.216.34")
         with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
             started = time.monotonic()
             body1 = fetch_text(f"http://cdn.example:{port}/media.m3u8", {}, None, timeout=3.0, pinned_addrs=addrs)
             elapsed1 = time.monotonic() - started
@@ -670,18 +615,15 @@ class FetchTextTest(unittest.TestCase):
             with self.subTest(case=name):
                 clear_failed_addr_cache()
                 entered = threading.Event()
-                release = threading.Event()
-                self.addCleanup(release.set)
-                late_socks = []
-                late_lock = threading.Lock()
+                cleanup_peers: list[socket.socket] = []
+                self.addCleanup(lambda peers=cleanup_peers: [s.close() for s in peers])
+                stalled_socks = []
 
-                def stalled_create_connection(address, *args, **kwargs):
+                def stalled_create_nonblocking(addr, target_port, source_address=None):
+                    stalled = self._make_stalled_socket(cleanup_peers)
+                    stalled_socks.append(stalled)
                     entered.set()
-                    release.wait(timeout=5.0)
-                    sock = mock.MagicMock(spec=socket.socket)
-                    with late_lock:
-                        late_socks.append(sock)
-                    return sock
+                    return stalled, (addr, target_port)
 
                 cancel = threading.Event()
                 outcome = {}
@@ -700,7 +642,7 @@ class FetchTextTest(unittest.TestCase):
                         outcome["exc"] = exc
 
                 with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.5), \
-                     mock.patch("bvd.hls.socket.create_connection", side_effect=stalled_create_connection):
+                     mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=stalled_create_nonblocking):
                     worker = threading.Thread(target=run_fetch)
                     worker.start()
                     self.assertTrue(entered.wait(timeout=2.0), "connect attempt did not start")
@@ -713,37 +655,10 @@ class FetchTextTest(unittest.TestCase):
                 self.assertIsInstance(outcome.get("exc"), FetchCancelled)
                 self.assertLess(elapsed, 0.2)
                 self.assertEqual(len(_FAILED_ADDRS), 0)
-
-                release.set()
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    with late_lock:
-                        if late_socks and all(s.close.called for s in late_socks):
-                            break
-                    time.sleep(0.01)
-                with late_lock:
-                    self.assertTrue(late_socks)
-                    for sock in late_socks:
-                        sock.close.assert_called()
-
-    def test_connect_pinned_handles_none_and_global_default_timeout_and_source_address(self):
-        for timeout_arg in (None, socket._GLOBAL_DEFAULT_TIMEOUT):
-            for addrs in (("198.51.100.50",), ("198.51.100.50", "198.51.100.51")):
-                with self.subTest(timeout=timeout_arg, addrs=addrs):
-                    clear_failed_addr_cache()
-                    seen_calls = []
-                    good_sock = mock.MagicMock(spec=socket.socket)
-
-                    def fake_create_connection(address, *args, **kwargs):
-                        seen_calls.append((address, args, kwargs))
-                        return good_sock
-
-                    with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
-                        sock = connect_pinned(addrs, 443, timeout=timeout_arg, source_address=("127.0.0.1", 0))
-
-                    self.assertIs(sock, good_sock)
-                    self.assertEqual(seen_calls[0][0], (addrs[0], 443))
-                    self.assertEqual(seen_calls[0][2].get("source_address"), ("127.0.0.1", 0))
+                self.assertTrue(stalled_socks)
+                for sock in stalled_socks:
+                    self.assertTrue(sock.closed)
+                    self.assertEqual(sock.fileno(), -1)
 
 
 class ValidatePublicUrlTest(unittest.TestCase):
@@ -793,173 +708,340 @@ class ValidatePublicUrlTest(unittest.TestCase):
                         validate_public_url(url, pinned_addrs=pinned_addrs)
 
 
-class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
+class ParseMasterPlaylistTest(unittest.TestCase):
+    def test_extracts_unique_descending_heights_resolved_urls_and_best_variant(self):
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,NAME="RESOLUTION=9999x9999"\n'
+            "360/index.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            "1080/index.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n"
+            "/abs/720.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n"
+            "https://other.example/1080-alt.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=128000\n"
+            "audio.m3u8\n"
+        )
+        parsed = parse_master_playlist(master, "https://cdn.example/v2/master.m3u8")
+        self.assertEqual(parsed["heights"], [1080, 720, 360])
+        self.assertEqual(
+            parsed["childUrls"],
+            [
+                "https://cdn.example/v2/360/index.m3u8",
+                "https://cdn.example/v2/1080/index.m3u8",
+                "https://cdn.example/abs/720.m3u8",
+                "https://other.example/1080-alt.m3u8",
+                "https://cdn.example/v2/audio.m3u8",
+            ],
+        )
+        self.assertEqual(parsed["bestUrl"], "https://cdn.example/v2/1080/index.m3u8")
+        self.assertFalse(parsed["drm"])
+
+    def test_heightless_master_selects_first_child(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=128000\n"
+            "first.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=256000\n"
+            "second.m3u8\n"
+        )
+        parsed = parse_master_playlist(master, "https://cdn.example/live/master.m3u8")
+        self.assertEqual(parsed["heights"], [])
+        self.assertEqual(
+            parsed["childUrls"],
+            ["https://cdn.example/live/first.m3u8", "https://cdn.example/live/second.m3u8"],
+        )
+        self.assertEqual(parsed["bestUrl"], "https://cdn.example/live/first.m3u8")
+
+    def test_session_key_drm_detection(self):
+        fairplay = (
+            "#EXTM3U\n"
+            '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://drm",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+        )
+        self.assertTrue(parse_master_playlist(fairplay, "https://cdn.example/m.m3u8")["drm"])
+
+        aes128 = (
+            "#EXTM3U\n"
+            '#EXT-X-SESSION-KEY:METHOD=AES-128,URI="https://cdn.example/key.bin"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+        )
+        self.assertFalse(parse_master_playlist(aes128, "https://cdn.example/m.m3u8")["drm"])
+
+    def test_audio_and_video_renditions_are_children_but_not_variants(self):
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="a1/prog.m3u8"\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Commentary",DEFAULT=NO\n'
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="sub",NAME="TYPE=AUDIO",URI="s1/prog.m3u8"\n'
+            '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="cam",NAME="Angle 2",URI="https://alt.example/cam2.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720,AUDIO="aud"\n'
+            "v720/prog.m3u8\n"
+        )
+        parsed = parse_master_playlist(master, "https://cdn.example/m/master.m3u8")
+        self.assertEqual(parsed["childUrls"], [
+            "https://cdn.example/m/v720/prog.m3u8",
+            "https://cdn.example/m/a1/prog.m3u8",
+            "https://alt.example/cam2.m3u8",
+        ])
+        self.assertEqual(parsed["heights"], [720])
+        self.assertEqual(parsed["bestUrl"], "https://cdn.example/m/v720/prog.m3u8")
+
+        audio_only = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="x",URI="a.m3u8"\n'
+        self.assertIsNone(parse_master_playlist(audio_only, "https://cdn.example/m.m3u8")["bestUrl"])
+
+    def test_master_without_variant_uri_returns_none_best_url(self):
+        master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+        parsed = parse_master_playlist(master, "https://cdn.example/m.m3u8")
+        self.assertIsNone(parsed["bestUrl"])
+        self.assertEqual(parsed["childUrls"], [])
+
+
+class ProbeHlsTest(unittest.TestCase):
     def setUp(self):
         clear_dns_cache()
         clear_failed_addr_cache()
         self.addCleanup(clear_dns_cache)
         self.addCleanup(clear_failed_addr_cache)
 
-    def test_handler_init_does_not_eagerly_create_ssl_context(self):
-        with mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
-             mock.patch("ssl._create_default_https_context", side_effect=AssertionError("unexpected eager SSLContext")):
-            handler = _PinnedHTTPSHandler()
-        self.assertIsNone(handler._context)
+    def _start_server(self, routes: dict[str, tuple[int, dict[str, str], bytes]]):
+        hits: list[str] = []
 
-    def test_reuses_single_ssl_context_across_requests_redirects_and_cookie_openers(self):
-        class RedirectAndOkHandler(http.server.BaseHTTPRequestHandler):
+        class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/redir":
-                    self.send_response(302)
-                    self.send_header("Location", f"https://cdn.example:{port}/media.m3u8")
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                hits.append(self.path)
+                status, headers, body = routes.get(self.path, (404, {}, b"not found"))
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
+                if body:
+                    self.wfile.write(body)
 
             def log_message(self, *args):
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), RedirectAndOkHandler)
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        return port, hits
 
+    def _patch_loopback_connect(self, port: int):
         real_create_connection = socket.create_connection
-        real_getaddrinfo = socket.getaddrinfo
-        wrapped_hostnames = []
-
-        class FakeSSLContext:
-            post_handshake_auth = None
-
-            def set_alpn_protocols(self, protocols):
-                self.alpn_protocols = list(protocols)
-
-            def wrap_socket(self, sock, *, server_hostname=None):
-                wrapped_hostnames.append(server_hostname)
-                return sock
-
-        fake_ctx = FakeSSLContext()
 
         def fake_create_connection(address, *args, **kwargs):
             if address in (("93.184.216.34", port), ("93.184.216.35", port)):
                 return real_create_connection(("127.0.0.1", port), *args, **kwargs)
             return real_create_connection(address, *args, **kwargs)
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "public.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            if host == "cdn.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
+        import bvd.netguard as _netguard
 
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
-             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
-             mock.patch("ssl._create_default_https_context", return_value=fake_ctx) as create_ctx:
-            # 1. HTTPS redirect hop (public.example -> cdn.example): 2 HTTPS connections.
-            body1 = fetch_text(f"https://public.example:{port}/redir", {}, None)
-            # 2. Repeated cookieless HTTPS request: 1 HTTPS connection.
-            body2 = fetch_text(f"https://cdn.example:{port}/media.m3u8", {}, None)
-            # 3. Separate cookie-bearing opener constructing a new _PinnedHTTPSHandler: 1 HTTPS connection.
-            cookie_opener = _build_opener(http.cookiejar.CookieJar())
-            req = urllib.request.Request(f"https://cdn.example:{port}/media.m3u8")
-            req._bvd_pinned_addrs = ("93.184.216.35",)
-            with cookie_opener.open(req, timeout=5) as resp:
-                body3 = resp.read().decode("utf-8")
+        real_create_nonblocking = _netguard._create_nonblocking_socket
 
-        self.assertEqual(body1, "#EXTM3U\n#EXT-X-ENDLIST\n")
-        self.assertEqual(body2, "#EXTM3U\n#EXT-X-ENDLIST\n")
-        self.assertEqual(body3, "#EXTM3U\n#EXT-X-ENDLIST\n")
-        self.assertEqual(create_ctx.call_count, 1)
-        self.assertEqual(wrapped_hostnames, ["public.example", "cdn.example", "cdn.example", "cdn.example"])
-        self.assertEqual(fake_ctx.alpn_protocols, ["http/1.1"])
+        def fake_create_nonblocking(addr, target_port, source_address=None):
+            # Racing and cancellable connects dial with non-blocking sockets instead.
+            if (addr, target_port) in (("93.184.216.34", port), ("93.184.216.35", port)):
+                return real_create_nonblocking("127.0.0.1", target_port, source_address)
+            return real_create_nonblocking(addr, target_port, source_address)
 
-    def test_explicit_context_overrides_shared_default_without_mutating_cache(self):
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n")
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection))
+        stack.enter_context(
+            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking))
+        return stack
 
-            def log_message(self, *args):
-                pass
+    def test_fetch_text_with_url_returns_final_post_redirect_url(self):
+        routes: dict[str, tuple[int, dict[str, str], bytes]] = {
+            "/v2/master.m3u8": (200, {}, b"#EXTM3U\n#EXT-X-ENDLIST\n"),
+        }
+        port, hits = self._start_server(routes)
+        routes["/start.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        with self._patch_loopback_connect(port):
+            text, final_url = fetch_text_with_url(
+                f"http://93.184.216.34:{port}/start.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+        self.assertEqual(text, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(final_url, f"http://93.184.216.35:{port}/v2/master.m3u8")
+        self.assertEqual(hits, ["/start.m3u8", "/v2/master.m3u8"])
 
-        real_create_connection = socket.create_connection
-        wrapped_hostnames = []
+    def test_direct_media_playlist_single_request(self):
+        routes = {"/media.m3u8": (200, {}, (MEDIA + "#EXT-X-ENDLIST\n").encode())}
+        port, hits = self._start_server(routes)
+        url = f"http://93.184.216.34:{port}/media.m3u8"
+        with self._patch_loopback_connect(port):
+            res = probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",))
+        self.assertEqual(res, {
+            "live": False,
+            "duration": 22.5,
+            "drm": False,
+            "heights": [],
+            "childUrls": [url],
+        })
+        self.assertEqual(hits, ["/media.m3u8"])
 
-        class CustomSSLContext:
-            def wrap_socket(self, sock, *, server_hostname=None):
-                wrapped_hostnames.append(server_hostname)
-                return sock
+    def test_master_playlist_resolves_after_redirect_and_fetches_highest_variant(self):
+        master_body = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=3000,RESOLUTION=1920x1080\n"
+            "1080.m3u8\n"
+        ).encode()
+        routes = {}
+        port, hits = self._start_server(routes)
+        routes["/redir.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
+        routes["/v2/master.m3u8"] = (200, {}, master_body)
+        routes["/v2/1080.m3u8"] = (200, {}, MEDIA.encode())
 
-        custom_ctx = CustomSSLContext()
+        url = f"http://93.184.216.34:{port}/redir.m3u8"
+        with self._patch_loopback_connect(port):
+            res = probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",))
+        self.assertEqual(res, {
+            "live": True,
+            "duration": 22.5,
+            "drm": False,
+            "heights": [1080, 720],
+            "childUrls": [
+                f"http://93.184.216.35:{port}/v2/720.m3u8",
+                f"http://93.184.216.35:{port}/v2/1080.m3u8",
+            ],
+        })
+        self.assertEqual(hits, ["/redir.m3u8", "/v2/master.m3u8", "/v2/1080.m3u8"])
 
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
+    def test_fallback_on_non_m3u8_http_403_and_nested_master(self):
+        nested_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\ninner.m3u8\n".encode()
+        routes = {
+            "/html.m3u8": (200, {}, b"<html>not a playlist</html>"),
+            "/forbidden.m3u8": (403, {}, b"forbidden"),
+            "/outer.m3u8": (200, {}, nested_master),
+            "/inner.m3u8": (200, {}, nested_master),
+        }
+        port, _hits = self._start_server(routes)
+        with self._patch_loopback_connect(port):
+            for path in ("/html.m3u8", "/forbidden.m3u8", "/outer.m3u8"):
+                with self.subTest(path=path):
+                    res = probe_hls(
+                        f"http://93.184.216.34:{port}{path}",
+                        {},
+                        None,
+                        pinned_addrs=("93.184.216.34",),
+                    )
+                    self.assertIsNone(res)
 
-        opener = urllib.request.OpenerDirector()
-        opener.add_handler(_PinnedHTTPSHandler(context=custom_ctx))
-        req = urllib.request.Request(f"https://cdn.example:{port}/media.m3u8")
-        req._bvd_pinned_addrs = ("93.184.216.34",)
+    def test_ssrf_value_error_on_variant_propagates_without_fallback(self):
+        evil_master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "http://127.0.0.1:8080/internal.m3u8\n"
+        ).encode()
+        routes = {"/evil.m3u8": (200, {}, evil_master)}
+        port, _hits = self._start_server(routes)
+        with self._patch_loopback_connect(port):
+            with self.assertRaises(ValueError) as cm:
+                probe_hls(
+                    f"http://93.184.216.34:{port}/evil.m3u8",
+                    {},
+                    None,
+                    pinned_addrs=("93.184.216.34",),
+                )
+        self.assertNotIsInstance(cm.exception, UnresolvableHostError)
 
-        with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
-             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
-             mock.patch("ssl._create_default_https_context", side_effect=AssertionError("shared context should not be created")):
-            with opener.open(req, timeout=5) as resp:
-                body = resp.read().decode("utf-8")
-            self.assertIsNone(hls_mod._DEFAULT_HTTPS_CONTEXT)
+    def test_unresolvable_variant_host_falls_back_without_fetching_it(self):
+        # yt-dlp only needs the master to list the stream, so a variant host that doesn't resolve
+        # hands the probe to it (None) instead of failing it, as before in-process probing.
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "http://unresolvable.invalid/v.m3u8\n"
+        ).encode()
+        routes = {"/m.m3u8": (200, {}, master)}
+        port, hits = self._start_server(routes)
+        real_getaddrinfo = socket.getaddrinfo
 
-        self.assertEqual(body, "#EXTM3U\n")
-        self.assertEqual(wrapped_hostnames, ["cdn.example"])
+        def fake_getaddrinfo(host, *args, **kwargs):
+            if host == "unresolvable.invalid":
+                raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+            return real_getaddrinfo(host, *args, **kwargs)
 
-    def test_concurrent_get_default_https_context_initializes_once(self):
-        class FakeSSLContext:
-            post_handshake_auth = None
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            res = probe_hls(f"http://93.184.216.34:{port}/m.m3u8", {}, None, pinned_addrs=("93.184.216.34",))
+        self.assertIsNone(res)
+        self.assertEqual(hits, ["/m.m3u8"])
 
-            def set_alpn_protocols(self, protocols):
-                self.alpn_protocols = list(protocols)
+    def test_cookie_isolation_with_same_site_callback(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://93.184.216.35/720.m3u8\n"
+        )
+        seen_cookies = []
 
-        created = []
+        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            seen_cookies.append((url, cookie_path))
+            if url.endswith("master.m3u8"):
+                return master, url
+            return MEDIA + "#EXT-X-ENDLIST\n", url
 
-        def slow_create():
-            time.sleep(0.01)
-            ctx = FakeSSLContext()
-            created.append(ctx)
-            return ctx
+        cookie_file = Path("/tmp/fake-cookies.txt")
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=fake_fetch):
+            res = probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                cookie_file,
+                pinned_addrs=("93.184.216.34",),
+                same_site=lambda a, b: False,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(seen_cookies, [
+            ("https://93.184.216.34/master.m3u8", cookie_file),
+            ("https://93.184.216.35/720.m3u8", None),
+        ])
 
-        worker_count = 8
-        barrier = threading.Barrier(worker_count)
-        results = [None] * worker_count
+    def test_timeout_budget_enforced_across_both_fetches(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://93.184.216.34/720.m3u8\n"
+        )
+        timeouts_seen = []
 
-        def worker(idx):
-            barrier.wait()
-            results[idx] = _get_default_https_context()
+        def slow_first_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            timeouts_seen.append(timeout)
+            time.sleep(0.08)
+            return master, url
 
-        with mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
-             mock.patch("ssl._create_default_https_context", side_effect=slow_create) as create_ctx:
-            threads = [threading.Thread(target=worker, args=(i,)) for i in range(worker_count)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=5.0)
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=slow_first_fetch):
+            with self.assertRaises(TimeoutError):
+                probe_hls(
+                    "https://93.184.216.34/master.m3u8",
+                    {},
+                    None,
+                    timeout=0.05,
+                    pinned_addrs=("93.184.216.34",),
+                )
+        self.assertEqual(len(timeouts_seen), 1)
 
-        self.assertEqual(create_ctx.call_count, 1)
-        self.assertEqual(len(created), 1)
-        self.assertTrue(all(ctx is created[0] for ctx in results))
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=urllib.error.URLError(TimeoutError("timed out"))):
+            with self.assertRaises(TimeoutError):
+                probe_hls(
+                    "https://93.184.216.34/master.m3u8",
+                    {},
+                    None,
+                    timeout=5.0,
+                    pinned_addrs=("93.184.216.34",),
+                )
 
 
 if __name__ == "__main__":

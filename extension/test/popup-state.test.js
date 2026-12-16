@@ -14,7 +14,7 @@ import {
 } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { qualityLabel, typeTag } from "../lib/format.js";
-import { buildRows } from "../lib/rows.js";
+import { buildSections } from "../lib/rows.js";
 import { TabStore } from "../lib/tabs.js";
 
 function fullItem(extra = {}) {
@@ -273,7 +273,7 @@ test("buildPopupState preserves state message contract and projects entries", ()
   assert.equal("headers" in state.downloads[0].request, false);
 });
 
-test("buildRows and typeTag match between full store objects and projected objects", () => {
+test("buildSections and typeTag match between full store objects and projected objects", () => {
   const tabs = new TabStore();
   tabs.addSite(1, {
     url: "https://www.youtube.com/watch?v=abc",
@@ -341,33 +341,37 @@ test("buildRows and typeTag match between full store objects and projected objec
     const rawDownloads = downloads.list();
     const projected = buildPopupState({ helper: { status: "ok" }, items: rawItems, downloads: rawDownloads });
 
-    const summarize = (rows) => rows.map((row) => (
-      row.rowKind === "download"
-        ? {
-            rowKind: "download",
-            key: `download:${row.download.downloadId}`,
-            tag: downloadTag(row.download),
-            title: row.download.title,
-            height: row.download.height ?? null,
-            state: row.download.state,
-            duration: row.download.duration,
-            error: row.download.error,
-          }
-        : {
-            rowKind: "item",
-            key: `item:${row.item.key}`,
-            tag: typeTag(row.item),
-            title: row.item.title || row.item.url,
-            status: row.item.status,
-            duration: row.item.info?.duration ?? null,
-            live: row.item.info?.live ?? false,
-            heights: row.item.info?.heights ?? null,
-          }
-    ));
+    const summarize = (sections) => sections.map((section) => ({
+      id: section.id,
+      title: section.title,
+      rows: section.rows.map((row) => (
+        row.rowKind === "download"
+          ? {
+              rowKind: "download",
+              key: `download:${row.download.downloadId}`,
+              tag: downloadTag(row.download),
+              title: row.download.title,
+              height: row.download.height ?? null,
+              state: row.download.state,
+              duration: row.download.duration,
+              error: row.download.error,
+            }
+          : {
+              rowKind: "item",
+              key: `item:${row.item.key}`,
+              tag: typeTag(row.item),
+              title: row.item.title || row.item.url,
+              status: row.item.status,
+              duration: row.item.info?.duration ?? null,
+              live: row.item.info?.live ?? false,
+              heights: row.item.info?.heights ?? null,
+            }
+      )),
+    }));
 
     assert.deepEqual(
-      summarize(buildRows(projected.items, projected.downloads)),
-      summarize(buildRows(rawItems, rawDownloads)),
+      summarize(buildSections(projected.items, projected.downloads)),
+      summarize(buildSections(rawItems, rawDownloads)),
     );
   }
 
