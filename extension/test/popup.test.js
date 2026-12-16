@@ -2297,3 +2297,137 @@ test("duration badge renders inside .body between h3.title and .actions and is o
     assert.equal(bodyChildren[1].hasClass("actions"), true);
   }
 });
+
+test("reprobing a failed item keeps focus on the active card across failed, probing, and ready states", async () => {
+  const { doc, list, sent, emitState } = await mountPopup();
+  const failedAlpha = makeItem("alpha", {
+    title: "Failed Video Alpha",
+    status: "failed",
+    error: "Probe timed out",
+    info: null,
+  });
+  const readyBeta = makeItem("beta", { title: "Ready Video Beta" });
+
+  emitState({ items: [failedAlpha, readyBeta] });
+  const [alphaCardBefore, betaCardBefore] = getCards(list);
+  const retryBtn = Array.from(alphaCardBefore.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  assert.ok(retryBtn);
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+  retryBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "reprobe", tabId: 7, key: "alpha" });
+
+  // Transition Alpha to probing while Beta remains a focusable neighbor.
+  const probingAlpha = makeItem("alpha", {
+    title: "Failed Video Alpha",
+    status: "probing",
+    error: null,
+    info: null,
+  });
+  emitState({ items: [probingAlpha, readyBeta] });
+
+  const [alphaProbingCard, betaProbingCard] = getCards(list);
+  const probingDownloadBtn = alphaProbingCard.querySelector("button.primary");
+  const betaDownloadBtn = betaProbingCard.querySelector("button.primary");
+  assert.ok(probingDownloadBtn);
+  assert.equal(probingDownloadBtn.textContent, "Download");
+  assert.equal(probingDownloadBtn.getAttribute("disabled"), null);
+  assert.equal(probingDownloadBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(doc.activeElement, probingDownloadBtn);
+  assert.notEqual(doc.activeElement, betaDownloadBtn);
+
+  // Clicking the probing Download button stays inert.
+  const sentBefore = sent.length;
+  probingDownloadBtn.click();
+  assert.equal(sent.length, sentBefore);
+
+  // Transition Alpha to ready: focus stays on Alpha's enabled Download button.
+  emitState({
+    items: [
+      makeItem("alpha", { title: "Failed Video Alpha", status: "ready" }),
+      readyBeta,
+    ],
+  });
+  const [alphaReadyCard] = getCards(list);
+  const readyDownloadBtn = alphaReadyCard.querySelector("button.primary");
+  assert.ok(readyDownloadBtn);
+  assert.equal(readyDownloadBtn.getAttribute("disabled"), null);
+  assert.equal(readyDownloadBtn.getAttribute("aria-disabled"), null);
+  assert.equal(doc.activeElement, readyDownloadBtn);
+
+  // Edge case: probing resolves to live (no focusable buttons) falls back cleanly to neighbor.
+  emitState({ items: [probingAlpha, readyBeta] });
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.primary"));
+  emitState({
+    items: [
+      makeItem("alpha", {
+        title: "Failed Video Alpha",
+        status: "ready",
+        info: { duration: null, live: true, drm: false, heights: [] },
+      }),
+      readyBeta,
+    ],
+  });
+  assert.equal(doc.activeElement, getCards(list)[1].querySelector("button.primary"));
+});
+
+test("completing cancel restores focus to the item row in On this tab instead of a neighboring active download", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const alphaItem = makeItem("alpha", { title: "Video Alpha" });
+  const betaItem = makeItem("beta", { title: "Other Active Download" });
+  const alphaDl = makeDownload("d-alpha", {
+    itemKey: "alpha",
+    title: "Video Alpha",
+    state: "downloading",
+    percent: 40,
+  });
+  const betaDl = makeDownload("d-beta", {
+    itemKey: "beta",
+    title: "Other Active Download",
+    state: "downloading",
+    percent: 65,
+  });
+
+  emitState({ downloads: [alphaDl, betaDl], items: [alphaItem, betaItem] });
+  const cancelAlphaBtn = getCards(list)[0].querySelector("button.danger");
+  cancelAlphaBtn.focus();
+  assert.equal(doc.activeElement, cancelAlphaBtn);
+
+  // Enter cancelling state: focus stays on Cancelling… button.
+  emitState({
+    downloads: [{ ...alphaDl, state: "cancelling", cancellingFrom: "downloading" }, betaDl],
+    items: [alphaItem, betaItem],
+  });
+  const cancellingBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(cancellingBtn.textContent, "Cancelling…");
+  assert.equal(doc.activeElement, cancellingBtn);
+
+  // Cancel completes: d-alpha disappears and alphaItem returns in On this tab while d-beta stays active.
+  emitState({ downloads: [betaDl], items: [alphaItem, betaItem] });
+  const sections = getSections(list);
+  assert.deepEqual(
+    sections.map((s) => s.querySelector(".section-title").textContent),
+    ["Active downloads", "On this tab"],
+  );
+  const [betaCardAfter, alphaTabCard] = getCards(list);
+  const betaCancelBtn = betaCardAfter.querySelector("button.danger");
+  const alphaDownloadBtn = alphaTabCard.querySelector("button.primary");
+  assert.equal(alphaTabCard.querySelector(".title").textContent.includes("Video Alpha"), true);
+  assert.equal(doc.activeElement, alphaDownloadBtn);
+  assert.notEqual(doc.activeElement, betaCancelBtn);
+
+  // Edge case: cancelled download whose video left the tab falls back to the remaining card.
+  const orphanDl = makeDownload("d-orphan", {
+    itemKey: "gone",
+    title: "Gone Video",
+    state: "cancelling",
+    cancellingFrom: "downloading",
+  });
+  emitState({ downloads: [orphanDl, betaDl], items: [betaItem] });
+  const orphanCancellingBtn = getCards(list)[0].querySelector("button.danger");
+  orphanCancellingBtn.focus();
+  assert.equal(doc.activeElement, orphanCancellingBtn);
+
+  emitState({ downloads: [betaDl], items: [betaItem] });
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
+});

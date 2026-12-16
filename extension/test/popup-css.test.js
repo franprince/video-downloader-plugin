@@ -332,3 +332,16 @@ test("narrow viewport media query stacks cards, compacts thumbnails, and removes
   const titleClearanceBlock = extractBlock(mediaBlock, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
   assert.match(titleClearanceBlock, /\bpadding-right\s*:\s*0(?:px)?\s*(?:;|$)/i);
 });
+
+test(".primary hover style keeps base accent background for aria-disabled=\"true\" buttons", () => {
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.primary:hover\s*\{/);
+
+  const primaryHover = extractBlock(css, /(?:^|\n)\s*\.primary:not\(:disabled\):hover\s*\{/);
+  assert.match(primaryHover, /\bbackground\s*:\s*var\(--accent-hover\)/i);
+
+  const primaryAriaDisabledHover = extractBlock(
+    css,
+    /(?:^|\n)\s*\.primary\[aria-disabled="true"\]:hover\s*\{/,
+  );
+  assert.match(primaryAriaDisabledHover, /\bbackground\s*:\s*var\(--accent\)/i);
+});
