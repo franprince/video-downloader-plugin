@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from bvd.hls import fetch_text as real_fetch_text
+from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
@@ -27,6 +28,8 @@ def req(**kw):
 
 class RunProbeTest(unittest.TestCase):
     def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
         self._tmp = tempfile.TemporaryDirectory()
         self.work = Path(self._tmp.name) / "work"
         self.work.mkdir()
@@ -291,7 +294,7 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
 
-    def test_probe_passes_proxy_flag_and_env(self):
+    def test_probe_passes_proxy_only_via_env(self):
         proxy = "http://bvd:testsecret@127.0.0.1:44444"
         seen_env = {}
         real_popen = __import__("subprocess").Popen
@@ -304,11 +307,13 @@ class RunProbeTest(unittest.TestCase):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"), proxy_url=proxy)
         self.assertTrue(reply["ok"])
         call = self.calls()[0]
-        self.assertIn("--proxy", call)
-        self.assertEqual(call[call.index("--proxy") + 1], proxy)
-        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
-        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertIn("--ignore-config", call)
+        self.assertNotIn("--proxy", call)
+        self.assertFalse(any("testsecret" in arg or proxy in arg for arg in call))
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            self.assertEqual(seen_env.get(key), proxy)
         self.assertEqual(seen_env.get("NO_PROXY"), "")
+        self.assertEqual(seen_env.get("no_proxy"), "")
 
     def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
         class OkHandler(http.server.BaseHTTPRequestHandler):

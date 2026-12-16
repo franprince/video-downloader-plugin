@@ -15,7 +15,7 @@ from bvd.hls import (
     fetch_text,
     hls_summary,
 )
-from bvd.netguard import validate_public_url
+from bvd.netguard import clear_dns_cache, validate_public_url
 
 MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n#EXTINF:6.0,\nc.ts\n#EXTINF:4.5,\nd.ts\n"
 
@@ -48,6 +48,10 @@ class HlsSummaryTest(unittest.TestCase):
 
 
 class FetchTextTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
+
     def test_rejects_non_http_schemes(self):
         for url in ("file:///etc/passwd", "ftp://example.com/x.m3u8", "data:text/plain,#EXTM3U"):
             with self.subTest(url=url), self.assertRaises(ValueError):
