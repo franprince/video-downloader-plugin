@@ -153,6 +153,7 @@ export function createProbeController({
 
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
+    if (!tabs.canAddStream(tabId, media.url)) return;
     const tab = await getTab(tabId).catch(() => null);
     if (!tab) return;
     const item = tabs.addStream(tabId, {
