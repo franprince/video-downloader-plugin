@@ -100,3 +100,19 @@ test(".dismiss meets 24x24px target size, centers content, has hover background,
   assert.ok(parsePx(titleClearanceBlock, "padding-right") >= 28);
 });
 
+test("header is sticky at y=0 with opaque background above scrolling content", () => {
+  const mainBlock = extractBlock(css, /(?:^|\n)\s*main\s*\{/);
+  assert.match(mainBlock, /\boverflow-y\s*:\s*auto\b/i);
+
+  const headerBlock = extractBlock(css, /(?:^|\n)\s*header\s*\{/);
+  assert.match(headerBlock, /\bposition\s*:\s*sticky\b/i);
+  assert.match(headerBlock, /\btop\s*:\s*0\b/i);
+  assert.match(headerBlock, /\bbackground\s*:\s*var\(--bg\)/i);
+  assert.match(headerBlock, /\bz-index\s*:\s*\d+/i);
+});
+
+test(".section-action meets 24px minimum target height", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.section-action\s*\{/);
+  assert.ok(parsePx(block, "min-height") >= 24);
+});
+

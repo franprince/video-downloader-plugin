@@ -263,6 +263,9 @@ function handlePopup(port, msg) {
     case "dismiss":
       downloads.dismiss(msg.downloadId);
       break;
+    case "clearFinished":
+      downloads.clearFinished();
+      break;
     case "reconnect":
       startHelper();
       break;
