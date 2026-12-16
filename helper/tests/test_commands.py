@@ -11,6 +11,8 @@ from bvd.commands import (
     PROGRESS_TEMPLATE,
     build_download_cmd,
     build_probe_cmd,
+    decode_json_value,
+    parse_json_values,
 )
 from bvd.probe import _parse_probe_stdout, parse_probe
 from bvd.ytdlp_plugins import PLUGIN_DIR
@@ -453,6 +455,41 @@ class FfmpegGuardPluginTest(unittest.TestCase):
         ):
             with self.subTest(info=info):
                 ffmpeg_guard._reject_network_inputs(info)
+
+
+class JsonParsingTest(unittest.TestCase):
+    def test_parse_json_values_single_and_multiple(self):
+        self.assertEqual(parse_json_values('"/tmp/out.mp4"'), ["/tmp/out.mp4"])
+        self.assertEqual(
+            parse_json_values('"133" {"status": "downloading", "downloaded_bytes": 10}'),
+            ["133", {"status": "downloading", "downloaded_bytes": 10}],
+        )
+        self.assertEqual(
+            parse_json_values('  {"title": "A"}\t[{"height": 720}]  \n'),
+            [{"title": "A"}, [{"height": 720}]],
+        )
+
+    def test_parse_json_values_empty_or_whitespace(self):
+        self.assertEqual(parse_json_values(""), [])
+        self.assertEqual(parse_json_values("   \t\n "), [])
+
+    def test_parse_json_values_raises_value_error_on_malformed_or_trailing_token(self):
+        for bad in ("not json", "{broken", '{"title": "C"} NA'):
+            with self.subTest(text=bad):
+                with self.assertRaises(ValueError):
+                    parse_json_values(bad)
+
+    def test_decode_json_value_decodes_prefix_and_returns_end_index(self):
+        payload = '{"title": "C"} NA'
+        value, end = decode_json_value(payload)
+        self.assertEqual(value, {"title": "C"})
+        self.assertEqual(payload[end:], " NA")
+
+    def test_decode_json_value_raises_value_error_on_invalid_input(self):
+        for bad in ("", "   {}", "{broken", "NA"):
+            with self.subTest(text=bad):
+                with self.assertRaises(ValueError):
+                    decode_json_value(bad)
 
 
 if __name__ == "__main__":
