@@ -953,7 +953,25 @@ function resetCopyButton() {
     clearTimeout(copyResetTimer);
     copyResetTimer = null;
   }
-  if (copyCommandBtn) copyCommandBtn.textContent = "Copy command";
+  if (copyCommandBtn) {
+    copyCommandBtn.textContent = "Copy command";
+    copyCommandBtn.removeAttribute("data-copy-state");
+  }
+}
+
+function selectBannerFixCommand() {
+  const codeEl = banner.querySelector(".banner-fix")?.querySelector("code");
+  if (!codeEl || typeof document.createRange !== "function" || typeof globalThis.getSelection !== "function") {
+    return;
+  }
+  const selection = globalThis.getSelection();
+  if (!selection || typeof selection.removeAllRanges !== "function" || typeof selection.addRange !== "function") {
+    return;
+  }
+  const range = document.createRange();
+  range.selectNodeContents(codeEl);
+  selection.removeAllRanges();
+  selection.addRange(range);
 }
 
 function renderBanner(helper) {
@@ -1129,11 +1147,17 @@ if (copyCommandBtn) {
       copyCommandBtn.textContent = "Copied";
       liveAnnouncer.announce([{ politeness: "polite", text: "Command copied to clipboard" }]);
       copyResetTimer = setTimeout(() => {
-        copyCommandBtn.textContent = "Copy command";
-        copyResetTimer = null;
+        resetCopyButton();
       }, 2000);
     } catch {
-      liveAnnouncer.announce([{ politeness: "polite", text: "Could not copy command" }]);
+      resetCopyButton();
+      copyCommandBtn.textContent = "Copy failed";
+      copyCommandBtn.setAttribute("data-copy-state", "error");
+      selectBannerFixCommand();
+      liveAnnouncer.announce([{ politeness: "assertive", text: "Could not copy command" }]);
+      copyResetTimer = setTimeout(() => {
+        resetCopyButton();
+      }, 2000);
     }
   });
 }
