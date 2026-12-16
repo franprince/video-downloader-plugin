@@ -30,6 +30,28 @@ class _InflightLookup:
         self.error: BaseException | None = None
 
 
+def _ttl_cache_put(cache: OrderedDict, key, value, now: float, ttl: float, max_entries: int) -> None:
+    if len(cache) >= max_entries and key not in cache:
+        for k in [k for k, (exp, _) in cache.items() if exp <= now]:
+            del cache[k]
+        while len(cache) >= max_entries:
+            cache.popitem(last=False)
+    cache[key] = (now + ttl, value)
+    cache.move_to_end(key)
+
+
+def _ttl_cache_get(cache: OrderedDict, key, now: float, *, touch: bool = False):
+    cached = cache.get(key)
+    if cached is not None:
+        expires_at, value = cached
+        if expires_at > now:
+            if touch:
+                cache.move_to_end(key)
+            return value
+        del cache[key]
+    return None
+
+
 _DNS_CACHE_LOCK = threading.Lock()
 _DNS_CACHE: OrderedDict[str, tuple[float, tuple[str, ...]]] = OrderedDict()
 _DNS_INFLIGHT: dict[str, _InflightLookup] = {}
@@ -59,16 +81,8 @@ def _validate_addrs(addrs: tuple[str, ...], hostname: str, source: str) -> None:
 def _store_dns_cache(cache_key: str, addrs: tuple[str, ...], generation: int) -> None:
     now = time.monotonic()
     with _DNS_CACHE_LOCK:
-        if _DNS_CACHE_GENERATION != generation:
-            return
-        if len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES and cache_key not in _DNS_CACHE:
-            expired = [k for k, (exp, _) in _DNS_CACHE.items() if exp <= now]
-            for k in expired:
-                del _DNS_CACHE[k]
-            while len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES:
-                _DNS_CACHE.popitem(last=False)
-        _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL, addrs)
-        _DNS_CACHE.move_to_end(cache_key)
+        if _DNS_CACHE_GENERATION == generation:
+            _ttl_cache_put(_DNS_CACHE, cache_key, addrs, now, _DNS_CACHE_TTL, _DNS_CACHE_MAX_ENTRIES)
 
 
 def is_public_ip(addr: str) -> bool:
@@ -129,13 +143,9 @@ def validate_public_url(
     cache_key = hostname.lower()
     now = time.monotonic()
     with _DNS_CACHE_LOCK:
-        cached = _DNS_CACHE.get(cache_key)
-        if cached is not None:
-            expires_at, cached_addrs = cached
-            if expires_at > now:
-                _DNS_CACHE.move_to_end(cache_key)
-                return cached_addrs
-            del _DNS_CACHE[cache_key]
+        cached_addrs = _ttl_cache_get(_DNS_CACHE, cache_key, now, touch=True)
+        if cached_addrs is not None:
+            return cached_addrs
 
         inflight = _DNS_INFLIGHT.get(cache_key)
         if inflight is None:
@@ -192,7 +202,7 @@ def abort_socket(sock: socket.socket) -> None:
 
 
 _FAILED_ADDRS_LOCK = threading.Lock()
-_FAILED_ADDRS: OrderedDict[tuple[str, int], float] = OrderedDict()
+_FAILED_ADDRS: OrderedDict[tuple[str, int], tuple[float, bool]] = OrderedDict()
 
 
 def clear_failed_addr_cache() -> None:
@@ -202,17 +212,9 @@ def clear_failed_addr_cache() -> None:
 
 
 def _record_connect_failure(addr: str, port: int) -> None:
-    key = (addr, port)
     now = time.monotonic()
     with _FAILED_ADDRS_LOCK:
-        if len(_FAILED_ADDRS) >= _FAILED_ADDR_MAX_ENTRIES and key not in _FAILED_ADDRS:
-            expired = [k for k, exp in _FAILED_ADDRS.items() if exp <= now]
-            for k in expired:
-                del _FAILED_ADDRS[k]
-            while len(_FAILED_ADDRS) >= _FAILED_ADDR_MAX_ENTRIES:
-                _FAILED_ADDRS.popitem(last=False)
-        _FAILED_ADDRS[key] = now + _FAILED_ADDR_TTL
-        _FAILED_ADDRS.move_to_end(key)
+        _ttl_cache_put(_FAILED_ADDRS, (addr, port), True, now, _FAILED_ADDR_TTL, _FAILED_ADDR_MAX_ENTRIES)
 
 
 def _clear_connect_failure(addr: str, port: int) -> None:
@@ -237,14 +239,10 @@ def _order_connect_candidates(addrs: tuple[str, ...], port: int) -> list[str]:
     failed: list[str] = []
     with _FAILED_ADDRS_LOCK:
         for addr in interleaved:
-            key = (addr, port)
-            exp = _FAILED_ADDRS.get(key)
-            if exp is not None:
-                if exp > now:
-                    failed.append(addr)
-                    continue
-                del _FAILED_ADDRS[key]
-            healthy.append(addr)
+            if _ttl_cache_get(_FAILED_ADDRS, (addr, port), now) is not None:
+                failed.append(addr)
+            else:
+                healthy.append(addr)
     return healthy + failed
 
 

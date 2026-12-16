@@ -1260,6 +1260,48 @@ class NetguardDnsCacheTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 netguard.validate_public_url("http://portcheck.example:99999/a")
 
+    def test_dns_cache_sweeps_expired_evicts_lru_and_updates_in_place_at_capacity(self):
+        now = [1000.0]
+        ips = {
+            "a.example": "93.184.216.1",
+            "b.example": "93.184.216.2",
+            "c.example": "93.184.216.3",
+            "d.example": "93.184.216.4",
+        }
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ips[host], port))]
+
+        with mock.patch("bvd.netguard._DNS_CACHE_MAX_ENTRIES", 2), \
+             mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            netguard.validate_public_url("https://a.example/1")
+            now[0] = 1005.0
+            netguard.validate_public_url("https://b.example/1")
+            # Hit on a.example refreshes its LRU position ahead of b.example.
+            now[0] = 1006.0
+            self.assertEqual(netguard.validate_public_url("https://a.example/2"), ("93.184.216.1",))
+            # Inserting c.example at capacity evicts least-recently-used b.example.
+            now[0] = 1007.0
+            netguard.validate_public_url("https://c.example/1")
+            self.assertEqual(list(netguard._DNS_CACHE), ["a.example", "c.example"])
+
+            # Updating an existing key at capacity refreshes it without evicting c.example.
+            now[0] = 1008.0
+            netguard._store_dns_cache("a.example", ("93.184.216.99",), netguard._DNS_CACHE_GENERATION)
+            self.assertEqual(list(netguard._DNS_CACHE), ["c.example", "a.example"])
+
+            # Once c.example expires, inserting d.example sweeps c.example and keeps a.example.
+            now[0] = 1007.0 + netguard._DNS_CACHE_TTL
+            netguard.validate_public_url("https://d.example/1")
+            self.assertEqual(list(netguard._DNS_CACHE), ["a.example", "d.example"])
+
+    def test_store_dns_cache_skips_write_after_generation_change(self):
+        generation = netguard._DNS_CACHE_GENERATION
+        netguard.clear_dns_cache()
+        netguard._store_dns_cache("stale.example", ("93.184.216.34",), generation)
+        self.assertEqual(len(netguard._DNS_CACHE), 0)
+
 
 class ConnectPinnedRacingTest(unittest.TestCase):
     def setUp(self):
@@ -1355,6 +1397,52 @@ class ConnectPinnedRacingTest(unittest.TestCase):
              mock.patch("bvd.netguard.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
             with self.assertRaises(ConnectionRefusedError):
                 netguard.connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
+
+    def test_failed_addr_cache_sweeps_expired_evicts_lru_and_updates_in_place_at_capacity(self):
+        now = [2000.0]
+        with mock.patch("bvd.netguard._FAILED_ADDR_MAX_ENTRIES", 2), \
+             mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]):
+            netguard._record_connect_failure("198.51.100.1", 443)
+            now[0] = 2005.0
+            netguard._record_connect_failure("198.51.100.2", 443)
+
+            # Updating an existing key at capacity refreshes recency without evicting other entries.
+            now[0] = 2006.0
+            netguard._record_connect_failure("198.51.100.1", 443)
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.2", 443), ("198.51.100.1", 443)])
+
+            # Inserting a new key at capacity with no expired entries evicts the oldest entry.
+            now[0] = 2007.0
+            netguard._record_connect_failure("198.51.100.3", 443)
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.1", 443), ("198.51.100.3", 443)])
+
+            # Once .1 expires, inserting .4 sweeps .1 and retains unexpired .3.
+            now[0] = 2006.0 + netguard._FAILED_ADDR_TTL
+            netguard._record_connect_failure("198.51.100.4", 443)
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.3", 443), ("198.51.100.4", 443)])
+
+    def test_order_connect_candidates_expires_stale_entries_without_reordering_failed_cache(self):
+        now = [3000.0]
+        with mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]):
+            netguard._record_connect_failure("198.51.100.1", 443)
+            now[0] = 3010.0
+            netguard._record_connect_failure("198.51.100.2", 443)
+
+            # Reading an active failed entry demotes it without touching its LRU position.
+            now[0] = 3020.0
+            self.assertEqual(
+                _order_connect_candidates(("198.51.100.1", "198.51.100.3"), 443),
+                ["198.51.100.3", "198.51.100.1"],
+            )
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.1", 443), ("198.51.100.2", 443)])
+
+            # Reading an expired entry treats it as healthy and deletes it from the cache.
+            now[0] = 3000.0 + netguard._FAILED_ADDR_TTL
+            self.assertEqual(
+                _order_connect_candidates(("198.51.100.1", "198.51.100.2"), 443),
+                ["198.51.100.1", "198.51.100.2"],
+            )
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.2", 443)])
 
 
 if __name__ == "__main__":
