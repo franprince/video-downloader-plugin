@@ -47,12 +47,25 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     }
   }
 
+  function scrollMenuIntoView(menu) {
+    if (typeof menu.scrollIntoView !== "function") return;
+    const prefersReducedMotion = Boolean(
+      doc?.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+    );
+    menu.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+    });
+  }
+
   function open(key, { focusIndex = null } = {}) {
     const entry = menus.get(key);
     if (!entry) return;
     if (openKey !== null && openKey !== key) close();
     openKey = key;
     applyState(key);
+    scrollMenuIntoView(entry.menu);
     const items = getItems(entry.menu);
     if (items.length === 0) return;
     const targetIndex = focusIndex !== null
