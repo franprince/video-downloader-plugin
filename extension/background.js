@@ -86,14 +86,15 @@ chrome.webRequest.onHeadersReceived.addListener(
 const thumbnailCache = createTabThumbnailCache({
   fetchThumbnail: async (tabId) => {
     const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
-    return frame?.result?.thumbnail ?? null;
+    const thumbnail = frame?.result?.thumbnail ?? null;
+    return thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null;
   },
 });
 
 async function addThumbnail(tabId, key) {
   try {
     const thumbnail = await thumbnailCache.get(tabId);
-    tabs.setItemMeta(tabId, key, { thumbnail });
+    tabs.setItemMeta(tabId, key, { thumbnail: thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null });
   } catch {
     // Some pages can't be scripted; the popup shows a placeholder instead.
   }
@@ -124,7 +125,7 @@ async function checkSite(tabId, frameId, url) {
   if (!tab) return;
   // An embedded player (e.g. player.vimeo.com in an iframe) needs the embedding page as Referer.
   const item = tabs.addSite(tabId, {
-    url, pageUrl: frameId === 0 ? url : tab.url, referer: frameId === 0 ? null : tab.url, extractor,
+    url, pageUrl: frameId === 0 ? url : tab.url, referer: frameId === 0 ? null : tab.url, extractor, title: tab.title,
   });
   if (item) probe(tabId, item);
 }

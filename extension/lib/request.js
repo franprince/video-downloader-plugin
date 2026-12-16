@@ -1,5 +1,7 @@
 // What the helper needs to replay a request: a few headers and the browser's cookies.
 
+import { PSL_RULES } from "./psl-data.js";
+
 const REPLAY_HEADERS = { referer: "Referer", origin: "Origin", "user-agent": "User-Agent" };
 
 export function pickReplayHeaders(requestHeaders) {
@@ -11,18 +13,25 @@ export function pickReplayHeaders(requestHeaders) {
   return picked;
 }
 
-// Common two-label public suffixes so e.g. foo.co.uk and bar.co.uk are not treated as same-site.
-const MULTI_PART_SUFFIXES = new Set([
-  "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
-  "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
-  "com.au", "net.au", "org.au", "edu.au", "gov.au",
-  "co.nz", "net.nz", "org.nz",
-  "com.br", "net.br", "org.br",
-  "com.cn", "net.cn", "org.cn",
-  "com.tw", "com.hk", "com.sg", "com.mx",
-  "co.kr", "co.in", "co.za", "co.id", "co.il",
-  "com.ar", "com.tr", "com.ua",
-]);
+// Lazily indexed Public Suffix List rules (ICANN + PRIVATE), grouped by TLD.
+let pslRawByTld = null;
+const pslRulesByTld = new Map();
+
+function getTldRules(tld) {
+  if (!pslRawByTld) {
+    pslRawByTld = new Map();
+    for (const line of PSL_RULES.split("\n")) {
+      const sep = line.indexOf(":");
+      if (sep > 0) pslRawByTld.set(line.slice(0, sep), line.slice(sep + 1));
+    }
+  }
+  let rules = pslRulesByTld.get(tld);
+  if (rules !== undefined) return rules;
+  const raw = pslRawByTld.get(tld);
+  rules = raw ? new Set(raw.split(",")) : null;
+  pslRulesByTld.set(tld, rules);
+  return rules;
+}
 
 export function parseHttpUrl(url, { requireString = true } = {}) {
   if (requireString && typeof url !== "string") return null;
@@ -50,12 +59,30 @@ function isIpHost(host) {
 
 function siteKey(host) {
   const labels = host.split(".");
-  if (labels.length <= 2) return host;
-  const lastTwo = labels.slice(-2).join(".");
-  if (MULTI_PART_SUFFIXES.has(lastTwo) && labels.length >= 3) {
-    return labels.slice(-3).join(".");
+  const n = labels.length;
+  if (n < 2 || labels.some((l) => !l)) return null;
+  const tldRules = getTldRules(labels[n - 1]);
+  let suffixLen = 1;
+  if (tldRules) {
+    for (let m = n; m >= 2; m--) {
+      const prefix = labels.slice(n - m, n - 1).join(".");
+      if (tldRules.has("!" + prefix)) {
+        return labels.slice(n - m).join(".");
+      }
+      if (suffixLen === 1) {
+        if (tldRules.has(prefix)) {
+          suffixLen = m;
+        } else {
+          const wild = m === 2 ? "*" : "*." + labels.slice(n - m + 1, n - 1).join(".");
+          if (tldRules.has(wild)) {
+            suffixLen = m;
+          }
+        }
+      }
+    }
   }
-  return lastTwo;
+  if (n <= suffixLen) return null;
+  return labels.slice(n - suffixLen - 1).join(".");
 }
 
 // Schemefully same-site check: matching http/https scheme and either exact IP/localhost host
@@ -70,7 +97,9 @@ export function isSameSite(urlA, urlB) {
   if (hostA === hostB) return true;
   if (hostA === "localhost" || hostB === "localhost" || isIpHost(hostA) || isIpHost(hostB)) return false;
   if (!hostA.includes(".") || !hostB.includes(".")) return false;
-  return siteKey(hostA) === siteKey(hostB);
+  const siteA = siteKey(hostA);
+  const siteB = siteKey(hostB);
+  return siteA !== null && siteA === siteB;
 }
 
 // URLs to ask chrome.cookies.getAll({url}) about: unique http(s) URLs with fragments stripped.

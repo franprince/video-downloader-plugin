@@ -965,7 +965,18 @@ test("renders grouped section headers, Clear finished action, and restores focus
 });
 
 test("banner handles missing, deps, and connecting statuses exclusively without showing empty state", async () => {
-  const { banner, bannerFix, bannerActions, empty, emitState } = await mountPopup();
+  const { banner, bannerFix, bannerActions, empty, livePolite, liveAssertive, emitState } = await mountPopup();
+
+  // initial connecting announces politely and stays silent in #live-assertive
+  emitState({ helper: { status: "connecting", message: null, fix: null } });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner connecting");
+  assert.equal(banner.querySelector(".banner-message").textContent, "Connecting to helper…");
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(bannerActions.hidden, true);
+  assert.equal(empty.hidden, true);
+  assert.equal(liveAssertive.textContent, "");
+  assert.equal(livePolite.textContent, "Connecting to helper…");
 
   // missing
   emitState({
@@ -981,6 +992,10 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(bannerActions.hidden, false);
   assert.equal(banner.querySelector("code").textContent, "./install.sh");
   assert.equal(empty.hidden, true);
+  assert.equal(
+    liveAssertive.textContent,
+    "The helper isn't installed or didn't start (not found). Run ./install.sh in the brave-video-downloader folder.",
+  );
 
   // deps
   emitState({
@@ -996,8 +1011,14 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(bannerActions.hidden, false);
   assert.equal(banner.querySelector("code").textContent, "sudo dnf install yt-dlp ffmpeg");
   assert.equal(empty.hidden, true);
+  assert.equal(
+    liveAssertive.textContent,
+    "Missing: yt-dlp, ffmpeg. Install with: sudo dnf install yt-dlp ffmpeg",
+  );
 
-  // connecting
+  // connecting after error announces politely and does not write to #live-assertive
+  liveAssertive.textContent = "";
+  livePolite.textContent = "";
   emitState({ helper: { status: "connecting", message: null, fix: null } });
   assert.equal(banner.hidden, false);
   assert.equal(banner.className, "banner connecting");
@@ -1005,6 +1026,8 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(bannerFix.hidden, true);
   assert.equal(bannerActions.hidden, true);
   assert.equal(empty.hidden, true);
+  assert.equal(liveAssertive.textContent, "");
+  assert.equal(livePolite.textContent, "Connecting to helper…");
 
   // ok with no rows -> shows empty state and hides banner
   emitState({ helper: { status: "ok", message: null, fix: null } });
@@ -1172,7 +1195,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
 });
 
-test("popup.html defines header h1, single main landmark containing banner/list/empty, and alert banner", () => {
+test("popup.html defines header h1, single main landmark containing banner/list/empty, non-live region banner, and live regions", () => {
   const html = readFileSync(new URL("../popup/popup.html", import.meta.url), "utf8");
 
   const h1Matches = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) || [];
@@ -1189,10 +1212,29 @@ test("popup.html defines header h1, single main landmark containing banner/list/
   assert.match(mainBody, /id="list"/);
   assert.match(mainBody, /id="empty"/);
 
+  const emptySection = mainBody.match(/<section\b[^>]*id="empty"[^>]*>([\s\S]*?)<\/section>/i);
+  assert.ok(emptySection);
+  assert.match(
+    emptySection[1],
+    /<p\b[^>]*class="empty-hint"[^>]*>Play a video on this page or open a supported video site\.<\/p>/i,
+  );
+
   const bannerTag = mainBody.match(/<section\b[^>]*id="banner"[^>]*>/i);
   assert.ok(bannerTag);
-  assert.match(bannerTag[0], /\brole="alert"/);
-  assert.match(bannerTag[0], /\baria-live="assertive"/);
+  assert.match(bannerTag[0], /\brole="region"/);
+  assert.match(bannerTag[0], /\baria-label="Helper status"/);
+  assert.doesNotMatch(bannerTag[0], /\brole="alert"/);
+  assert.doesNotMatch(bannerTag[0], /\baria-live=/i);
+
+  const livePoliteTag = mainBody.match(/<div\b[^>]*id="live-polite"[^>]*>/i);
+  assert.ok(livePoliteTag);
+  assert.match(livePoliteTag[0], /\brole="status"/);
+  assert.match(livePoliteTag[0], /\baria-live="polite"/);
+
+  const liveAssertiveTag = mainBody.match(/<div\b[^>]*id="live-assertive"[^>]*>/i);
+  assert.ok(liveAssertiveTag);
+  assert.match(liveAssertiveTag[0], /\brole="alert"/);
+  assert.match(liveAssertiveTag[0], /\baria-live="assertive"/);
 });
 
 test("card buttons and quality menus expose contextual accessible names unique per video title", async () => {
@@ -1374,6 +1416,181 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
 });
 
+test("helper connecting, missing, deps, and recovery disable/re-enable helper-dependent actions while keeping local controls active", async () => {
+  const { list, sent, copyCommand, reconnect, livePolite, liveAssertive, emitState } = await mountPopup();
+  const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
+
+  const activeDl = makeDownload("d-active", { state: "downloading", percent: 40 });
+  const mergingDl = makeDownload("d-merge", { state: "merging" });
+  const tabItem = makeItem("item-ready");
+  const failedItem = makeItem("item-fail", { status: "failed", error: "HTTP 403", info: null });
+  const doneDl = makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" });
+  const errDl = makeDownload("d-err", { state: "error", error: longError });
+
+  const fixture = {
+    downloads: [activeDl, mergingDl, doneDl, errDl],
+    items: [tabItem, failedItem],
+  };
+
+  function getControls() {
+    const cards = list.children.filter((el) => el.hasClass("card"));
+    const [activeCard, mergingCard, readyCard, failedItemCard, doneCard, errDlCard] = cards;
+    const recentHeader = list.children.filter((el) => el.hasClass("section-header"))[2];
+    return {
+      cancelActive: activeCard.querySelector("button.danger"),
+      cancelMerging: mergingCard.querySelector("button.danger"),
+      downloadBtn: readyCard.querySelector("button.primary"),
+      caretBtn: readyCard.querySelector("button.caret"),
+      retryItemBtn: failedItemCard.querySelector("button.secondary"),
+      showBtn: doneCard.querySelector("button.reveal"),
+      dismissDoneBtn: doneCard.querySelector("button.dismiss"),
+      retryDlBtn: errDlCard.querySelector("button.secondary"),
+      showDetailsBtn: errDlCard.querySelector("button.error-toggle"),
+      dismissErrBtn: errDlCard.querySelector("button.dismiss"),
+      clearFinishedBtn: recentHeader.querySelector(".section-action"),
+    };
+  }
+
+  // 1. connecting -> polite live region only, assertive stays empty, helper-dependent buttons disabled with connecting tooltip
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+    ...fixture,
+  });
+  assert.equal(livePolite.textContent, "Connecting to helper…");
+  assert.equal(liveAssertive.textContent, "");
+
+  let c = getControls();
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    assert.equal(btn.getAttribute("disabled"), "");
+    assert.equal(btn.getAttribute("title"), "Connecting to helper…");
+  }
+  const sentBefore = sent.length;
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    btn.click();
+  }
+  assert.equal(sent.length, sentBefore);
+
+  // Local controls remain enabled
+  assert.equal(c.dismissDoneBtn.getAttribute("disabled"), null);
+  assert.equal(c.dismissErrBtn.getAttribute("disabled"), null);
+  assert.equal(c.showDetailsBtn.getAttribute("disabled"), null);
+  assert.equal(c.clearFinishedBtn.getAttribute("disabled"), null);
+
+  // 2. missing -> assertive live region receives helper error, tooltips update to "Helper unavailable"
+  emitState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (not found).",
+      fix: "./install.sh",
+    },
+    ...fixture,
+  });
+  assert.match(liveAssertive.textContent, /The helper isn't installed or didn't start/);
+
+  c = getControls();
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    assert.equal(btn.getAttribute("disabled"), "");
+    assert.equal(btn.getAttribute("title"), "Helper unavailable");
+  }
+
+  // Local controls work during outage: Show details, Dismiss, Clear finished, Try again, Copy command
+  c.showDetailsBtn.click();
+  assert.equal(c.showDetailsBtn.textContent, "Hide details");
+  c.showDetailsBtn.click();
+  assert.equal(c.showDetailsBtn.textContent, "Show details");
+
+  c.dismissDoneBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "dismiss", downloadId: "d-done" });
+  c.clearFinishedBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "clearFinished" });
+  assert.equal(copyCommand.getAttribute("disabled"), null);
+  assert.equal(reconnect.getAttribute("disabled"), null);
+  reconnect.click();
+  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+
+  // 3. deps -> assertive live region receives deps error, helper-dependent buttons stay disabled
+  emitState({
+    helper: {
+      status: "deps",
+      message: "Missing: yt-dlp",
+      fix: "sudo dnf install yt-dlp",
+    },
+    ...fixture,
+  });
+  assert.equal(liveAssertive.textContent, "Missing: yt-dlp. Install with: sudo dnf install yt-dlp");
+  c = getControls();
+  assert.equal(c.downloadBtn.getAttribute("disabled"), "");
+  assert.equal(c.showBtn.getAttribute("disabled"), "");
+
+  // 4. recovery to ok -> all helper-dependent buttons re-enable and restore normal titles and handlers
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    ...fixture,
+  });
+  c = getControls();
+  for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
+    assert.equal(btn.getAttribute("disabled"), null);
+  }
+  assert.equal(c.caretBtn.getAttribute("title"), "Other qualities");
+  assert.equal(c.showBtn.getAttribute("title"), "/tmp/done.mp4");
+
+  c.showBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d-done", path: "/tmp/done.mp4" });
+  c.downloadBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "item-ready", height: null });
+});
+
+test("helper disconnect closes open quality menu, disables Download and caret, and restores focus cleanly", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const item = makeItem("multi-1");
+
+  // 1. Only a tab item is present: open quality menu and focus a menuitem.
+  emitState({ helper: { status: "ok" }, items: [item] });
+  const caret = list.children[1].querySelector("button.caret");
+  const menu = list.children[1].querySelector(".menu");
+  caret.click();
+  assert.equal(menu.hidden, false);
+  const firstMenuItem = menu.querySelectorAll('[role="menuitem"]')[0];
+  firstMenuItem.focus();
+  assert.equal(doc.activeElement, firstMenuItem);
+
+  // Helper disconnects -> menu closes, Download and caret disable, focus falls back to #list.
+  emitState({
+    helper: { status: "missing", message: "Helper disconnected.", fix: "./install.sh" },
+    items: [item],
+  });
+  const disabledCard = list.children[1];
+  const disabledDownload = disabledCard.querySelector("button.primary");
+  const disabledCaret = disabledCard.querySelector("button.caret");
+  const closedMenu = disabledCard.querySelector(".menu");
+  assert.equal(disabledDownload.getAttribute("disabled"), "");
+  assert.equal(disabledCaret.getAttribute("disabled"), "");
+  assert.equal(closedMenu.hidden, true);
+  assert.equal(disabledCaret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, list);
+
+  // Clicking disabled caret does not re-open menu.
+  disabledCaret.click();
+  assert.equal(closedMenu.hidden, true);
+
+  // 2. When another card has an enabled local button (e.g. Dismiss), focus moves to that valid control.
+  const doneDl = makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" });
+  emitState({ helper: { status: "ok" }, items: [item], downloads: [doneDl] });
+  const caret2 = list.children[1].querySelector("button.caret");
+  caret2.click();
+  const menuItem2 = list.children[1].querySelectorAll('[role="menuitem"]')[0];
+  menuItem2.focus();
+
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+    items: [item],
+    downloads: [doneDl],
+  });
+  assert.equal(list.children[1].querySelector(".menu").hidden, true);
+  const dismissBtn = list.children[3].querySelector("button.dismiss");
+  assert.equal(doc.activeElement, dismissBtn);
+});
+
 test("downloading to merging keeps focus on Cancel button and updates #live-polite", async () => {
   const { doc, list, livePolite, emitState } = await mountPopup();
 
@@ -1397,4 +1614,84 @@ test("downloading to merging keeps focus on Cancel button and updates #live-poli
   assert.equal(cancelAfter.id, cancelBefore.id);
   assert.equal(doc.activeElement, cancelAfter);
   assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
+});
+
+test("download cards render inline resolution tags beside source tags across all states and rebuild when height changes", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const dlActive = makeDownload("d-active", { state: "downloading", height: 1080, percent: 45 });
+  const dlMerging = makeDownload("d-merge", { state: "merging", height: 720 });
+  const dlDone = makeDownload("d-done", { state: "done", height: null, path: "/tmp/best.mp4" });
+  const dlLegacyError = makeDownload("d-err", { state: "error", error: "Connection reset" });
+  delete dlLegacyError.height;
+  const tabItem = makeItem("tab-item");
+
+  emitState({
+    downloads: [dlActive, dlMerging, dlDone, dlLegacyError],
+    items: [tabItem],
+  });
+
+  const cards = list.children.filter((el) => el.hasClass("card"));
+  assert.equal(cards.length, 5);
+
+  const checkDownloadTags = (cardEl, expectedSource, expectedQuality) => {
+    const titleChildren = cardEl.querySelector("h3.title").children;
+    assert.equal(titleChildren[0].hasClass("tag"), true);
+    assert.equal(titleChildren[0].textContent, expectedSource);
+    assert.equal(titleChildren[1].hasClass("tag"), true);
+    assert.equal(titleChildren[1].hasClass("quality-tag"), true);
+    assert.equal(titleChildren[1].textContent, expectedQuality);
+  };
+
+  checkDownloadTags(cards[0], "YouTube", "1080p");
+  checkDownloadTags(cards[1], "YouTube", "720p");
+  // Tab item card does not render a resolution tag in the title line.
+  assert.equal(cards[2].querySelector(".quality-tag"), null);
+  checkDownloadTags(cards[3], "YouTube", "Best");
+  checkDownloadTags(cards[4], "YouTube", "Best");
+
+  // Changing height on a download triggers a rebuild and updates the resolution tag.
+  const activeCardBefore = cards[0];
+  emitState({
+    downloads: [{ ...dlActive, height: 480 }, dlMerging, dlDone, dlLegacyError],
+    items: [tabItem],
+  });
+  const activeCardAfter = list.children.filter((el) => el.hasClass("card"))[0];
+  assert.notEqual(activeCardAfter, activeCardBefore);
+  checkDownloadTags(activeCardAfter, "YouTube", "480p");
+});
+
+test("completed cards render Saved beside Show in folder, swap to reveal_error, and restore Saved on retry", async () => {
+  const { list, emitState, emitMessage } = await mountPopup();
+  const doneDl = makeDownload("d-done", { state: "done", height: 720, path: "/tmp/keynote.mp4" });
+  const errDl = makeDownload("d-err", { state: "error", height: 1080, error: "Connection reset" });
+
+  emitState({ downloads: [doneDl, errDl] });
+
+  const doneCard = list.children[1];
+  const errCard = list.children[2];
+
+  const savedEl = doneCard.querySelector(".status-saved");
+  assert.ok(savedEl);
+  assert.equal(savedEl.textContent, "Saved");
+  assert.equal(doneCard.querySelector(".reveal-error"), null);
+
+  // Saved appears before Show in folder in .actions
+  const actionChildren = doneCard.querySelector(".actions").children;
+  assert.equal(actionChildren[0], savedEl);
+  assert.equal(actionChildren[1].textContent, "Show in folder");
+
+  // Failed cards do not show Saved
+  assert.equal(errCard.querySelector(".status-saved"), null);
+
+  // reveal_error replaces Saved until Show in folder is clicked again
+  emitMessage({ type: "reveal_error", downloadId: "d-done", message: "File not found" });
+  const updatedDoneCard = list.children[1];
+  assert.equal(updatedDoneCard.querySelector(".status-saved"), null);
+  assert.equal(updatedDoneCard.querySelector(".reveal-error").textContent, "File not found");
+
+  updatedDoneCard.querySelector("button.reveal").click();
+  const restoredDoneCard = list.children[1];
+  assert.equal(restoredDoneCard.querySelector(".reveal-error"), null);
+  assert.equal(restoredDoneCard.querySelector(".status-saved").textContent, "Saved");
 });

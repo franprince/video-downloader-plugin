@@ -9,6 +9,7 @@
   --danger: #b82329;
   --danger-hover: #d0343a;
   --error-text: #ff8086;
+  --success-text: #4de082;
   --track: #3a3c42;
   --tag: #45474e;
   --radius: 10px;
@@ -149,9 +150,19 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
   vertical-align: 1px;
 }
 .tag.live { background: var(--danger); color: #fff; }
+.tag.quality-tag {
+  background: #52555e;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; min-height: 28px; }
 .actions .reveal { margin-left: auto; flex-shrink: 0; }
+.status-saved {
+  color: var(--success-text);
+  font-size: 12px;
+  font-weight: 600;
+}
 .quality { margin-left: auto; color: var(--muted); font-weight: 600; }
 .muted { color: var(--muted); }
 .error {
@@ -211,11 +222,11 @@ button:focus-visible {
 .primary { background: var(--accent); }
 .primary:not(:disabled):hover { background: var(--accent-hover); }
 .danger { background: var(--danger); }
-.danger:hover { background: var(--danger-hover); }
+.danger:not(:disabled):hover { background: var(--danger-hover); }
 .secondary,
 .error-toggle { background: var(--tag); }
-.secondary:hover,
-.error-toggle:hover { background: #55575e; }
+.secondary:not(:disabled):hover,
+.error-toggle:not(:disabled):hover { background: #55575e; }
 .error-toggle[hidden] { display: none; }
 
 .split { display: flex; gap: 4px; margin-left: auto; }
@@ -227,6 +238,11 @@ button:focus-visible {
   min-width: 28px;
   min-height: 28px;
   padding: 5px 7px;
+  transition: transform 0.15s ease;
+}
+.split .caret[aria-expanded="true"] {
+  background: var(--accent-hover);
+  transform: rotate(180deg);
 }
 .split button:focus-visible { position: relative; z-index: 1; }
 
@@ -269,6 +285,7 @@ button:focus-visible {
 @keyframes slide { from { left: -35%; } to { left: 100%; } }
 @media (prefers-reduced-motion: reduce) {
   .fill { transition: none; }
+  .split .caret { transition: none; }
   .bar.indeterminate .fill {
     animation: none;
     left: 0;
@@ -319,9 +336,16 @@ button:focus-visible {
   word-break: break-all;
 }
 
-.empty { padding: 36px 0 44px; text-align: center; color: var(--muted); }
+.empty { padding: 36px 24px 44px; text-align: center; color: var(--muted); }
 .empty img { opacity: 0.85; }
 .empty p { margin: 12px 0 0; font-size: 14px; }
+.empty .empty-hint {
+  margin: 6px auto 0;
+  max-width: 300px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
 
 .sr-only {
   position: absolute;

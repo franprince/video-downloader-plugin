@@ -236,3 +236,62 @@ test("popup render omits <img> for unsafe thumbnails and renders <img> for http/
     assert.equal(img.getAttribute("referrerpolicy"), "no-referrer");
   }
 });
+
+test("safeThumbnailUrl rejects localhost, loopback, link-local, and private network URLs", () => {
+  for (const blocked of [
+    "http://127.0.0.1:8080/thumb-canary.png",
+    "http://localhost:8080/thumb-canary.png",
+    "http://sub.localhost/thumb-canary.png",
+    "http://169.254.169.254/thumb-canary.png",
+    "http://192.168.1.1/thumb-canary.png",
+    "http://10.0.0.1/thumb-canary.png",
+    "http://172.16.0.1/thumb-canary.png",
+    "http://[::1]:8080/thumb-canary.png",
+    "http://[fe80::1]/thumb-canary.png",
+    "http://[::ffff:127.0.0.1]/thumb-canary.png",
+  ]) {
+    assert.equal(safeThumbnailUrl(blocked), null, `should reject ${blocked}`);
+  }
+});
+
+test("popup render omits <img> for local and private-network thumbnails on items and downloads", () => {
+  const privateUrls = [
+    "http://127.0.0.1:8080/thumb-canary.png",
+    "http://localhost:8080/thumb-canary.png",
+    "http://169.254.169.254/thumb-canary.png",
+    "http://192.168.1.1/thumb-canary.png",
+    "http://10.0.0.1/thumb-canary.png",
+    "http://[::1]:8080/thumb-canary.png",
+  ];
+  env.sendState({
+    items: privateUrls.map((thumbnail, i) => ({
+      key: `private-item-${i}`,
+      url: `https://example.com/private-${i}`,
+      source: "site",
+      kind: null,
+      extractor: "Youtube",
+      status: "ready",
+      title: `Private Item ${i}`,
+      thumbnail,
+      error: null,
+      drm: false,
+      info: { duration: 60, live: false, drm: false, heights: [1080] },
+    })),
+    downloads: privateUrls.map((thumbnail, i) => ({
+      downloadId: `dl-private-${i}`,
+      itemKey: `old-private-${i}`,
+      tabId: 1,
+      title: `Persisted Private Download ${i}`,
+      thumbnail,
+      duration: 45,
+      state: "done",
+      percent: 100,
+      speed: null,
+      path: `/tmp/private-${i}.mp4`,
+      error: null,
+      request: { kind: "site", extractor: "Youtube", url: `https://example.com/dl-private-${i}` },
+    })),
+  });
+
+  assert.equal(env.list.querySelectorAll("img").length, 0);
+});

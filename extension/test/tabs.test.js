@@ -54,14 +54,51 @@ test("media playlist alone stays visible even though it lists itself", () => {
   assert.deepEqual(store.items(1).map((i) => i.url), [MEDIA]);
 });
 
-test("site title comes from probe", () => {
+test("site title uses provided tab title during probing and updates from probe", () => {
   const store = new TabStore();
   const url = "https://vimeo.com/1";
-  assert.equal(store.addSite(1, { url, pageUrl: url, referer: null, extractor: "Vimeo" }).title, url);
+  assert.equal(
+    store.addSite(1, { url, pageUrl: url, referer: null, extractor: "Vimeo", title: "  Vimeo Clip — Vimeo  " }).title,
+    "Vimeo Clip — Vimeo",
+  );
   store.setProbe(1, url, { ok: true, info: info({ title: "My clip", thumbnail: "https://i/t.jpg" }) });
   assert.equal(store.get(1, url).title, "My clip");
   assert.equal(store.get(1, url).thumbnail, "https://i/t.jpg");
   assert.equal(store.get(1, url).status, "ready");
+});
+
+test("site title falls back to hostname when tab title is missing or whitespace, and raw url if unparseable", () => {
+  const store = new TabStore();
+  const vimeoUrl = "https://vimeo.com/1";
+  const youtubeUrl = "https://www.youtube.com/watch?v=abc";
+  const invalidUrl = "not-a-valid-url";
+
+  assert.equal(
+    store.addSite(1, { url: vimeoUrl, pageUrl: vimeoUrl, referer: null, extractor: "Vimeo" }).title,
+    "vimeo.com",
+  );
+  assert.equal(
+    store.addSite(1, { url: youtubeUrl, pageUrl: youtubeUrl, referer: null, extractor: "Youtube", title: "   " }).title,
+    "www.youtube.com",
+  );
+  assert.equal(
+    store.addSite(1, { url: invalidUrl, pageUrl: invalidUrl, referer: null, extractor: "Generic", title: "" }).title,
+    invalidUrl,
+  );
+});
+
+test("setProbe preserves initial site title when probe returns an empty title", () => {
+  const store = new TabStore();
+  const withTitleUrl = "https://vimeo.com/1";
+  const hostnameOnlyUrl = "https://vimeo.com/2";
+
+  store.addSite(1, { url: withTitleUrl, pageUrl: withTitleUrl, referer: null, extractor: "Vimeo", title: "Tab Title" });
+  store.setProbe(1, withTitleUrl, { ok: true, info: info({ title: "" }) });
+  assert.equal(store.get(1, withTitleUrl).title, "Tab Title");
+
+  store.addSite(1, { url: hostnameOnlyUrl, pageUrl: hostnameOnlyUrl, referer: null, extractor: "Vimeo" });
+  store.setProbe(1, hostnameOnlyUrl, { ok: true, info: info({ title: "   " }) });
+  assert.equal(store.get(1, hostnameOnlyUrl).title, "vimeo.com");
 });
 
 test("playlist probe removes item", () => {
