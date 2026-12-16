@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from .commands import build_download_cmd
+from .commands import build_download_cmd, validate_download_request
 from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
@@ -146,6 +146,7 @@ class DownloadManager:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
         try:
             validate_public_url(download.req["url"])
+            validate_download_request(download.req)  # before a proxy is started for it
         except ValueError as e:
             log.warning("refusing to download %s: %s", download.req.get("url"), e)
             return False, str(e)

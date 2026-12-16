@@ -207,5 +207,84 @@ class DownloadCmdTest(unittest.TestCase):
         self.assertEqual(set(selected), {"en"})
 
 
+class ValidationTest(unittest.TestCase):
+    def test_canonicalizes_allowlisted_headers_case_insensitively(self):
+        req = site(headers={
+            "referer": "https://bitfan.net/live/1",
+            "ORIGIN": "https://bitfan.net",
+            "user-agent": "CustomUA/1.0",
+        })
+        for cmd in (build_probe_cmd(req, None), build_download_cmd(req, None, Path("/tmp/x"), False)):
+            self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/live/1"))
+            self.assertTrue(adjacent(cmd, "--add-headers", "Origin:https://bitfan.net"))
+            self.assertTrue(adjacent(cmd, "--add-headers", "User-Agent:CustomUA/1.0"))
+
+    def test_allows_none_or_empty_headers_and_referer(self):
+        for req in (site(headers=None, referer=None), site(headers={}, referer=None)):
+            cmd = build_probe_cmd(req, None)
+            self.assertNotIn("--add-headers", cmd)
+            self.assertNotIn("--referer", cmd)
+
+    def test_rejects_disallowed_header_names(self):
+        for bad_name in ("X-Injected", "Authorization", "Cookie", "Host", "X-Forwarded-For"):
+            req = site(headers={bad_name: "val"})
+            with self.subTest(header=bad_name):
+                with self.assertRaises(ValueError):
+                    build_probe_cmd(req, None)
+                with self.assertRaises(ValueError):
+                    build_download_cmd(req, None, Path("/tmp/x"), False)
+
+    def test_rejects_control_chars_in_headers_and_referer(self):
+        cases = (
+            site(headers={"Origin": "https://example.com\r\nX-Extra: 1"}),
+            site(headers={"Origin": "https://example.com\nX-Extra: 1"}),
+            site(headers={"Origin": "https://example.com\rX-Extra: 1"}),
+            site(headers={"User-Agent": "UA\x00evil"}),
+            site(headers={"Referer": "https://example.com/page\r\nX-Ref: 1"}),
+            site(headers={"Origin\r\n": "https://example.com"}),
+            site(referer="https://example.com/page\r\nX-Ref: 1"),
+            site(referer="https://example.com/page\nX-Ref: 1"),
+            site(referer="https://example.com/page\x00"),
+            # Malformed referer is still rejected even when headers supplies a valid Referer.
+            site(headers={"Referer": "https://example.com/ok"}, referer="https://example.com/bad\r\n"),
+        )
+        for req in cases:
+            with self.subTest(req=req):
+                with self.assertRaises(ValueError):
+                    build_probe_cmd(req, None)
+                with self.assertRaises(ValueError):
+                    build_download_cmd(req, None, Path("/tmp/x"), False)
+
+    def test_rejects_non_string_or_non_mapping_headers_and_referer(self):
+        cases = (
+            site(headers=["Origin:https://example.com"]),
+            site(headers="Origin:https://example.com"),
+            site(headers={123: "https://example.com"}),
+            site(headers={"Origin": 123}),
+            site(headers={"Origin": None}),
+            site(referer=123),
+            site(referer=["https://example.com"]),
+        )
+        for req in cases:
+            with self.subTest(req=req):
+                with self.assertRaises(ValueError):
+                    build_probe_cmd(req, None)
+                with self.assertRaises(ValueError):
+                    build_download_cmd(req, None, Path("/tmp/x"), False)
+
+    def test_rejects_invalid_height_values(self):
+        invalid_heights = (True, False, 0, -1, -1080, "1080", "1080,ext:webm", 1080.5, [1080], {"height": 1080})
+        for bad_height in invalid_heights:
+            with self.subTest(height=bad_height):
+                with self.assertRaises(ValueError):
+                    build_download_cmd(site(height=bad_height), None, Path("/tmp/x"), False)
+
+    def test_accepts_positive_integer_and_none_height(self):
+        cmd_none = build_download_cmd(site(height=None), None, Path("/tmp/x"), False)
+        self.assertTrue(adjacent(cmd_none, "-S", "res,fps,vcodec:h264,acodec:aac"))
+        cmd_pos = build_download_cmd(site(height=720), None, Path("/tmp/x"), False)
+        self.assertTrue(adjacent(cmd_pos, "-S", "res:720,fps,vcodec:h264,acodec:aac"))
+
+
 if __name__ == "__main__":
     unittest.main()
