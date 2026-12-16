@@ -3,7 +3,7 @@
 import base64
 import urllib.request
 
-from .hls import _PinnedHTTPHandler, _PinnedHTTPSHandler
+from .http_fetch import build_pinned_opener
 from .netguard import validate_public_url
 
 ALLOWED_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
@@ -17,32 +17,6 @@ _READ_CHUNK_BYTES = 16 * 1024
 _STRIP_REDIRECT_HEADERS = frozenset({"host", "cookie", "authorization"})
 
 
-class _ThumbnailRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        max_hops = getattr(req, "_bvd_max_redirects", MAX_REDIRECTS)
-        hops = getattr(req, "_bvd_redirect_hops", 0) + 1
-        if hops > max_hops:
-            fp.close()
-            raise ValueError(f"too many redirects (limit {max_hops})")
-        try:
-            addrs = validate_public_url(newurl)
-        except ValueError:
-            fp.close()
-            raise
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            for k in list(new_req.headers):
-                if k.lower() in _STRIP_REDIRECT_HEADERS:
-                    del new_req.headers[k]
-            for k in list(new_req.unredirected_hdrs):
-                if k.lower() in _STRIP_REDIRECT_HEADERS:
-                    del new_req.unredirected_hdrs[k]
-            new_req._bvd_pinned_addrs = addrs
-            new_req._bvd_redirect_hops = hops
-            new_req._bvd_max_redirects = max_hops
-        return new_req
-
-
 def _user_agent() -> str:
     try:
         from yt_dlp.utils.networking import std_headers
@@ -51,22 +25,13 @@ def _user_agent() -> str:
         return "Mozilla/5.0"
 
 
-def _build_thumbnail_opener() -> urllib.request.OpenerDirector:
-    opener = urllib.request.OpenerDirector()
-    for handler in (
-        _PinnedHTTPHandler(),
-        _PinnedHTTPSHandler(),
-        _ThumbnailRedirectHandler(),
-        urllib.request.HTTPDefaultErrorHandler(),
-        urllib.request.HTTPErrorProcessor(),
-    ):
-        opener.add_handler(handler)
-    # Image CDNs (e.g. Wikimedia) refuse the default "Python-urllib" agent; use yt-dlp's browser UA.
-    opener.addheaders = [("User-Agent", _user_agent())]
-    return opener
-
-
-_THUMBNAIL_OPENER = _build_thumbnail_opener()
+# Image CDNs (e.g. Wikimedia) refuse the default "Python-urllib" agent; use yt-dlp's browser UA.
+_THUMBNAIL_OPENER = build_pinned_opener(
+    user_agent=_user_agent(),
+    strip_redirect_headers=_STRIP_REDIRECT_HEADERS,
+    strip_unredirected_headers=True,
+    max_redirects=MAX_REDIRECTS,
+)
 
 
 def _parse_allowed_content_type(raw_header: str | None) -> str:
