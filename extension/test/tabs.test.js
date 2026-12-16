@@ -146,7 +146,7 @@ test("a stream keeps the title it was found with, even after an SPA navigation",
   store.addStream(1, { kind: "hls", url: MASTER, size: null, headers: {}, pageUrl: PAGE, title: "Archive A" });
   store.resetSite(1);
   store.addStream(1, { kind: "hls", url: "https://cdn/b.m3u8", size: null, headers: {}, pageUrl: PAGE, title: "Archive B" });
-  assert.deepEqual(store.allItems().map(([, i]) => i.title), ["Archive A", "Archive B"]);
+  assert.deepEqual(store.items(1).map((i) => i.title), ["Archive A", "Archive B"]);
 });
 
 test("setItemMeta changes only that item", () => {
@@ -166,13 +166,6 @@ test("onChange fires with tabId", () => {
   store.setProbe(7, MASTER, { ok: true, info: info() });
   store.reset(7);
   assert.deepEqual(changed, [7, 7, 7]);
-});
-
-test("allItems lists every tab", () => {
-  const store = new TabStore();
-  stream(store, MASTER, 1);
-  stream(store, MEDIA, 2);
-  assert.deepEqual(store.allItems().map(([tabId, item]) => [tabId, item.url]), [[1, MASTER], [2, MEDIA]]);
 });
 
 test("stream cap limits tracked streams per tab without blocking sites or other tabs", () => {
@@ -336,4 +329,170 @@ test("visibleItems scales near-linearly on large stream lists", () => {
   // Ratio of N=1000 to N=50 should be near-linear (~20x), well below quadratic (>100x).
   const ratio = large.median / Math.max(small.median, 0.001);
   assert.ok(ratio < 60, `expected near-linear scaling ratio < 60x, got ${ratio.toFixed(1)}x`);
+});
+
+test("reset skips onChange on unknown or already-cleared tabs and fires once when clearing items", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  store.reset(1);
+  store.reset(99);
+  assert.deepEqual(changed, []);
+
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  store.reset(1);
+  store.reset(1);
+  assert.deepEqual(changed, [1]);
+  assert.equal(store.count(1), 0);
+});
+
+test("resetSite skips onChange when no site item is removed and cleans up empty tab entries", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  // Unknown tab: no-op.
+  store.resetSite(1);
+  assert.deepEqual(changed, []);
+
+  // Stream-only tab: no site items removed -> no-op.
+  stream(store, MASTER, 1);
+  changed.length = 0;
+  store.resetSite(1);
+  assert.deepEqual(changed, []);
+  assert.equal(store.count(1), 1);
+
+  // Site-only tab: removes site, deletes empty entry, fires once; subsequent reset is a no-op.
+  store.addSite(2, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
+  changed.length = 0;
+  store.resetSite(2);
+  assert.deepEqual(changed, [2]);
+  assert.equal(store._tabs.has(2), false);
+  store.reset(2);
+  assert.deepEqual(changed, [2]);
+});
+
+test("streams hidden behind a site match skip onChange on add, setProbe, setItemMeta, and setProbing", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  store.addSite(1, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
+  assert.deepEqual(changed, [1]);
+  changed.length = 0;
+
+  stream(store, MASTER, 1);
+  store.setItemMeta(1, MASTER, { thumbnail: "https://cdn/thumb.jpg" });
+  store.setProbe(1, MASTER, { ok: false, error: "timeout", drm: false });
+  store.setProbing(1, MASTER);
+  store.setProbe(1, MASTER, { ok: true, info: info() });
+
+  assert.deepEqual(changed, []);
+  assert.equal(store.get(1, MASTER).thumbnail, "https://cdn/thumb.jpg");
+  assert.equal(store.get(1, MASTER).status, "ready");
+});
+
+test("setItemMeta skips onChange when thumbnail is unchanged", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  // Initial thumbnail is null: null/empty/undefined are no-ops.
+  store.setItemMeta(1, MASTER, { thumbnail: null });
+  store.setItemMeta(1, MASTER, { thumbnail: "" });
+  store.setItemMeta(1, MASTER, { thumbnail: undefined });
+  assert.deepEqual(changed, []);
+
+  // Changing to a real URL fires once; repeating the same URL is a no-op.
+  store.setItemMeta(1, MASTER, { thumbnail: "https://cdn/thumb.jpg" });
+  store.setItemMeta(1, MASTER, { thumbnail: "https://cdn/thumb.jpg" });
+  assert.deepEqual(changed, [1]);
+
+  // Clearing back to null fires once.
+  store.setItemMeta(1, MASTER, { thumbnail: null });
+  assert.deepEqual(changed, [1, 1]);
+});
+
+test("setProbing skips onChange when status, error, drm, and deferred already match", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  // Fresh stream is already probing/null/false/false.
+  store.setProbing(1, MASTER);
+  assert.deepEqual(changed, []);
+
+  // Deferred stream transitions deferred -> false and fires once.
+  store.setDeferred(1, MASTER, true);
+  store.setProbing(1, MASTER);
+  assert.deepEqual(changed, [1]);
+  assert.equal(store.get(1, MASTER).deferred, false);
+
+  // Failed stream transitions to probing once, then second call is a no-op.
+  store.setProbe(1, MASTER, { ok: false, error: "boom", drm: true });
+  changed.length = 0;
+  store.setProbing(1, MASTER);
+  store.setProbing(1, MASTER);
+  assert.deepEqual(changed, [1]);
+});
+
+test("playlist setProbe deletes empty tab entry and still emits onChange", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const url = "https://www.youtube.com/@x/videos";
+  store.addSite(1, { url, pageUrl: url, referer: null, extractor: "YoutubeTab" });
+  changed.length = 0;
+
+  store.setProbe(1, url, { ok: true, info: info({ isPlaylist: true }) });
+  assert.deepEqual(changed, [1]);
+  assert.equal(store._tabs.has(1), false);
+  assert.equal(store.count(1), 0);
+
+  // Subsequent reset is a no-op because empty entry was removed.
+  store.reset(1);
+  assert.deepEqual(changed, [1]);
+});
+
+test("batch coalesces notifications per tab, supports nesting, and recovers on exception", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const ret = store.batch(() => {
+    stream(store, "https://cdn/1.m3u8", 1);
+    stream(store, "https://cdn/2.m3u8", 1);
+    store.batch(() => {
+      stream(store, "https://cdn/3.m3u8", 2);
+      stream(store, "https://cdn/4.m3u8", 1);
+      assert.deepEqual(changed, []);
+    });
+    assert.deepEqual(changed, []);
+    return "done";
+  });
+  assert.equal(ret, "done");
+  assert.deepEqual(changed, [1, 2]);
+
+  // Exception inside batch still flushes prior mutations and does not wedge future notifications.
+  changed.length = 0;
+  assert.throws(() => {
+    store.batch(() => {
+      stream(store, "https://cdn/5.m3u8", 3);
+      throw new Error("boom");
+    });
+  }, /boom/);
+  assert.deepEqual(changed, [3]);
+
+  stream(store, "https://cdn/6.m3u8", 3);
+  assert.deepEqual(changed, [3, 3]);
 });

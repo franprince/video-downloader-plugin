@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DownloadStore } from "../lib/downloads.js";
+import { DownloadStore, resolveDownloadHeight } from "../lib/downloads.js";
 
 class FakeStorage {
   constructor(data = {}) { this.data = structuredClone(data); }
@@ -249,6 +249,154 @@ test("cookies are never kept in the stored request", async () => {
   assert.equal(d.request.url, ITEM.url);
   await flush();
   assert.equal(JSON.stringify(storage.data).includes("secret"), false);
+});
+
+test("resolveDownloadHeight prefers explicit height, falls back to top probed height, then null", () => {
+  const probed = { ...ITEM, info: { ...ITEM.info, heights: [2160, 1080, 720] } };
+  const unprobed = { ...ITEM, info: { ...ITEM.info, heights: [] } };
+  const missingInfo = { ...ITEM, info: null };
+
+  assert.equal(resolveDownloadHeight(probed, 1080), 1080);
+  assert.equal(resolveDownloadHeight(probed, null), 2160);
+  assert.equal(resolveDownloadHeight(probed, undefined), 2160);
+  assert.equal(resolveDownloadHeight(unprobed, null), null);
+  assert.equal(resolveDownloadHeight(missingInfo, null), null);
+});
+
+test("default download stores top probed height while keeping request.height null across lifecycle and retry", async () => {
+  const { store, storage } = setup();
+  const probedItem = {
+    ...ITEM,
+    key: "https://www.youtube.com/watch?v=4k",
+    url: "https://www.youtube.com/watch?v=4k",
+    info: { ...ITEM.info, title: "4K Demo", heights: [2160, 1080, 720] },
+  };
+  const request = { downloadId: "d-default", url: probedItem.url, kind: "site", height: null };
+  const d = store.create({
+    item: probedItem,
+    tabId: 3,
+    height: resolveDownloadHeight(probedItem, null),
+    request,
+  });
+
+  assert.equal(d.height, 2160);
+  assert.equal(d.request.height, null);
+
+  store.apply({ event: "merging", downloadId: "d-default" });
+  assert.equal(store.get("d-default").height, 2160);
+  assert.equal(store.get("d-default").request.height, null);
+
+  store.apply({ event: "error", downloadId: "d-default", message: "network timeout" });
+  await flush();
+  assert.equal(store.get("d-default").height, 2160);
+  assert.equal(store.get("d-default").request.height, null);
+  assert.equal(storage.data.downloads[0].height, 2160);
+  assert.equal(storage.data.downloads[0].request.height, null);
+
+  // Retry preserves concrete display height and unconstrained request.height: null.
+  const old = store.get("d-default");
+  const retryRequest = { ...old.request, downloadId: "d-retry" };
+  store.dismiss("d-default");
+  const retryItem = {
+    key: old.itemKey,
+    title: old.title,
+    thumbnail: old.thumbnail,
+    info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
+  };
+  const retried = store.create({ item: retryItem, tabId: old.tabId, height: old.height, request: retryRequest });
+  assert.equal(retried.height, 2160);
+  assert.equal(retried.request.height, null);
+
+  store.apply({ event: "done", downloadId: "d-retry", path: "/downloads/4K Demo.mp4" });
+  await flush();
+  assert.equal(storage.data.downloads[0].height, 2160);
+  assert.equal(storage.data.downloads[0].request.height, null);
+});
+
+test("explicit height selection and empty heights behave as expected", () => {
+  const { store } = setup();
+  const probedItem = { ...ITEM, info: { ...ITEM.info, heights: [2160, 1080, 720] } };
+  const explicit = store.create({
+    item: probedItem,
+    tabId: 3,
+    height: resolveDownloadHeight(probedItem, 1080),
+    request: { downloadId: "d-explicit", url: probedItem.url, kind: "site", height: 1080 },
+  });
+  assert.equal(explicit.height, 1080);
+  assert.equal(explicit.request.height, 1080);
+
+  const emptyHeightsItem = { ...ITEM, info: { ...ITEM.info, heights: [] } };
+  const fallback = store.create({
+    item: emptyHeightsItem,
+    tabId: 3,
+    height: null,
+    request: { downloadId: "d-fallback", url: emptyHeightsItem.url, kind: "site", height: null },
+  });
+  assert.equal(fallback.height, null);
+  assert.equal(fallback.request.height, null);
+});
+
+test("replace atomically removes old download, inserts replacement, strips cookies, persists, and emits one onChange", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1
+  store.apply({ event: "error", downloadId: "d1", message: "HTTP Error 403" });
+  await flush();
+  assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d1"]);
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  const replaced = store.replace("d1", {
+    item: ITEM,
+    tabId: 3,
+    height: 720,
+    request: {
+      downloadId: "d2",
+      url: ITEM.url,
+      kind: "site",
+      cookies: [{ name: "sid", value: "secret" }],
+    },
+  });
+  await flush();
+
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0], undefined);
+  assert.equal(store.get("d1"), undefined);
+  assert.equal(store.get("d2"), replaced);
+  assert.equal(replaced.downloadId, "d2");
+  assert.equal(replaced.itemKey, ITEM.key);
+  assert.equal(replaced.state, "downloading");
+  assert.equal(replaced.height, 720);
+  assert.equal("cookies" in replaced.request, false);
+  assert.deepEqual(store.list().map((d) => d.downloadId), ["d2"]);
+  assert.deepEqual(storage.data.downloads, []);
+  assert.equal(JSON.stringify(storage.data).includes("secret"), false);
+});
+
+test("replace with unknown oldDownloadId inserts new download without persisting and emits one onChange", async () => {
+  let setCalls = 0;
+  const storage = {
+    async get() { return {}; },
+    async set() { setCalls += 1; },
+  };
+  let clock = 1000;
+  const store = new DownloadStore({ storage, now: () => ++clock });
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  const d = store.replace("missing", {
+    item: ITEM,
+    tabId: 3,
+    height: null,
+    request: { downloadId: "d1", url: ITEM.url, kind: "site" },
+  });
+  await flush();
+
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0], undefined);
+  assert.equal(setCalls, 0);
+  assert.equal(store.get("d1"), d);
 });
 
 test("markCancelling and revertCancelling transition active downloads and restore prior state", () => {

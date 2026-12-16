@@ -4,11 +4,20 @@ import http.client
 import http.server
 import socket
 import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
 
-from bvd.proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
+from bvd import netguard
+from bvd.proxy import (
+    SSRFGuardProxy,
+    _connect_pinned,
+    _order_connect_candidates,
+    clear_failed_addr_cache,
+    proxy_env,
+    redact_proxy_credentials,
+)
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -33,6 +42,10 @@ def _raw_proxy_request(host: str, port: int, request_bytes: bytes) -> bytes:
 
 class SSRFGuardProxyTest(unittest.TestCase):
     def setUp(self):
+        netguard.clear_dns_cache()
+        clear_failed_addr_cache()
+        self.addCleanup(netguard.clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
         self.proxy = SSRFGuardProxy()
         self.addCleanup(self.proxy.close)
 
@@ -281,6 +294,71 @@ class SSRFGuardProxyTest(unittest.TestCase):
         self.assertEqual(dns_calls, ["tunnel.example"])
         self.assertEqual(connected_addrs, [("93.184.216.34", echo_port)])
 
+    def test_connect_forwards_pipelined_payload_in_order(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        echo_port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        def echo_server():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(5)
+                    received = []
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        received.append(chunk)
+                    conn.sendall(b"ECHO:" + b"".join(received))
+
+        t = threading.Thread(target=echo_server, daemon=True)
+        t.start()
+
+        auth = _auth_header(self.proxy.url)
+        connect_head = (
+            f"CONNECT tunnel.example:{echo_port} HTTP/1.1\r\n"
+            f"Host: tunnel.example:{echo_port}\r\n"
+            f"Proxy-Authorization: {auth}\r\n\r\n"
+        ).encode("ascii")
+
+        cases = [
+            ("small-pipelined-and-half-close", b"pipelined-client-hello", b""),
+            # Exceeds 8 KiB BufferedReader buffer so payload spans rfile buffer and kernel socket buffer.
+            ("large-pipelined-spanning-buffer", bytes(range(256)) * 64, b"-trailing-bytes"),
+        ]
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            for label, pipelined, follow_up in cases:
+                with self.subTest(case=label):
+                    with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
+                        sock.sendall(connect_head + pipelined)
+                        if not follow_up:
+                            sock.shutdown(socket.SHUT_WR)
+                        header_buf = b""
+                        while b"\r\n\r\n" not in header_buf:
+                            chunk = sock.recv(4096)
+                            self.assertTrue(chunk)
+                            header_buf += chunk
+                        head, _, rest = header_buf.partition(b"\r\n\r\n")
+                        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+                        if follow_up:
+                            sock.sendall(follow_up)
+                            sock.shutdown(socket.SHUT_WR)
+                        reply_chunks = [rest] if rest else []
+                        while True:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            reply_chunks.append(chunk)
+                    self.assertEqual(b"".join(reply_chunks), b"ECHO:" + pipelined + follow_up)
+
     def test_supports_concurrent_requests_without_serializing(self):
         barrier = threading.Barrier(4)
 
@@ -427,6 +505,70 @@ class PlainHttpRelayTest(unittest.TestCase):
         self.assertTrue(resp.endswith(b"\r\n\r\nok"), resp[-40:])
         self.assertTrue(upstream.requests[0].endswith(b"\r\n\r\n0123456789"), upstream.requests[0][-40:])
 
+    def test_chunked_post_request_with_multiple_chunks_and_trailers(self):
+        expected_body = b"hello brave world!"
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            body_length=len(expected_body),
+        )
+        req = (
+            f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Trailer: X-Checksum, X-Extra\r\n"
+            f"\r\n"
+            f"5\r\nhello\r\n"
+            f"7;ext=1\r\n brave \r\n"
+            f"6\r\nworld!\r\n"
+            f"0\r\n"
+            f"X-Checksum: sha256=deadbeef\r\n"
+            f"X-Extra: trailing-value\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 "), resp[:120])
+        self.assertTrue(resp.endswith(b"\r\n\r\nok"), resp[-40:])
+        self.assertEqual(len(upstream.requests), 1)
+        up_head, _, up_body = upstream.requests[0].partition(b"\r\n\r\n")
+        self.assertIn(f"content-length: {len(expected_body)}".encode("ascii"), up_head.lower())
+        self.assertEqual(up_body, expected_body)
+
+    def test_request_reads_are_buffered_not_one_byte_per_syscall(self):
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        )
+        # Build a ~1 KB request with multiple headers.
+        filler_headers = "".join(f"X-Pad-{i:02d}: {'a' * 60}\r\n" for i in range(12))
+        req = (
+            f"GET http://media.example:{upstream.port}/segment.ts HTTP/1.1\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"{filler_headers}\r\n"
+        ).encode("ascii")
+        self.assertGreaterEqual(len(req), 950)
+
+        read_sizes: list[int] = []
+        orig_readinto = socket.SocketIO.readinto
+        proxy_addr = (self.proxy.host, self.proxy.port)
+
+        def counting_readinto(sock_io, buf):
+            try:
+                is_proxy_client = sock_io._sock.getsockname() == proxy_addr
+            except OSError:
+                is_proxy_client = False
+            if is_proxy_client:
+                read_sizes.append(len(buf))
+            return orig_readinto(sock_io, buf)
+
+        with mock.patch.object(socket.SocketIO, "readinto", counting_readinto):
+            resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 "), resp[:120])
+        self.assertGreater(len(read_sizes), 0)
+        self.assertLessEqual(len(read_sizes), 4, f"expected buffered reads, got {len(read_sizes)} calls: {read_sizes[:10]}")
+        self.assertTrue(all(size > 1 for size in read_sizes), f"unexpected 1-byte readinto calls: {read_sizes[:10]}")
+
     def test_complete_chunked_upstream_is_relayed_chunked_with_terminator(self):
         upstream = self.upstream(lambda conn, _req: conn.sendall(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"))
@@ -501,6 +643,218 @@ class ProxyHelpersTest(unittest.TestCase):
         redacted = redact_proxy_credentials(msg, proxy_url)
         self.assertNotIn("supersecret123", redacted)
         self.assertIn("127.0.0.1:9999", redacted)
+
+
+class NetguardDnsCacheTest(unittest.TestCase):
+    def setUp(self):
+        netguard.clear_dns_cache()
+        self.addCleanup(netguard.clear_dns_cache)
+
+    def test_dns_cache_hit_normalizes_hostname_and_reuses_result(self):
+        calls = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            first = netguard.validate_public_url("http://CDN.Example/seg1.ts")
+            second = netguard.validate_public_url("https://cdn.example:8443/seg2.ts")
+
+        self.assertEqual(first, ("93.184.216.34",))
+        self.assertEqual(second, ("93.184.216.34",))
+        self.assertEqual(len(calls), 1)
+
+    def test_dns_cache_expires_after_ttl(self):
+        now = [1000.0]
+        calls = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            calls.append(host)
+            ip = "93.184.216.34" if len(calls) == 1 else "93.184.216.35"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+        with mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            self.assertEqual(netguard.validate_public_url("https://ttl.example/a"), ("93.184.216.34",))
+            now[0] += netguard._DNS_CACHE_TTL - 0.5
+            self.assertEqual(netguard.validate_public_url("https://ttl.example/b"), ("93.184.216.34",))
+            self.assertEqual(len(calls), 1)
+            now[0] += 1.0
+            self.assertEqual(netguard.validate_public_url("https://ttl.example/c"), ("93.184.216.35",))
+            self.assertEqual(len(calls), 2)
+
+    def test_dns_cache_coalesces_concurrent_misses(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        calls_lock = threading.Lock()
+
+        def slow_getaddrinfo(host, port, *args, **kwargs):
+            with calls_lock:
+                calls.append(host)
+            entered.set()
+            release.wait(timeout=5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=slow_getaddrinfo):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [pool.submit(netguard.validate_public_url, f"https://coalesce.example/frag-{i}.ts") for i in range(8)]
+                self.assertTrue(entered.wait(timeout=2.0))
+                time.sleep(0.05)
+                release.set()
+                results = [f.result(timeout=5.0) for f in futures]
+
+        self.assertEqual(results, [("93.184.216.34",)] * 8)
+        self.assertEqual(calls, ["coalesce.example"])
+
+    def test_dns_cache_never_caches_private_mixed_empty_or_failed_lookups(self):
+        cases = [
+            ("private.example", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]),
+            ("mixed.example", [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443)),
+            ]),
+            ("empty.example", []),
+        ]
+        for host, return_value in cases:
+            with self.subTest(host=host):
+                calls = []
+
+                def fake_getaddrinfo(h, p, *args, _rv=return_value, **kwargs):
+                    calls.append(h)
+                    return _rv
+
+                with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    with self.assertRaises(ValueError):
+                        netguard.validate_public_url(f"https://{host}/a")
+                    with self.assertRaises(ValueError):
+                        netguard.validate_public_url(f"https://{host}/b")
+                self.assertEqual(len(calls), 2)
+
+        error_calls = []
+
+        def failing_getaddrinfo(h, p, *args, **kwargs):
+            error_calls.append(h)
+            raise socket.gaierror("temporary failure")
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=failing_getaddrinfo):
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("https://err.example/a")
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("https://err.example/b")
+        self.assertEqual(len(error_calls), 2)
+
+    def test_dns_cache_bypasses_ip_literals_and_validates_port_before_hit(self):
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            self.assertEqual(netguard.validate_public_url("http://93.184.216.34/a"), ("93.184.216.34",))
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("http://127.0.0.1/a")
+        self.assertEqual(len(netguard._DNS_CACHE), 0)
+
+        with mock.patch(
+            "bvd.netguard.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+        ):
+            self.assertEqual(netguard.validate_public_url("http://portcheck.example/a"), ("93.184.216.34",))
+            with self.assertRaises(ValueError):
+                netguard.validate_public_url("http://portcheck.example:99999/a")
+
+
+class ConnectPinnedRacingTest(unittest.TestCase):
+    def setUp(self):
+        clear_failed_addr_cache()
+        self.addCleanup(clear_failed_addr_cache)
+
+    def test_interleaves_ipv6_and_ipv4_and_demotes_recently_failed(self):
+        addrs = ("93.184.216.34", "93.184.216.35", "2606:2800:220:1::1", "2606:2800:220:1::2")
+        self.assertEqual(
+            _order_connect_candidates(addrs, 443),
+            ["2606:2800:220:1::1", "93.184.216.34", "2606:2800:220:1::2", "93.184.216.35"],
+        )
+
+    def test_staggered_multi_ip_fallback_and_late_socket_cleanup(self):
+        dead_release = threading.Event()
+        late_sock = mock.MagicMock(spec=socket.socket)
+        good_sock = mock.MagicMock(spec=socket.socket)
+        attempts = []
+
+        def fake_create_connection(address, timeout=None):
+            attempts.append(address)
+            if address[0] == "198.51.100.1":
+                dead_release.wait(timeout=5.0)
+                return late_sock
+            if address[0] == "198.51.100.2":
+                return good_sock
+            raise AssertionError(f"unexpected address {address}")
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+            started = time.monotonic()
+            sock = _connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
+            elapsed = time.monotonic() - started
+
+        self.assertIs(sock, good_sock)
+        self.assertGreaterEqual(elapsed, 0.06)
+        self.assertLess(elapsed, 1.0)
+        good_sock.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.assertEqual(attempts, [("198.51.100.1", 443), ("198.51.100.2", 443)])
+
+        # Release the slow losing attempt and verify its late socket is closed cleanly.
+        dead_release.set()
+        deadline = time.monotonic() + 2.0
+        while not late_sock.close.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+        late_sock.close.assert_called()
+
+    def test_demotes_unreachable_ip_across_consecutive_requests(self):
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        attempts = []
+
+        def fake_create_connection(address, timeout=None):
+            attempts.append(address)
+            if address[0] == "198.51.100.10":
+                hang.wait(timeout=5.0)
+                raise TimeoutError("blackhole")
+            return mock.MagicMock(spec=socket.socket)
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+            # First request hits dead IP first, then falls back after stagger delay.
+            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            self.assertEqual(attempts, [("198.51.100.10", 443), ("198.51.100.11", 443)])
+
+            # Second request tries the healthy IP immediately without stalling on the dead IP.
+            attempts.clear()
+            started = time.monotonic()
+            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.05)
+        self.assertEqual(attempts, [("198.51.100.11", 443)])
+
+    def test_fast_failure_launches_next_ip_immediately_and_all_failed_raises(self):
+        good_sock = mock.MagicMock(spec=socket.socket)
+
+        def refuse_first(address, timeout=None):
+            if address[0] == "198.51.100.20":
+                raise ConnectionRefusedError("refused")
+            return good_sock
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 1.0), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=refuse_first):
+            started = time.monotonic()
+            sock = _connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
+            elapsed = time.monotonic() - started
+
+        self.assertIs(sock, good_sock)
+        self.assertLess(elapsed, 0.2)
+
+        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.05), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
+            with self.assertRaises(ConnectionRefusedError):
+                _connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
 
 
 if __name__ == "__main__":

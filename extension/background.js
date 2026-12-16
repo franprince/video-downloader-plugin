@@ -1,14 +1,16 @@
 // Service worker: finds videos (path A: yt-dlp extractor match, path B: stream sniffing),
 // keeps the badge up to date, and relays between the popup and the native helper.
 
-import { DownloadStore } from "./lib/downloads.js";
+import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
+import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
 import { createTabThumbnailCache, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
   broadcastState,
   buildPopupState,
+  createBadgeUpdater,
   handleCancelRequest,
   handleRevealRequest,
 } from "./lib/popup-state.js";
@@ -19,7 +21,6 @@ import { TabStore } from "./lib/tabs.js";
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
 const BADGE_COLOR = "#c23314";
 const MAX_TRACKED_REQUESTS = 2000;
-const MAX_MATCH_CACHE = 500;
 const STREAM_REQUEST_FILTER = {
   urls: ["http://*/*", "https://*/*"],
   types: ["media", "xmlhttprequest", "other", "object"],
@@ -46,6 +47,7 @@ helper.onStatus((status) => {
     reprobeAll();
     checkOpenTabs();
   } else {
+    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
     downloads.failActive(HELPER_STOPPED);
   }
   broadcast();
@@ -109,40 +111,36 @@ async function addThumbnail(tabId, key) {
 // ---------------------------------------------------------------- path A: sites yt-dlp knows
 
 const matchCache = new Map(); // url -> extractor name or null
+const matchScheduler = new MatchScheduler({
+  cache: matchCache,
+  maxCacheSize: MAX_MATCH_CACHE,
+  runMatch: async (url) => (await helper.request("match", { url })).extractor,
+});
+const siteMatcher = createSiteMatcher({
+  scheduler: matchScheduler,
+  tabs,
+  getTab: (tabId) => chrome.tabs.get(tabId),
+  queryTabs: (query) => chrome.tabs.query(query),
+  probe,
+});
+globalThis.bvd.matchScheduler = matchScheduler;
 
-async function matchUrl(url) {
-  if (matchCache.has(url)) return matchCache.get(url);
-  const { extractor } = await helper.request("match", { url });
-  if (matchCache.size >= MAX_MATCH_CACHE) matchCache.delete(matchCache.keys().next().value);
-  matchCache.set(url, extractor);
-  return extractor;
+function checkSite(tabId, frameId, url) {
+  return siteMatcher.checkSite(tabId, frameId, url);
 }
 
-async function checkSite(tabId, frameId, url) {
-  if (!/^https?:/.test(url) || isLocalOrPrivateUrl(url)) return;
-  let extractor;
-  try {
-    extractor = await matchUrl(url);
-  } catch {
-    return; // helper not available; checkOpenTabs() runs again once it is
-  }
-  if (!extractor) return;
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab) return;
-  // An embedded player (e.g. player.vimeo.com in an iframe) needs the embedding page as Referer.
-  const item = tabs.addSite(tabId, {
-    url, pageUrl: frameId === 0 ? url : tab.url, referer: frameId === 0 ? null : tab.url, extractor, title: tab.title,
-  });
-  if (item) probe(tabId, item);
+function checkOpenTabs() {
+  return siteMatcher.checkOpenTabs();
 }
 
-async function checkOpenTabs() {
-  for (const tab of await chrome.tabs.query({})) if (tab.id >= 0 && tab.url) checkSite(tab.id, 0, tab.url);
-}
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  siteMatcher.onTabActivated(activeInfo);
+});
 
 chrome.webNavigation.onCommitted.addListener((d) => {
   if (d.frameId === 0) {
     thumbnailCache.clear(d.tabId);
+    matchScheduler.cancelTab(d.tabId);
     probeController.cancelTab(d.tabId);
     tabs.reset(d.tabId);
   }
@@ -156,7 +154,9 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  badge.clear(tabId);
   thumbnailCache.clear(tabId);
+  siteMatcher.onTabRemoved(tabId);
   probeController.cancelTab(tabId);
   tabs.removeTab(tabId);
 });
@@ -199,11 +199,14 @@ function reprobeAll() {
 // ---------------------------------------------------------------- badge
 
 chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR });
+const badge = createBadgeUpdater({
+  setBadgeText: (details) => chrome.action.setBadgeText(details),
+});
 
 tabs.onChange((tabId) => {
-  const count = tabs.count(tabId);
-  chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {}); // tab may be gone
-  broadcast(tabId);
+  const items = tabs.items(tabId);
+  badge.update(tabId, items.length);
+  broadcast(tabId, items);
 });
 
 // ---------------------------------------------------------------- downloads
@@ -221,7 +224,8 @@ function startDownload(tabId, key, height) {
     height: height ?? null,
     useCookies: !!item.info.useCookies,
   };
-  downloads.create({ item, tabId, height: request.height, request });
+  const displayHeight = resolveDownloadHeight(item, height);
+  downloads.create({ item, tabId, height: displayHeight, request });
   launch(request, tabId);
 }
 
@@ -240,12 +244,11 @@ function retry(downloadId) {
   const old = downloads.get(downloadId);
   if (!old) return;
   const request = { ...old.request, downloadId: crypto.randomUUID() };
-  downloads.dismiss(downloadId);
   const item = {
     key: old.itemKey, title: old.title, thumbnail: old.thumbnail,
     info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
   };
-  downloads.create({ item, tabId: old.tabId, height: old.height, request });
+  downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
   launch(request, old.tabId);
 }
 
@@ -258,12 +261,15 @@ downloads.onChange((change) => {
 
 const popups = new Map(); // port -> subscribed tabId
 
-function stateFor(tabId) {
-  return buildPopupState({ helper: helper.status, items: tabs.items(tabId), downloads: downloads.list() });
+function stateFor(tabId, items = tabs.items(tabId)) {
+  return buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
 }
 
-function broadcast(targetTabId = null) {
-  broadcastState(popups, stateFor, targetTabId);
+function broadcast(targetTabId = null, items = undefined) {
+  const getState = targetTabId !== null && items !== undefined
+    ? (tabId) => stateFor(tabId, items)
+    : stateFor;
+  broadcastState(popups, getState, targetTabId);
 }
 
 function handlePopup(port, msg) {
@@ -313,4 +319,5 @@ chrome.runtime.onConnect.addListener((port) => {
 // ---------------------------------------------------------------- start
 
 downloads.load().catch((e) => console.error("loading downloads failed", e));
+siteMatcher.syncActiveTabs().catch(() => {});
 startHelper();

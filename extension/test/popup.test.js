@@ -1,344 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-
-let instanceCounter = 0;
-
-function matchesSimpleSelector(node, selector) {
-  if (!node || typeof node === "string") return false;
-  if (selector === '[role="menuitem"]') {
-    return node.getAttribute("role") === "menuitem";
-  }
-  const notDisabled = selector.includes(":not(:disabled)");
-  const notDismiss = selector.includes(":not(.dismiss)");
-  const base = selector.replace(/:not\([^)]*\)/g, "");
-
-  if (notDisabled && node.getAttribute("disabled") !== null) return false;
-  if (notDismiss && node.hasClass("dismiss")) return false;
-
-  const parts = base.split(".");
-  const tag = parts[0];
-  const classes = parts.slice(1).filter(Boolean);
-
-  if (tag && node.tagName.toLowerCase() !== tag.toLowerCase()) return false;
-  for (const cls of classes) {
-    if (!node.hasClass(cls)) return false;
-  }
-  return true;
-}
-
-function createNodeList(items) {
-  const nodeList = {
-    length: items.length,
-    item(index) {
-      return index >= 0 && index < items.length ? items[index] : null;
-    },
-    forEach(callback, thisArg) {
-      for (let i = 0; i < items.length; i++) {
-        callback.call(thisArg, items[i], i, nodeList);
-      }
-    },
-    entries() {
-      return items.entries();
-    },
-    keys() {
-      return items.keys();
-    },
-    values() {
-      return items.values();
-    },
-    [Symbol.iterator]() {
-      return items[Symbol.iterator]();
-    },
-  };
-  for (let i = 0; i < items.length; i++) {
-    nodeList[i] = items[i];
-  }
-  return nodeList;
-}
-
-function createFakeDom() {
-  const counts = {
-    createElement: 0,
-    replaceWith: 0,
-    listAppend: 0,
-    listInsertBefore: 0,
-    menuitemQueries: 0,
-  };
-
-  class FakeElement {
-    constructor(tagName, doc) {
-      this.tagName = tagName.toUpperCase();
-      this.doc = doc;
-      this.id = "";
-      this.className = "";
-      this.hidden = false;
-      this.parentNode = null;
-      this.childNodes = [];
-      this.attrs = new Map();
-      this.listeners = new Map();
-      this.writeCounts = { setAttribute: 0, textContent: 0 };
-    }
-
-    get children() {
-      return this.childNodes.filter((n) => n instanceof FakeElement);
-    }
-
-    get textContent() {
-      return this.childNodes
-        .map((n) => (typeof n === "string" ? n : n.textContent))
-        .join("");
-    }
-
-    set textContent(value) {
-      this.writeCounts.textContent++;
-      for (const child of this.childNodes) {
-        if (child instanceof FakeElement) child.parentNode = null;
-      }
-      this.childNodes = value === "" || value === null || value === undefined ? [] : [String(value)];
-    }
-
-    hasClass(name) {
-      return this.className.split(/\s+/).includes(name);
-    }
-
-    setAttribute(name, value) {
-      this.writeCounts.setAttribute++;
-      if (name === "id") this.id = String(value);
-      if (name === "class") this.className = String(value);
-      this.attrs.set(name, String(value));
-    }
-
-    getAttribute(name) {
-      if (name === "id" && this.id) return this.id;
-      if (name === "class" && this.className) return this.className;
-      return this.attrs.has(name) ? this.attrs.get(name) : null;
-    }
-
-    _detachChild(node) {
-      if (node instanceof FakeElement && node.parentNode) {
-        const idx = node.parentNode.childNodes.indexOf(node);
-        if (idx >= 0) node.parentNode.childNodes.splice(idx, 1);
-        node.parentNode = null;
-      }
-    }
-
-    append(...nodes) {
-      if (this === list || this.hasClass("card-list")) counts.listAppend++;
-      for (const raw of nodes) {
-        const node = raw instanceof FakeElement ? raw : String(raw);
-        this._detachChild(node);
-        if (node instanceof FakeElement) node.parentNode = this;
-        this.childNodes.push(node);
-      }
-    }
-
-    insertBefore(node, refNode) {
-      if (this === list || this.hasClass("card-list")) counts.listInsertBefore++;
-      this._detachChild(node);
-      if (node instanceof FakeElement) node.parentNode = this;
-      if (refNode === null || refNode === undefined) {
-        this.childNodes.push(node);
-        return node;
-      }
-      const idx = this.childNodes.indexOf(refNode);
-      if (idx < 0) {
-        this.childNodes.push(node);
-      } else {
-        this.childNodes.splice(idx, 0, node);
-      }
-      return node;
-    }
-
-    replaceWith(newNode) {
-      counts.replaceWith++;
-      if (!this.parentNode) return;
-      const parent = this.parentNode;
-      const idx = parent.childNodes.indexOf(this);
-      if (idx < 0) return;
-      this._detachChild(newNode);
-      if (newNode instanceof FakeElement) newNode.parentNode = parent;
-      parent.childNodes.splice(idx, 1, newNode);
-      this.parentNode = null;
-    }
-
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
-      this.parentNode = null;
-    }
-
-    addEventListener(type, fn) {
-      if (typeof fn !== "function") return;
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-
-    dispatch(type, props = {}) {
-      const event = {
-        target: this,
-        defaultPrevented: false,
-        propagationStopped: false,
-        preventDefault() { this.defaultPrevented = true; },
-        stopPropagation() { this.propagationStopped = true; },
-        ...props,
-      };
-      for (const fn of this.listeners.get(type) || []) fn(event);
-      return event;
-    }
-
-    click() {
-      return this.dispatch("click");
-    }
-
-    focus() {
-      for (let cur = this; cur; cur = cur.parentNode) {
-        if (cur.hidden) return;
-      }
-      this.doc.activeElement = this;
-    }
-
-    contains(target) {
-      if (target === this) return true;
-      for (const child of this.children) {
-        if (child.contains(target)) return true;
-      }
-      return false;
-    }
-
-    querySelectorAll(selector) {
-      if (selector === '[role="menuitem"]') counts.menuitemQueries++;
-      const results = [];
-      const walk = (node) => {
-        for (const child of node.children) {
-          if (matchesSimpleSelector(child, selector)) results.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return createNodeList(results);
-    }
-
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] ?? null;
-    }
-  }
-
-  const docListeners = new Map();
-  const doc = {
-    activeElement: null,
-    createElement(tag) {
-      counts.createElement++;
-      return new FakeElement(tag, doc);
-    },
-    getElementById(id) {
-      return byId.get(id) ?? null;
-    },
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push(fn);
-    },
-    dispatch(type, event = {}) {
-      for (const fn of docListeners.get(type) || []) fn(event);
-    },
-  };
-
-  const list = new FakeElement("div", doc);
-  list.id = "list";
-  list.className = "sections";
-  const empty = new FakeElement("section", doc);
-  empty.id = "empty";
-  const banner = new FakeElement("section", doc);
-  banner.id = "banner";
-  const bannerMessage = new FakeElement("p", doc);
-  bannerMessage.className = "banner-message";
-  const bannerFix = new FakeElement("p", doc);
-  bannerFix.className = "banner-fix";
-  const bannerCode = new FakeElement("code", doc);
-  bannerFix.append(bannerCode);
-  const bannerActions = new FakeElement("div", doc);
-  bannerActions.className = "banner-actions";
-  const copyCommand = new FakeElement("button", doc);
-  copyCommand.id = "copy-command";
-  copyCommand.textContent = "Copy command";
-  const reconnect = new FakeElement("button", doc);
-  reconnect.id = "reconnect";
-  reconnect.textContent = "Try again";
-  bannerActions.append(copyCommand, reconnect);
-  banner.append(bannerMessage, bannerFix, bannerActions);
-
-  const livePolite = new FakeElement("div", doc);
-  livePolite.id = "live-polite";
-  const liveAssertive = new FakeElement("div", doc);
-  liveAssertive.id = "live-assertive";
-
-  const byId = new Map([
-    ["list", list],
-    ["empty", empty],
-    ["banner", banner],
-    ["copy-command", copyCommand],
-    ["reconnect", reconnect],
-    ["live-polite", livePolite],
-    ["live-assertive", liveAssertive],
-  ]);
-
-  function resetCounts() {
-    counts.createElement = 0;
-    counts.replaceWith = 0;
-    counts.listAppend = 0;
-    counts.listInsertBefore = 0;
-    counts.menuitemQueries = 0;
-  }
-
-  return { doc, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
-}
-
-async function mountPopup() {
-  const dom = createFakeDom();
-  const sent = [];
-  const messageListeners = [];
-
-  globalThis.document = dom.doc;
-  globalThis.location = { search: "?tab=7" };
-  globalThis.chrome = {
-    tabs: { query: async () => [{ id: 7 }] },
-    runtime: {
-      connect() {
-        return {
-          postMessage(msg) {
-            sent.push(msg);
-          },
-          onMessage: {
-            addListener(fn) {
-              messageListeners.push(fn);
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await import(`../popup/popup.js?case=${++instanceCounter}`);
-  // Flush microtasks for init() to connect and subscribe.
-  await Promise.resolve();
-
-  function emitState({ helper = { status: "ok" }, items = [], downloads = [] }) {
-    const msg = { type: "state", helper, items, downloads };
-    for (const fn of messageListeners) fn(msg);
-  }
-
-  function emitProgress({ downloadId, percent, speed }) {
-    const msg = { type: "progress", downloadId, percent, speed };
-    for (const fn of messageListeners) fn(msg);
-  }
-
-  function emitMessage(msg) {
-    for (const fn of messageListeners) fn(msg);
-  }
-
-  return { ...dom, sent, emitState, emitProgress, emitMessage };
-}
+import { mountPopup } from "./helpers/popup-dom.js";
 
 function makeDownload(id, extra = {}) {
   return {
@@ -846,6 +509,100 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   // 4. Removing all cards falls back to focusing the visible empty container.
   emitState({ downloads: [], items: [] });
   assert.equal(doc.activeElement, empty);
+});
+
+test("restoreFocusAfterRender follows retried download by itemKey instead of jumping to an unrelated card", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  // Render an unrelated finished download alongside a failed download.
+  emitState({
+    downloads: [
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+      makeDownload("dl-err", { itemKey: "item-target", state: "error", error: "Network error" }),
+    ],
+    items: [makeItem("item-target")],
+  });
+
+  const cardsBefore = getCards(list);
+  const failedCard = cardsBefore.find((c) => c.querySelector(".error"));
+  const retryBtn = Array.from(failedCard.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  // Atomic retry replaces dl-err with a new active download sharing itemKey "item-target".
+  emitState({
+    downloads: [
+      makeDownload("dl-retry", { itemKey: "item-target", state: "downloading", percent: 0 }),
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+    ],
+    items: [makeItem("item-target")],
+  });
+
+  const cardsAfter = getCards(list);
+  // Active downloads section is first, so cardsAfter[0] is the retried active download.
+  const cancelBtn = cardsAfter[0].querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(doc.activeElement, cancelBtn);
+});
+
+test("restoreFocusAfterRender falls back to nearest card on retry when failed download has null itemKey", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+      makeDownload("dl-err-null", { itemKey: null, state: "error", error: "Network error" }),
+    ],
+    items: [],
+  });
+
+  const cardsBefore = getCards(list);
+  const retryBtn = Array.from(cardsBefore[1].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  emitState({
+    downloads: [
+      makeDownload("dl-retry-null", { itemKey: null, state: "downloading", percent: 0 }),
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+    ],
+    items: [],
+  });
+
+  // Falls back to card at index 1 (dl-done's primary/reveal button) since itemKey is null.
+  const cardsAfter = getCards(list);
+  const revealBtn = cardsAfter[1].querySelector("button.primary");
+  assert.ok(revealBtn);
+  assert.equal(doc.activeElement, revealBtn);
+});
+
+test("atomic retry of sole failed download keeps focus on retried card without empty-state announcement", async () => {
+  const { doc, list, empty, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("dl-only-err", { itemKey: "item-only", state: "error", error: "HTTP 500" }),
+    ],
+    items: [],
+  });
+
+  const retryBtn = Array.from(getCards(list)[0].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  emitState({
+    downloads: [
+      makeDownload("dl-only-retry", { itemKey: "item-only", state: "downloading", percent: 0 }),
+    ],
+    items: [],
+  });
+  await Promise.resolve();
+
+  assert.equal(empty.hidden, true);
+  assert.equal(list.hidden, false);
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+  assert.equal(livePolite.textContent.includes("Waiting for media"), false);
 });
 
 test("progress delta messages patch bar, fill, pct, and speed in place with zero DOM rebuilds", async () => {
@@ -1479,6 +1236,40 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
 });
 
+test("mutating item.info.heights in place still triggers a card rebuild", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const item = makeItem("v1", {
+    info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] },
+  });
+  emitState({ items: [item] });
+  const initialCard = getCards(list)[0];
+  assert.deepEqual(
+    Array.from(initialCard.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "480p"],
+  );
+
+  // Mutate heights in place without replacing item or item.info references.
+  item.info.heights[2] = 360;
+  emitState({ items: [item] });
+  const rebuiltCard1 = getCards(list)[0];
+  assert.notEqual(rebuiltCard1, initialCard);
+  assert.deepEqual(
+    Array.from(rebuiltCard1.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "360p"],
+  );
+
+  // Mutate heights length in place (push a new quality).
+  item.info.heights.push(240);
+  emitState({ items: [item] });
+  const rebuiltCard2 = getCards(list)[0];
+  assert.notEqual(rebuiltCard2, rebuiltCard1);
+  assert.deepEqual(
+    Array.from(rebuiltCard2.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "360p", "240p"],
+  );
+});
+
 test("helper connecting, missing, deps, and recovery disable/re-enable helper-dependent actions while keeping local controls active", async () => {
   const { list, sent, copyCommand, reconnect, livePolite, liveAssertive, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
@@ -1991,4 +1782,219 @@ test("moving a download from Active downloads to Recent downloads updates both s
   assert.equal(sections[1].querySelector(".section-title").textContent, "Recent downloads");
   assert.equal(sections[1].querySelector("ul.card-list").children.length, 1);
   assert.equal(getCards(list).length, 2);
+});
+
+function instrumentErrorOverflowDom(doc, geometryByText) {
+  const events = [];
+  const origCreateElement = doc.createElement.bind(doc);
+
+  doc.createElement = (tag) => {
+    const node = origCreateElement(tag);
+    let hiddenVal = node.hidden;
+    let classNameVal = node.className;
+
+    Object.defineProperty(node, "hidden", {
+      configurable: true,
+      get() {
+        return hiddenVal;
+      },
+      set(value) {
+        events.push({ type: "write", prop: "hidden", node });
+        hiddenVal = value;
+      },
+    });
+
+    Object.defineProperty(node, "className", {
+      configurable: true,
+      get() {
+        return classNameVal;
+      },
+      set(value) {
+        events.push({ type: "write", prop: "className", node });
+        classNameVal = value;
+      },
+    });
+
+    const origSetAttribute = node.setAttribute.bind(node);
+    node.setAttribute = (name, value) => {
+      events.push({ type: "write", prop: `attr:${name}`, node });
+      return origSetAttribute(name, value);
+    };
+
+    const protoTextDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "textContent");
+    Object.defineProperty(node, "textContent", {
+      configurable: true,
+      get() {
+        return protoTextDesc.get.call(this);
+      },
+      set(value) {
+        events.push({ type: "write", prop: "textContent", node });
+        protoTextDesc.set.call(this, value);
+      },
+    });
+
+    if (tag === "span") {
+      Object.defineProperty(node, "clientHeight", {
+        configurable: true,
+        get() {
+          const geom = geometryByText.get(node.textContent);
+          if (!geom) return undefined;
+          events.push({ type: "read", prop: "clientHeight", node, text: node.textContent });
+          return geom.clientHeight;
+        },
+      });
+      Object.defineProperty(node, "scrollHeight", {
+        configurable: true,
+        get() {
+          const geom = geometryByText.get(node.textContent);
+          if (!geom) return undefined;
+          events.push({ type: "read", prop: "scrollHeight", node, text: node.textContent });
+          return geom.scrollHeight;
+        },
+      });
+    }
+
+    return node;
+  };
+
+  return {
+    events,
+    clearEvents() {
+      events.length = 0;
+    },
+  };
+}
+
+test("syncAllErrorOverflows completes all layout reads before any DOM writes and skips redundant writes", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const geometryByText = new Map([
+    ["Overflow error A", { clientHeight: 32, scrollHeight: 84 }],
+    ["Short error B", { clientHeight: 16, scrollHeight: 16 }],
+    ["Overflow error C", { clientHeight: 32, scrollHeight: 72 }],
+    ["Expanded error D", { clientHeight: 32, scrollHeight: 96 }],
+  ]);
+  const tracker = instrumentErrorOverflowDom(doc, geometryByText);
+
+  // First render card D and expand it so it is already expanded before the mixed render.
+  const dlD = makeDownload("d-exp", { state: "error", error: "Expanded error D" });
+  emitState({ downloads: [dlD] });
+  const initialToggleD = getCards(list)[0].querySelector("button.error-toggle");
+  assert.equal(initialToggleD.hidden, false);
+  initialToggleD.click();
+  assert.equal(initialToggleD.getAttribute("aria-expanded"), "true");
+
+  tracker.clearEvents();
+
+  // Render mixed overflowing, non-overflowing, and already-expanded error cards together.
+  const dlA = makeDownload("d-ovf-a", { state: "error", error: "Overflow error A" });
+  const dlB = makeDownload("d-short-b", { state: "error", error: "Short error B" });
+  const dlC = makeDownload("d-ovf-c", { state: "error", error: "Overflow error C" });
+  emitState({ downloads: [dlA, dlB, dlC, dlD] });
+
+  const firstReadIdx = tracker.events.findIndex((e) => e.type === "read");
+  assert.ok(firstReadIdx >= 0, "Expected layout reads during syncAllErrorOverflows");
+  const syncEvents = tracker.events.slice(firstReadIdx);
+
+  const firstWriteAfterRead = syncEvents.findIndex((e) => e.type === "write");
+  assert.ok(firstWriteAfterRead > 0, "Expected batched writes after reads");
+  const readsAfterFirstWrite = syncEvents.slice(firstWriteAfterRead).filter((e) => e.type === "read");
+  assert.deepEqual(readsAfterFirstWrite, [], "No layout reads should occur after DOM writes begin");
+
+  // Expanded card D should not be measured again during phase 1.
+  const measuredTexts = new Set(syncEvents.filter((e) => e.type === "read").map((e) => e.text));
+  assert.deepEqual(measuredTexts, new Set(["Overflow error A", "Short error B", "Overflow error C"]));
+
+  // Verify final DOM state across all 4 cards.
+  const [cardA, cardB, cardC, cardD] = getCards(list);
+  assert.equal(cardA.querySelector("button.error-toggle").hidden, false);
+  assert.equal(cardA.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardB.querySelector("button.error-toggle").hidden, true);
+  assert.equal(cardB.querySelector(".actions").hasClass("has-error-details"), false);
+  assert.equal(cardC.querySelector("button.error-toggle").hidden, false);
+  assert.equal(cardC.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardD.querySelector("button.error-toggle").hidden, false);
+  assert.equal(cardD.querySelector("button.error-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(cardD.querySelector(".error").hasClass("expanded"), true);
+
+  // Verify guarded writes: non-overflowing card B and unchanged expanded card D had zero sync writes,
+  // while overflowing cards A and C only wrote hidden and actions className.
+  const writesForCard = (cardEl) => {
+    const nodes = new Set([
+      cardEl.querySelector(".error"),
+      cardEl.querySelector("button.error-toggle"),
+      cardEl.querySelector(".actions"),
+    ]);
+    return syncEvents.filter((e) => e.type === "write" && nodes.has(e.node)).map((e) => e.prop);
+  };
+  assert.deepEqual(writesForCard(cardA), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardB), []);
+  assert.deepEqual(writesForCard(cardC), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardD), []);
+});
+
+test("syncAllErrorOverflows batches deferred requestAnimationFrame pass for pre-layout cards and skips removed entries", async () => {
+  const originalRaf = globalThis.requestAnimationFrame;
+  const rafQueue = [];
+  globalThis.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+
+  try {
+    const { doc, list, emitState } = await mountPopup();
+    const geometryByText = new Map([
+      ["Deferred overflow 1", { clientHeight: 0, scrollHeight: 0 }],
+      ["Deferred short 2", { clientHeight: 0, scrollHeight: 0 }],
+      ["Deferred removed 3", { clientHeight: 0, scrollHeight: 0 }],
+      ["Still hidden 4", { clientHeight: 0, scrollHeight: 0 }],
+    ]);
+    const tracker = instrumentErrorOverflowDom(doc, geometryByText);
+
+    const dl1 = makeDownload("d-pre-1", { state: "error", error: "Deferred overflow 1" });
+    const dl2 = makeDownload("d-pre-2", { state: "error", error: "Deferred short 2" });
+    const dl3 = makeDownload("d-pre-3", { state: "error", error: "Deferred removed 3" });
+    const dl4 = makeDownload("d-pre-4", { state: "error", error: "Still hidden 4" });
+
+    emitState({ downloads: [dl1, dl2, dl3, dl4] });
+
+    // Pre-layout pass should schedule exactly one requestAnimationFrame and leave toggles hidden.
+    assert.equal(rafQueue.length, 1);
+    for (const cardEl of getCards(list)) {
+      assert.equal(cardEl.querySelector("button.error-toggle").hidden, true);
+    }
+
+    // Remove dl3 before the deferred callback runs; the new render also queues a rAF, so grab the first callback.
+    emitState({ downloads: [dl1, dl2, dl4] });
+    const deferredPass = rafQueue.shift();
+
+    // Simulate layout completing for dl1 and dl2 while dl4 stays at clientHeight === 0.
+    geometryByText.set("Deferred overflow 1", { clientHeight: 32, scrollHeight: 80 });
+    geometryByText.set("Deferred short 2", { clientHeight: 16, scrollHeight: 16 });
+    const rafCountBefore = rafQueue.length;
+
+    tracker.clearEvents();
+    deferredPass();
+
+    // All reads in the deferred pass must precede all writes.
+    const firstWriteIdx = tracker.events.findIndex((e) => e.type === "write");
+    assert.ok(firstWriteIdx > 0, "Expected reads followed by writes in deferred rAF pass");
+    const readsAfterWrite = tracker.events.slice(firstWriteIdx).filter((e) => e.type === "read");
+    assert.deepEqual(readsAfterWrite, [], "No layout reads should occur after DOM writes in deferred pass");
+
+    // Removed card dl3 should not be measured.
+    const measuredTexts = new Set(tracker.events.filter((e) => e.type === "read").map((e) => e.text));
+    assert.equal(measuredTexts.has("Deferred removed 3"), false);
+    assert.deepEqual(measuredTexts, new Set(["Deferred overflow 1", "Deferred short 2", "Still hidden 4"]));
+
+    // Remaining cards reflect measured overflow state, and dl4 staying at 0 does not schedule another rAF loop.
+    const [card1, card2, card4] = getCards(list);
+    assert.equal(card1.querySelector("button.error-toggle").hidden, false);
+    assert.equal(card1.querySelector(".actions").hasClass("has-error-details"), true);
+    assert.equal(card2.querySelector("button.error-toggle").hidden, true);
+    assert.equal(card2.querySelector(".actions").hasClass("has-error-details"), false);
+    assert.equal(card4.querySelector("button.error-toggle").hidden, true);
+    assert.equal(rafQueue.length, rafCountBefore);
+  } finally {
+    globalThis.requestAnimationFrame = originalRaf;
+  }
 });

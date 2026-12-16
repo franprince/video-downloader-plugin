@@ -15,6 +15,11 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     }
   }
 
+  function focusItem(items, index) {
+    setActiveIndex(items, index);
+    items[index].focus();
+  }
+
   function applyState(key) {
     const entry = menus.get(key);
     if (!entry) return;
@@ -47,6 +52,12 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     }
   }
 
+  function dismissOnEscape(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    close({ restoreFocus: true });
+  }
+
   function scrollMenuIntoView(menu) {
     if (typeof menu.scrollIntoView !== "function") return;
     const prefersReducedMotion = Boolean(
@@ -68,11 +79,12 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     scrollMenuIntoView(entry.menu);
     const items = getItems(entry.menu);
     if (items.length === 0) return;
-    const targetIndex = focusIndex !== null
-      ? ((focusIndex % items.length) + items.length) % items.length
-      : 0;
-    setActiveIndex(items, targetIndex);
-    if (focusIndex !== null) items[targetIndex].focus();
+    if (focusIndex !== null) {
+      const targetIndex = ((focusIndex % items.length) + items.length) % items.length;
+      focusItem(items, targetIndex);
+    } else {
+      setActiveIndex(items, 0);
+    }
   }
 
   function toggle(key, { focusIndex = null } = {}) {
@@ -120,11 +132,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
           open(key, { focusIndex: -1 });
           break;
         case "Escape":
-          if (openKey === key) {
-            e.preventDefault();
-            e.stopPropagation();
-            close({ restoreFocus: true });
-          }
+          if (openKey === key) dismissOnEscape(e);
           break;
       }
     });
@@ -138,45 +146,35 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
       if (items.length === 0) return;
       const currentIndex = items.indexOf(e.target);
 
+      let targetIndex = null;
       switch (e.key) {
         case "ArrowDown":
-        case "ArrowRight": {
-          e.preventDefault();
-          const next = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
-          setActiveIndex(items, next);
-          items[next].focus();
+        case "ArrowRight":
+          targetIndex = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
           break;
-        }
         case "ArrowUp":
-        case "ArrowLeft": {
-          e.preventDefault();
-          const prev = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
-          setActiveIndex(items, prev);
-          items[prev].focus();
+        case "ArrowLeft":
+          targetIndex = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
           break;
-        }
         case "Home":
-          e.preventDefault();
-          setActiveIndex(items, 0);
-          items[0].focus();
+          targetIndex = 0;
           break;
-        case "End": {
-          e.preventDefault();
-          const last = items.length - 1;
-          setActiveIndex(items, last);
-          items[last].focus();
+        case "End":
+          targetIndex = items.length - 1;
           break;
-        }
         case "Escape":
-          e.preventDefault();
-          e.stopPropagation();
-          close({ restoreFocus: true });
-          break;
+          dismissOnEscape(e);
+          return;
         case "Tab":
           // Move focus back to the visible trigger before hiding the menu so native
           // Tab / Shift+Tab navigation continues in natural DOM order instead of BODY.
           close({ restoreFocus: true });
-          break;
+          return;
+      }
+
+      if (targetIndex !== null) {
+        e.preventDefault();
+        focusItem(items, targetIndex);
       }
     });
 

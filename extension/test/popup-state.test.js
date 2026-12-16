@@ -4,13 +4,14 @@ import {
   broadcastProgress,
   broadcastState,
   buildPopupState,
+  createBadgeUpdater,
   handleCancelRequest,
   handleRevealRequest,
   projectDownload,
   projectItem,
 } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
-import { typeTag } from "../lib/format.js";
+import { qualityLabel, typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
 import { TabStore } from "../lib/tabs.js";
 
@@ -165,6 +166,64 @@ test("projectDownload falls back to null when height is null or missing", () => 
   const legacy = fullDownload();
   delete legacy.height;
   assert.equal(projectDownload(legacy).height, null);
+});
+
+test("default download projects top probed height while keeping request.height null", () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  const probedItem = fullItem({
+    info: { ...fullItem().info, heights: [2160, 1080, 720] },
+  });
+  const emptyHeightsItem = fullItem({
+    key: "https://cdn.example.com/direct/video.mp4",
+    url: "https://cdn.example.com/direct/video.mp4",
+    info: { ...fullItem().info, heights: [] },
+  });
+
+  const defaultDl = downloads.create({
+    item: probedItem,
+    tabId: 1,
+    height: null,
+    request: {
+      downloadId: "dl-probed-default",
+      kind: "site",
+      streamKind: null,
+      extractor: "Youtube",
+      url: "https://www.youtube.com/watch?v=4k",
+      height: null,
+    },
+  });
+  const fallbackDl = downloads.create({
+    item: emptyHeightsItem,
+    tabId: 1,
+    height: null,
+    request: {
+      downloadId: "dl-empty-heights",
+      kind: "stream",
+      streamKind: "file",
+      extractor: null,
+      url: emptyHeightsItem.url,
+      height: null,
+    },
+  });
+
+  assert.equal(defaultDl.height, 2160);
+  assert.equal(defaultDl.request.height, null);
+  assert.equal(fallbackDl.height, null);
+  assert.equal(fallbackDl.request.height, null);
+
+  const state = buildPopupState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [probedItem, emptyHeightsItem],
+    downloads: downloads.list(),
+  });
+  const projectedDefault = state.downloads.find((d) => d.downloadId === "dl-probed-default");
+  const projectedFallback = state.downloads.find((d) => d.downloadId === "dl-empty-heights");
+
+  assert.equal(projectedDefault.height, 2160);
+  assert.equal(qualityLabel(projectedDefault.height), "2160p");
+  assert.equal(projectedFallback.height, null);
+  assert.equal(qualityLabel(projectedFallback.height), "Best");
 });
 
 test("projectDownload handles missing request safely", () => {
@@ -700,4 +759,75 @@ test("handleCancelRequest reverts state and prunes disconnected port when cancel
 
   assert.equal(downloads.get("dl-99").state, "downloading");
   assert.equal(popups.has(brokenPort), false);
+});
+
+test("createBadgeUpdater deduplicates identical badge text per tab and resets on clear()", async () => {
+  const calls = [];
+  const badge = createBadgeUpdater({
+    setBadgeText: (details) => {
+      calls.push(details);
+      return Promise.resolve();
+    },
+  });
+
+  assert.equal(await badge.update(1, 0), true);
+  assert.equal(await badge.update(1, 0), false);
+  assert.equal(await badge.update(1, 2), true);
+  assert.equal(await badge.update(1, 2), false);
+  assert.equal(await badge.update(2, 2), true);
+  assert.equal(await badge.update(1, 0), true);
+  assert.equal(await badge.update(1, 0), false);
+
+  badge.clear(1);
+  assert.equal(await badge.update(1, 0), true);
+
+  assert.deepEqual(calls, [
+    { tabId: 1, text: "" },
+    { tabId: 1, text: "2" },
+    { tabId: 2, text: "2" },
+    { tabId: 1, text: "" },
+    { tabId: 1, text: "" },
+  ]);
+});
+
+test("createBadgeUpdater clears cache on rejection without clobbering newer updates and handles sync throws", async () => {
+  let rejectFirst;
+  let callIndex = 0;
+  const calls = [];
+  const badge = createBadgeUpdater({
+    setBadgeText: (details) => {
+      calls.push(details);
+      callIndex++;
+      if (callIndex === 1) return Promise.reject(new Error("No tab with id: 1"));
+      if (callIndex === 2) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      if (callIndex === 4) throw new Error("sync failure");
+      return Promise.resolve();
+    },
+  });
+
+  // Async rejection clears cache so retrying the same value sends again.
+  assert.equal(await badge.update(1, 1), false);
+  const stalePending = badge.update(1, 1);
+  // Newer update arrives before stalePending rejects.
+  assert.equal(await badge.update(1, 2), true);
+  rejectFirst(new Error("stale failure"));
+  assert.equal(await stalePending, false);
+  // Cached "2" was NOT clobbered by stale rejection of "1".
+  assert.equal(await badge.update(1, 2), false);
+
+  // Sync throw clears cache so retry sends.
+  assert.equal(await badge.update(2, 3), false);
+  assert.equal(await badge.update(2, 3), true);
+
+  assert.deepEqual(calls, [
+    { tabId: 1, text: "1" },
+    { tabId: 1, text: "1" },
+    { tabId: 1, text: "2" },
+    { tabId: 2, text: "3" },
+    { tabId: 2, text: "3" },
+  ]);
 });

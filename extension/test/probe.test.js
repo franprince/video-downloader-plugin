@@ -65,10 +65,14 @@ test("hidden streams on a site-matched tab trigger 0 thumbnail, cookie, and prob
   assert.equal(cookieCalls.length, 0);
   assert.equal(probeCalls.length, 0);
   // Streams are still stored and marked deferred so SPA/playlist fallbacks preserve them.
-  assert.equal(tabs.allItems().length, 11);
   assert.equal(tabs.items(1).length, 1);
-  assert.equal(tabs.get(1, "https://cdn.example.com/s0.m3u8").status, "probing");
-  assert.equal(tabs.get(1, "https://cdn.example.com/s0.m3u8").deferred, true);
+  assert.ok(tabs.get(1, SITE_A));
+  for (let i = 0; i < 10; i++) {
+    const item = tabs.get(1, `https://cdn.example.com/s${i}.m3u8`);
+    assert.ok(item);
+    assert.equal(item.status, "probing");
+    assert.equal(item.deferred, true);
+  }
 });
 
 test("visible streams on a non-site tab run addThumbnail and probe immediately", async () => {
@@ -89,7 +93,8 @@ test("onStreamFound ignores local or private stream URLs", async () => {
 
   await controller.onStreamFound(1, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
 
-  assert.equal(tabs.allItems().length, 0);
+  assert.equal(tabs.count(1), 0);
+  assert.equal(tabs.get(1, "http://127.0.0.1:8080/live.m3u8"), undefined);
   assert.equal(thumbnails.length, 0);
   assert.equal(cookieCalls.length, 0);
   assert.equal(probeCalls.length, 0);
@@ -118,11 +123,13 @@ test("onStreamFound skips duplicate URL check only when urlValidated is true", a
       { urlValidated: false },
     );
     assert.equal(parses, 1);
-    assert.equal(tabs.allItems().length, 1);
+    assert.equal(tabs.count(1), 1);
+    assert.equal(tabs.get(1, "http://127.0.0.1:8080/live.m3u8"), undefined);
 
     await controller.onStreamFound(1, { kind: "hls", url: "http://localhost/live.m3u8", size: null }, {});
     assert.equal(parses, 2);
-    assert.equal(tabs.allItems().length, 1);
+    assert.equal(tabs.count(1), 1);
+    assert.equal(tabs.get(1, "http://localhost/live.m3u8"), undefined);
   } finally {
     globalThis.URL = OriginalURL;
   }
@@ -361,4 +368,58 @@ test("addThumbnail rejections and sync throws never block or abort probe", async
   assert.equal(tabs.get(1, STREAM_1).thumbnail, null);
   assert.equal(tabs.get(1, STREAM_2).status, "ready");
   assert.equal(tabs.get(1, STREAM_2).thumbnail, null);
+});
+
+test("reprobeAll batches setProbing notifications once per affected tab before probes start", async () => {
+  const events = [];
+  const { tabs, controller, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      events.push(`probe:${payload.url}`);
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  // Tab 1: 5 failed streams -> should fire a single onChange before probes start.
+  for (let i = 0; i < 5; i++) {
+    const url = `https://cdn.example.com/t1-${i}.m3u8`;
+    tabs.addStream(1, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: `T1-${i}` });
+    tabs.setProbe(1, url, { ok: false, error: "Helper disconnected", drm: false });
+  }
+  // Tab 2: 2 failed streams + 1 already ready stream -> 1 onChange before probes start.
+  for (let i = 0; i < 2; i++) {
+    const url = `https://cdn.example.com/t2-${i}.m3u8`;
+    tabs.addStream(2, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: `T2-${i}` });
+    tabs.setProbe(2, url, { ok: false, error: "Helper disconnected", drm: false });
+  }
+  tabs.addStream(2, { kind: "hls", url: "https://cdn.example.com/t2-ready.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "Ready" });
+  tabs.setProbe(2, "https://cdn.example.com/t2-ready.m3u8", { ok: true, info: okInfo() });
+
+  // Tab 3: 1 stream already in clean probing state -> 0 pre-probe onChange events, still reprobed.
+  tabs.addStream(3, { kind: "hls", url: "https://cdn.example.com/t3-probing.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "P" });
+
+  tabs.onChange((tabId) => events.push(`change:${tabId}`));
+
+  await controller.reprobeAll();
+
+  const firstProbeIdx = events.findIndex((e) => e.startsWith("probe:"));
+  assert.ok(firstProbeIdx > 0, "expected batched onChange events before first probe");
+  assert.deepEqual(events.slice(0, firstProbeIdx), ["change:1", "change:2"]);
+  assert.equal(probeCalls.length, 8);
+});
+
+test("hidden streams added via onStreamFound emit 0 onChange events on site-matched tab", async () => {
+  const { tabs, controller } = makeHarness();
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+
+  for (let i = 0; i < 10; i++) {
+    await controller.onStreamFound(1, { kind: "hls", url: `https://cdn.example.com/hidden-${i}.m3u8`, size: null }, {});
+  }
+
+  assert.deepEqual(changed, []);
+  // The hidden streams are still stored, just not announced.
+  assert.equal(tabs.items(1).length, 1);
+  for (let i = 0; i < 10; i++) assert.ok(tabs.get(1, `https://cdn.example.com/hidden-${i}.m3u8`));
 });

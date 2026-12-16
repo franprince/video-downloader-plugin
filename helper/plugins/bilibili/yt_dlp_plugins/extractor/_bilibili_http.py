@@ -106,9 +106,13 @@ class _BilibiliRangesPP(PostProcessor):
         if info.get('extractor_key') != 'BiliBili':
             return [], info
         formats = info.get('requested_formats') or [info]
+        eligible_formats = []
+        tasks = []
         for fmt in formats:
             if fmt.get('fragments') or fmt.get('protocol') not in (None, 'http', 'https'):
                 continue
+            format_index = len(eligible_formats)
+            eligible_formats.append(fmt)
             headers = {
                 key: value for key, value in (fmt.get('http_headers') or info.get('http_headers') or {}).items()
                 if key.lower() not in ('cookie', 'authorization', 'range')
@@ -116,22 +120,34 @@ class _BilibiliRangesPP(PostProcessor):
             urls = list(dict.fromkeys([fmt['url'], *fmt.get('_bvd_backup_urls', [])]))
             estimate = fmt.get('filesize') or fmt.get('filesize_approx') or 0
             offset = int(estimate * 0.67)
-            with ThreadPoolExecutor(max_workers=min(3, len(urls))) as pool:
-                candidates = list(pool.map(lambda url: _sample(self._downloader, url, headers, offset), urls))
-            candidates = [candidate for candidate in candidates if candidate]
-            if not candidates:
-                continue
-            # Backup URLs refer to the same file; reject inconsistent mirrors.
-            expected = candidates[0].size
-            selected = max((candidate for candidate in candidates if candidate.size == expected), key=lambda c: c.speed)
-            fmt.update({
-                'url': selected.url, 'protocol': _PROTOCOL, 'filesize': selected.size,
-                'fragments': [{
-                    'url': selected.url,
-                    'byte_range': {'start': start, 'end': min(start + _CHUNK, selected.size)},
-                } for start in range(0, selected.size, _CHUNK)],
-            })
-            fmt.get('downloader_options', {}).pop('http_chunk_size', None)
+            for url in urls:
+                tasks.append((format_index, url, headers, offset))
+        if tasks:
+            grouped = [[] for _ in eligible_formats]
+            max_workers = min(3 * len(eligible_formats), 6, len(tasks))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    (format_index, pool.submit(_sample, self._downloader, url, headers, offset))
+                    for format_index, url, headers, offset in tasks
+                ]
+                for format_index, future in futures:
+                    candidate = future.result()
+                    if candidate:
+                        grouped[format_index].append(candidate)
+            for fmt, candidates in zip(eligible_formats, grouped):
+                if not candidates:
+                    continue
+                # Backup URLs refer to the same file; reject inconsistent mirrors.
+                expected = candidates[0].size
+                selected = max((candidate for candidate in candidates if candidate.size == expected), key=lambda c: c.speed)
+                fmt.update({
+                    'url': selected.url, 'protocol': _PROTOCOL, 'filesize': selected.size,
+                    'fragments': [{
+                        'url': selected.url,
+                        'byte_range': {'start': start, 'end': min(start + _CHUNK, selected.size)},
+                    } for start in range(0, selected.size, _CHUNK)],
+                })
+                fmt.get('downloader_options', {}).pop('http_chunk_size', None)
         if info.get('requested_formats'):
             info['protocol'] = '+'.join(fmt['protocol'] for fmt in formats)
         return [], info

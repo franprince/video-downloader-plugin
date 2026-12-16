@@ -70,12 +70,13 @@ class ProbeCmdTest(unittest.TestCase):
         for command in (probe, download):
             self.assertTrue(adjacent(command, "--plugin-dirs", str(PLUGIN_DIR)))
 
-    def test_probe_and_download_include_proxy_and_protocol_restrictions(self):
-        proxy = "http://bvd:secret@127.0.0.1:12345"
-        probe = build_probe_cmd(site(), None, proxy_url=proxy)
-        download = build_download_cmd(site(), None, Path("/tmp/x"), False, proxy_url=proxy)
+    def test_probe_and_download_omit_proxy_flag_and_include_protocol_restrictions(self):
+        probe = build_probe_cmd(site(), None)
+        download = build_download_cmd(site(), None, Path("/tmp/x"), False)
         for command in (probe, download):
-            self.assertTrue(adjacent(command, "--proxy", proxy))
+            self.assertIn("--ignore-config", command)
+            self.assertNotIn("--proxy", command)
+            self.assertFalse(any(arg.startswith("--proxy") for arg in command))
             self.assertTrue(adjacent(command, "--match-filters", ALLOWED_PROTOCOLS_FILTER))
             self.assertTrue(adjacent(command, "--downloader-args", FFMPEG_PROTOCOL_WHITELIST))
 

@@ -50,6 +50,8 @@ export class TabStore {
     this._tabs = new Map(); // tabId -> {items: Map<key, Item>}
     this._listeners = [];
     this._maxStreams = maxStreams;
+    this._batchDepth = 0;
+    this._batchedTabs = new Set();
   }
 
   onChange(fn) {
@@ -66,21 +68,44 @@ export class TabStore {
   }
 
   _changed(tabId) {
+    if (this._batchDepth > 0) {
+      this._batchedTabs.add(tabId);
+      return;
+    }
     this._listeners.forEach((fn) => fn(tabId));
   }
 
+  batch(fn) {
+    this._batchDepth++;
+    try {
+      return fn();
+    } finally {
+      this._batchDepth--;
+      if (this._batchDepth === 0 && this._batchedTabs.size > 0) {
+        const tabs = [...this._batchedTabs];
+        this._batchedTabs.clear();
+        for (const tabId of tabs) this._changed(tabId);
+      }
+    }
+  }
+
   _add(tabId, item) {
-    const tab = this._tab(tabId);
-    if (tab.items.has(item.key)) return null;
+    const existing = this._tabs.get(tabId);
+    if (existing?.items.has(item.key)) return null;
     if (item.source === "stream") {
       let streamCount = 0;
-      for (const existing of tab.items.values()) {
-        if (existing.source === "stream") streamCount++;
+      if (existing) {
+        for (const entry of existing.items.values()) {
+          if (entry.source === "stream") streamCount++;
+        }
       }
       if (streamCount >= this._maxStreams) return null;
     }
+    const tab = existing || this._tab(tabId);
     tab.items.set(item.key, item);
-    this._changed(tabId);
+    if (item.source !== "stream" || !this.hasSite(tabId)) {
+      this._changed(tabId);
+    }
     return item;
   }
 
@@ -109,15 +134,22 @@ export class TabStore {
   setProbing(tabId, key) {
     const item = this.get(tabId, key);
     if (!item) return;
+    if (item.status === "probing" && item.error === null && item.drm === false && item.deferred === false) {
+      return;
+    }
     Object.assign(item, { status: "probing", error: null, drm: false, deferred: false });
-    this._changed(tabId);
+    if (item.source !== "stream" || !this.hasSite(tabId)) {
+      this._changed(tabId);
+    }
   }
 
   setProbe(tabId, key, { ok, info, error, drm }) {
-    const item = this.get(tabId, key);
+    const tab = this._tabs.get(tabId);
+    const item = tab?.items.get(key);
     if (!item) return;
     if (ok && info.isPlaylist) {
-      this._tabs.get(tabId).items.delete(key);
+      tab.items.delete(key);
+      if (tab.items.size === 0) this._tabs.delete(tabId);
     } else if (ok) {
       Object.assign(item, { status: "ready", info, error: null, drm: false, deferred: false });
       if (item.source === "site") {
@@ -128,27 +160,42 @@ export class TabStore {
     } else {
       Object.assign(item, { status: "failed", error: error || "Couldn't check this video", drm: !!drm, deferred: false });
     }
-    this._changed(tabId);
+    if (item.source !== "stream" || !this.hasSite(tabId)) {
+      this._changed(tabId);
+    }
   }
 
   setItemMeta(tabId, key, { thumbnail }) {
     const item = this.get(tabId, key);
     if (!item) return;
-    item.thumbnail = thumbnail || null;
-    this._changed(tabId);
+    const nextThumbnail = thumbnail || null;
+    if (item.thumbnail === nextThumbnail) return;
+    item.thumbnail = nextThumbnail;
+    if (item.source !== "stream" || !this.hasSite(tabId)) {
+      this._changed(tabId);
+    }
   }
 
   reset(tabId) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return;
     this._tabs.delete(tabId);
-    this._changed(tabId);
+    if (tab.items.size > 0) this._changed(tabId);
   }
 
   // A same-document (SPA) navigation: the page changed, but streams it already loaded stay.
   resetSite(tabId) {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
-    for (const [key, item] of tab.items) if (item.source === "site") tab.items.delete(key);
-    this._changed(tabId);
+    let removed = false;
+    for (const [key, item] of tab.items) {
+      if (item.source === "site") {
+        tab.items.delete(key);
+        removed = true;
+      }
+    }
+    if (tab.items.size === 0) this._tabs.delete(tabId);
+    if (removed) this._changed(tabId);
   }
 
   removeTab(tabId) {
@@ -168,10 +215,6 @@ export class TabStore {
 
   count(tabId) {
     return this.items(tabId).length;
-  }
-
-  allItems() {
-    return [...this._tabs].flatMap(([tabId, tab]) => [...tab.items.values()].map((item) => [tabId, item]));
   }
 
   visibleAllItems() {

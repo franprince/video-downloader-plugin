@@ -6,17 +6,23 @@ import errno
 import hmac
 import http.client
 import http.server
+import io
 import secrets
 import selectors
 import socket
 import threading
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import Mapping
 import os
+import time
 
 from . import netguard
 
 _CONNECT_TIMEOUT = 15.0
+_CONNECT_STAGGER_DELAY = 0.25
+_FAILED_ADDR_TTL = 60.0
+_FAILED_ADDR_MAX_ENTRIES = 512
 _CLIENT_HEADER_TIMEOUT = 30.0  # a client that connects must send its request promptly
 _UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is established
 _TUNNEL_IDLE_TIMEOUT = 300.0
@@ -73,23 +79,181 @@ def _abort_socket(sock: socket.socket) -> None:
         pass
 
 
+_FAILED_ADDRS_LOCK = threading.Lock()
+_FAILED_ADDRS: OrderedDict[tuple[str, int], float] = OrderedDict()
+
+
+def clear_failed_addr_cache() -> None:
+    """Clear short-lived connect failure memory (primarily for test isolation)."""
+    with _FAILED_ADDRS_LOCK:
+        _FAILED_ADDRS.clear()
+
+
+def _record_connect_failure(addr: str, port: int) -> None:
+    key = (addr, port)
+    now = time.monotonic()
+    with _FAILED_ADDRS_LOCK:
+        if len(_FAILED_ADDRS) >= _FAILED_ADDR_MAX_ENTRIES and key not in _FAILED_ADDRS:
+            expired = [k for k, exp in _FAILED_ADDRS.items() if exp <= now]
+            for k in expired:
+                del _FAILED_ADDRS[k]
+            while len(_FAILED_ADDRS) >= _FAILED_ADDR_MAX_ENTRIES:
+                _FAILED_ADDRS.popitem(last=False)
+        _FAILED_ADDRS[key] = now + _FAILED_ADDR_TTL
+        _FAILED_ADDRS.move_to_end(key)
+
+
+def _clear_connect_failure(addr: str, port: int) -> None:
+    with _FAILED_ADDRS_LOCK:
+        _FAILED_ADDRS.pop((addr, port), None)
+
+
+def _order_connect_candidates(addrs: tuple[str, ...], port: int) -> list[str]:
+    v6 = [addr for addr in addrs if ":" in addr]
+    v4 = [addr for addr in addrs if ":" not in addr]
+    interleaved: list[str] = []
+    i = 0
+    while i < len(v6) or i < len(v4):
+        if i < len(v6):
+            interleaved.append(v6[i])
+        if i < len(v4):
+            interleaved.append(v4[i])
+        i += 1
+
+    now = time.monotonic()
+    healthy: list[str] = []
+    failed: list[str] = []
+    with _FAILED_ADDRS_LOCK:
+        for addr in interleaved:
+            key = (addr, port)
+            exp = _FAILED_ADDRS.get(key)
+            if exp is not None:
+                if exp > now:
+                    failed.append(addr)
+                    continue
+                del _FAILED_ADDRS[key]
+            healthy.append(addr)
+    return healthy + failed
+
+
+def _apply_tcp_nodelay(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError as e:
+        if e.errno != errno.ENOPROTOOPT:
+            _abort_socket(sock)
+            raise
+
+
 def _connect_pinned(addrs: tuple[str, ...], port: int, timeout: float = _CONNECT_TIMEOUT) -> socket.socket:
     """Open a TCP socket directly to one of the already-validated public IP addresses."""
-    last_err: OSError | None = None
-    for addr in addrs:
+    if not addrs:
+        raise OSError("no addresses to connect")
+
+    if len(addrs) == 1:
+        addr = addrs[0]
         try:
             sock = socket.create_connection((addr, port), timeout=timeout)
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError as e:
-                if e.errno != errno.ENOPROTOOPT:
-                    sock.close()
-                    raise
+            _apply_tcp_nodelay(sock)
+            _clear_connect_failure(addr, port)
             return sock
+        except OSError:
+            _record_connect_failure(addr, port)
+            raise
+
+    candidates = _order_connect_candidates(addrs, port)
+    deadline = time.monotonic() + timeout
+    done_cond = threading.Condition()
+    winner: socket.socket | None = None
+    winner_index: int | None = None
+    last_err: OSError | None = None
+    completed_attempts = 0
+    cancelled = False
+    attempt_failed = [False] * len(candidates)
+
+    def _attempt(idx: int, addr: str, attempt_timeout: float) -> None:
+        nonlocal winner, winner_index, last_err, completed_attempts
+        sock: socket.socket | None = None
+        err: OSError | None = None
+        try:
+            sock = socket.create_connection((addr, port), timeout=attempt_timeout)
+            _apply_tcp_nodelay(sock)
         except OSError as e:
-            last_err = e
-    assert last_err is not None
-    raise last_err
+            sock = None
+            err = e
+
+        should_close = False
+        won = False
+        with done_cond:
+            completed_attempts += 1
+            if sock is not None:
+                if winner is None and not cancelled:
+                    winner = sock
+                    winner_index = idx
+                    won = True
+                    done_cond.notify_all()
+                else:
+                    should_close = True
+            else:
+                attempt_failed[idx] = True
+                if err is not None:
+                    last_err = err
+                done_cond.notify_all()
+
+        if should_close and sock is not None:
+            _abort_socket(sock)
+        elif won:
+            _clear_connect_failure(addr, port)
+        elif err is not None:
+            _record_connect_failure(addr, port)
+
+    launched = 0
+    for idx, addr in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        t = threading.Thread(
+            target=_attempt,
+            args=(idx, addr, remaining),
+            name=f"bvd-connect-{idx}",
+            daemon=True,
+        )
+        t.start()
+        launched += 1
+
+        if idx + 1 < len(candidates):
+            stagger_deadline = min(deadline, time.monotonic() + _CONNECT_STAGGER_DELAY)
+            with done_cond:
+                while winner is None and not attempt_failed[idx]:
+                    wait_for = stagger_deadline - time.monotonic()
+                    if wait_for <= 0:
+                        break
+                    done_cond.wait(timeout=wait_for)
+                if winner is not None:
+                    break
+
+    with done_cond:
+        while winner is None and completed_attempts < launched:
+            wait_for = deadline - time.monotonic()
+            if wait_for <= 0:
+                break
+            done_cond.wait(timeout=wait_for)
+        cancelled = True
+        result_sock = winner
+        result_idx = winner_index
+        final_err = last_err
+
+    if result_sock is not None:
+        if result_idx is not None:
+            for failed_idx in range(result_idx):
+                _record_connect_failure(candidates[failed_idx], port)
+        return result_sock
+
+    for failed_idx in range(launched):
+        _record_connect_failure(candidates[failed_idx], port)
+    if final_err is not None:
+        raise final_err
+    raise TimeoutError(f"timed out connecting to {candidates!r} on port {port}")
 
 
 class _PinnedUpstreamHTTPConnection(http.client.HTTPConnection):
@@ -171,7 +335,7 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
 
 class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    rbufsize = 0  # Keep self.connection aligned after headers for CONNECT tunneling.
+    rbufsize = -1  # Buffer header/chunk reads; do_CONNECT drains any buffered bytes before raw relay.
     timeout = _CLIENT_HEADER_TIMEOUT
 
     def setup(self) -> None:
@@ -190,7 +354,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             self.server.unregister_socket(self.connection)
 
     def _read_exact(self, size: int) -> bytes:
-        """rfile is unbuffered, so one read() may return less than a body split across TCP segments."""
+        """Read up to size bytes from self.rfile, looping until size bytes are read or EOF is reached."""
         chunks: list[bytes] = []
         remaining = size
         while remaining > 0:
@@ -200,6 +364,19 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
+
+    def _drain_rfile_buffer(self) -> bytes:
+        """Drain any bytes already buffered in self.rfile without blocking on self.connection."""
+        if not isinstance(self.rfile, io.BufferedReader):
+            return b""
+        prev_timeout = self.connection.gettimeout()
+        self.connection.setblocking(False)
+        try:
+            return self.rfile.read1()
+        except BlockingIOError:
+            return b""
+        finally:
+            self.connection.settimeout(prev_timeout)
 
     def log_message(self, format: str, *args) -> None:
         # Never log proxy credentials, cookies, or request details to stderr.
@@ -267,7 +444,8 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         try:
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self.wfile.flush()
-            self._relay_tunnel(self.connection, upstream)
+            buffered = self._drain_rfile_buffer()
+            self._relay_tunnel(self.connection, upstream, initial_client_data=buffered)
         except OSError:
             pass
         finally:
@@ -275,9 +453,19 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             _abort_socket(upstream)
             self.close_connection = True
 
-    def _relay_tunnel(self, client_sock: socket.socket, upstream_sock: socket.socket) -> None:
+    def _relay_tunnel(
+        self,
+        client_sock: socket.socket,
+        upstream_sock: socket.socket,
+        initial_client_data: bytes = b"",
+    ) -> None:
         client_sock.settimeout(_TUNNEL_IDLE_TIMEOUT)
         upstream_sock.settimeout(_TUNNEL_IDLE_TIMEOUT)
+        if initial_client_data:
+            try:
+                upstream_sock.sendall(initial_client_data)
+            except OSError:
+                return
         peers = {client_sock: upstream_sock, upstream_sock: client_sock}
         sel = selectors.DefaultSelector()
         try:

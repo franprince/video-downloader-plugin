@@ -154,8 +154,7 @@ class DownloadManager:
         ephemeral_proxy = SSRFGuardProxy() if self._proxy_url is None else None
         active_proxy_url = self._proxy_url if self._proxy_url is not None else ephemeral_proxy.url
         try:
-            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
-                                     proxy_url=active_proxy_url)
+            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
             tracker = ProgressTracker()
             other_lines: deque[str] = deque(maxlen=50)
             done_path = None

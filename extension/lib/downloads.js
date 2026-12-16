@@ -5,6 +5,10 @@ const STORAGE_KEY = "downloads";
 const KEEP_FINISHED = 20;
 const FINISHED = new Set(["done", "error"]);
 
+export function resolveDownloadHeight(item, height) {
+  return height ?? item?.info?.heights?.[0] ?? null;
+}
+
 export class DownloadStore {
   constructor({ storage, now = Date.now }) {
     this._storage = storage;
@@ -24,17 +28,17 @@ export class DownloadStore {
     this._changed();
   }
 
-  create({ item, tabId, height, request: { cookies, ...request } }) {
+  _build({ item, tabId, height, request: { cookies, ...request } }) {
     // Cookies are collected fresh for each launch and never stored.
     const info = item.info || {};
-    const download = {
+    return {
       downloadId: request.downloadId,
       itemKey: item.key,
       tabId,
       title: info.title || item.title,
       thumbnail: info.thumbnail || item.thumbnail || null,
       duration: info.duration ?? null,
-      height,
+      height: resolveDownloadHeight(item, height),
       state: "downloading",
       percent: 0,
       speed: null,
@@ -44,7 +48,21 @@ export class DownloadStore {
       createdAt: this._now(),
       finishedAt: null,
     };
+  }
+
+  create(params) {
+    const download = this._build(params);
     this._downloads.set(download.downloadId, download);
+    this._changed();
+    return download;
+  }
+
+  replace(oldDownloadId, params) {
+    this._cancellingFrom.delete(oldDownloadId);
+    const removed = this._downloads.delete(oldDownloadId);
+    const download = this._build(params);
+    this._downloads.set(download.downloadId, download);
+    if (removed) this._persist();
     this._changed();
     return download;
   }

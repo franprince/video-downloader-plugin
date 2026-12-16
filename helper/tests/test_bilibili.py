@@ -230,6 +230,186 @@ class BilibiliTransferTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_dash_formats_probe_mirrors_concurrently_in_shared_pool(self):
+        from bvd.ytdlp_plugins import load_plugins
+        load_plugins()
+        from yt_dlp_plugins.extractor import _bilibili_http
+
+        video_size = 2 * 1024 * 1024 + 500
+        audio_size = 1024 * 1024 + 250
+        chunk = 1024 * 1024
+        barrier = threading.Barrier(2, timeout=2.0)
+        barrier_passed = threading.Event()
+        seen_headers = []
+        headers_lock = threading.Lock()
+
+        class MediaServer(BaseHTTPRequestHandler):
+            def do_GET(self):
+                with headers_lock:
+                    seen_headers.append(dict(self.headers.items()))
+                is_video = self.path.startswith("/video/")
+                base_size = video_size if is_video else audio_size
+                total_size = base_size + 123 if self.path.endswith("/mismatch") else base_size
+                if self.path.endswith("/slow"):
+                    try:
+                        if barrier.wait() == 0:
+                            barrier_passed.set()
+                    except threading.BrokenBarrierError:
+                        self.send_error(504)
+                        return
+                    time.sleep(0.15)
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+                start = int(match[1]) if match else 0
+                end = min(int(match[2]) if match and match[2] else total_size - 1, total_size - 1)
+                length = end - start + 1
+                self.send_response(206 if match else 200)
+                self.send_header("Content-Length", str(length))
+                if match:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                self.end_headers()
+                self.wfile.write(b"x" * length)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MediaServer)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with YoutubeDL({"quiet": True, "noprogress": True}) as ydl:
+                pp = _bilibili_http._BilibiliRangesPP(ydl)
+                video_fmt = {
+                    "format_id": "30080",
+                    "url": f"{base}/video/slow",
+                    "_bvd_backup_urls": [f"{base}/video/fast", f"{base}/video/mismatch", f"{base}/video/slow"],
+                    "protocol": "https",
+                    "filesize": video_size,
+                    "downloader_options": {"http_chunk_size": 8 * 1024 * 1024},
+                }
+                audio_fmt = {
+                    "format_id": "30280",
+                    "url": f"{base}/audio/slow",
+                    "_bvd_backup_urls": [f"{base}/audio/fast", f"{base}/audio/mismatch"],
+                    "protocol": "https",
+                    "filesize": audio_size,
+                    "downloader_options": {"http_chunk_size": 8 * 1024 * 1024},
+                }
+                info = {
+                    "extractor_key": "BiliBili",
+                    "http_headers": {
+                        "Referer": "https://www.bilibili.com/",
+                        "Cookie": "SESSDATA=secret",
+                        "Authorization": "Bearer secret",
+                    },
+                    "requested_formats": [video_fmt, audio_fmt],
+                }
+                _, updated = pp.run(info)
+
+            self.assertTrue(barrier_passed.is_set(), "Video and audio slow mirrors did not probe concurrently")
+            self.assertEqual(updated["protocol"], "bvd_http_ranges+bvd_http_ranges")
+            self.assertEqual(video_fmt["url"], f"{base}/video/fast")
+            self.assertEqual(audio_fmt["url"], f"{base}/audio/fast")
+            self.assertEqual(video_fmt["protocol"], "bvd_http_ranges")
+            self.assertEqual(audio_fmt["protocol"], "bvd_http_ranges")
+            self.assertEqual(video_fmt["filesize"], video_size)
+            self.assertEqual(audio_fmt["filesize"], audio_size)
+            self.assertNotIn("http_chunk_size", video_fmt["downloader_options"])
+            self.assertNotIn("http_chunk_size", audio_fmt["downloader_options"])
+            self.assertEqual(video_fmt["fragments"], [
+                {"url": f"{base}/video/fast", "byte_range": {"start": 0, "end": chunk}},
+                {"url": f"{base}/video/fast", "byte_range": {"start": chunk, "end": 2 * chunk}},
+                {"url": f"{base}/video/fast", "byte_range": {"start": 2 * chunk, "end": video_size}},
+            ])
+            self.assertEqual(audio_fmt["fragments"], [
+                {"url": f"{base}/audio/fast", "byte_range": {"start": 0, "end": chunk}},
+                {"url": f"{base}/audio/fast", "byte_range": {"start": chunk, "end": audio_size}},
+            ])
+            for hdrs in seen_headers:
+                lower = {k.lower(): v for k, v in hdrs.items()}
+                self.assertEqual(lower.get("referer"), "https://www.bilibili.com/")
+                self.assertNotIn("cookie", lower)
+                self.assertNotIn("authorization", lower)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_partial_probe_failure_preserves_failed_format_and_skips_ineligible(self):
+        from bvd.ytdlp_plugins import load_plugins
+        load_plugins()
+        from yt_dlp_plugins.extractor import _bilibili_http
+
+        audio_size = 512 * 1024
+
+        class MediaServer(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/video/"):
+                    self.send_error(503)
+                    return
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+                start = int(match[1]) if match else 0
+                end = min(int(match[2]) if match and match[2] else audio_size - 1, audio_size - 1)
+                length = end - start + 1
+                self.send_response(206 if match else 200)
+                self.send_header("Content-Length", str(length))
+                if match:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{audio_size}")
+                self.end_headers()
+                self.wfile.write(b"a" * length)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MediaServer)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with YoutubeDL({"quiet": True, "noprogress": True}) as ydl:
+                pp = _bilibili_http._BilibiliRangesPP(ydl)
+                video_fmt = {
+                    "url": f"{base}/video/broken",
+                    "_bvd_backup_urls": [f"{base}/video/broken2"],
+                    "protocol": "https",
+                    "filesize": 1024 * 1024,
+                    "downloader_options": {"http_chunk_size": 8 * 1024 * 1024},
+                }
+                audio_fmt = {
+                    "url": f"{base}/audio/ok",
+                    "protocol": "https",
+                    "filesize": audio_size,
+                    "downloader_options": {"http_chunk_size": 8 * 1024 * 1024},
+                }
+                info = {
+                    "extractor_key": "BiliBili",
+                    "requested_formats": [video_fmt, audio_fmt],
+                }
+                _, updated = pp.run(info)
+                self.assertEqual(updated["protocol"], "https+bvd_http_ranges")
+                self.assertEqual(video_fmt["url"], f"{base}/video/broken")
+                self.assertEqual(video_fmt["protocol"], "https")
+                self.assertNotIn("fragments", video_fmt)
+                self.assertEqual(video_fmt["downloader_options"]["http_chunk_size"], 8 * 1024 * 1024)
+                self.assertEqual(audio_fmt["protocol"], "bvd_http_ranges")
+                self.assertNotIn("http_chunk_size", audio_fmt["downloader_options"])
+
+                ineligible_info = {
+                    "extractor_key": "BiliBili",
+                    "requested_formats": [
+                        {"url": f"{base}/already", "protocol": "https", "fragments": [{"url": f"{base}/already"}]},
+                        {"url": f"{base}/hls", "protocol": "m3u8_native"},
+                    ],
+                }
+                with mock.patch.object(_bilibili_http, "ThreadPoolExecutor") as pool_mock:
+                    _, updated_ineligible = pp.run(ineligible_info)
+                pool_mock.assert_not_called()
+                self.assertEqual(updated_ineligible["protocol"], "https+m3u8_native")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
 
 class BilibiliHelperIntegrationTest(unittest.TestCase):
     def test_localized_bilibili_probe_passes_netguard_plugins_cookies_and_thumbnail(self):
