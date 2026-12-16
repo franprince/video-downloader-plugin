@@ -38,10 +38,21 @@ function button(label, className, onclick, attrs = {}) {
   return el("button", { type: "button", className, onclick, ...attrs }, label);
 }
 
+export function safeThumbnailUrl(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function card({ thumbnail, duration, tag, live, title, actions, onDismiss }) {
+  const safeThumb = safeThumbnailUrl(thumbnail);
   return el("div", { className: "card" },
     el("div", { className: "thumb" },
-      thumbnail ? el("img", { src: thumbnail, alt: "", referrerpolicy: "no-referrer" }) : null,
+      safeThumb ? el("img", { src: safeThumb, alt: "", referrerpolicy: "no-referrer" }) : null,
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null),
     el("div", { className: "body" },
       el("div", { className: "title", title },

@@ -72,6 +72,21 @@ def is_same_site(url_a: str | None, url_b: str | None) -> bool:
     return _site_key(host_a) == _site_key(host_b)
 
 
+def _safe_thumbnail_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if not url:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return url
+    return None
+
+
 def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dict:
     formats = info.get("formats") or []
     clear = [f for f in formats if not f.get("has_drm")]
@@ -80,7 +95,7 @@ def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dic
     return {
         "isPlaylist": info.get("_type") == "playlist",
         "title": title,
-        "thumbnail": info.get("thumbnail") or None,
+        "thumbnail": _safe_thumbnail_url(info.get("thumbnail")),
         "duration": info.get("duration") or None,
         "extractor": info.get("extractor_key") or info.get("extractor") or "",
         "live": bool(info.get("is_live")) or info.get("live_status") in ("is_live", "is_upcoming"),
