@@ -285,3 +285,80 @@ test("flushed deferred streams respect per-tab concurrency cap, support cancelTa
   await Promise.all([flushPromise, prioPromise]);
   assert.equal(pending.has(urls[3]), false);
 });
+
+test("probeStream dispatches probe without waiting for delayed addThumbnail", async () => {
+  const tabs = new TabStore();
+  const events = [];
+  let releaseThumbnail;
+  let probeDispatched;
+  const probeDispatchedPromise = new Promise((resolve) => { probeDispatched = resolve; });
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Live" }),
+    addThumbnail: async (tabId, key) => {
+      events.push("thumb:start");
+      await new Promise((resolve) => { releaseThumbnail = resolve; });
+      tabs.setItemMeta(tabId, key, { thumbnail: "https://cdn.example.com/thumb.jpg" });
+      events.push("thumb:end");
+    },
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        events.push("probe:dispatch");
+        probeDispatched();
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  const foundPromise = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await probeDispatchedPromise;
+
+  // Probe dispatched before addThumbnail finished.
+  assert.deepEqual(events, ["thumb:start", "probe:dispatch"]);
+  assert.equal(tabs.get(1, STREAM_1).thumbnail, null);
+
+  releaseThumbnail();
+  await foundPromise;
+
+  assert.deepEqual(events, ["thumb:start", "probe:dispatch", "thumb:end"]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).thumbnail, "https://cdn.example.com/thumb.jpg");
+});
+
+test("addThumbnail rejections and sync throws never block or abort probe", async () => {
+  const tabs = new TabStore();
+  const probeCalls = [];
+  let callCount = 0;
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Live" }),
+    addThumbnail: () => {
+      callCount++;
+      if (callCount === 1) return Promise.reject(new Error("Cannot access contents of url"));
+      throw new Error("Unexpected sync error");
+    },
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probeCalls.push(payload.url);
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  assert.deepEqual(probeCalls, [STREAM_1, STREAM_2]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).thumbnail, null);
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).thumbnail, null);
+});

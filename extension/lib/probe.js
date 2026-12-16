@@ -43,13 +43,19 @@ export function createProbeController({
   });
 
   async function probeStream(tabId, item) {
-    await addThumbnail(tabId, item.key);
     if (!tabs.get(tabId, item.key)) return;
     if (tabs.hasSite(tabId)) {
       tabs.setDeferred(tabId, item.key, true);
       return;
     }
-    await probe(tabId, item);
+    const thumbPromise = (async () => {
+      try {
+        await addThumbnail(tabId, item.key);
+      } catch {
+        // Thumbnail failures must never abort or block probing.
+      }
+    })();
+    await Promise.all([thumbPromise, probe(tabId, item)]);
   }
 
   function flushDeferredStreams(tabId) {
