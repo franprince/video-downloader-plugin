@@ -33,11 +33,15 @@ class Host:
         self._downloads_dir = downloads_dir
         self._work_dir = work_dir
         self._write_lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="request")
+        self._probe_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="probe")
+        self._reveal_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reveal")
         self._manager = DownloadManager(self._send, downloads_dir, work_dir, ytdlp_cmd)
         self._inline: dict[str, Callable[[dict], dict]] = {
             "hello": self._hello, "match": self._match, "download": self._download, "cancel": self._cancel}
-        self._background: dict[str, Callable[[dict], dict]] = {"probe": self._probe, "reveal": self._reveal}
+        self._background: dict[str, tuple[Callable[[dict], dict], ThreadPoolExecutor]] = {
+            "probe": (self._probe, self._probe_pool),
+            "reveal": (self._reveal, self._reveal_pool),
+        }
 
     def run(self) -> int:
         try:
@@ -56,7 +60,8 @@ class Host:
         finally:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
             self._manager.cancel_all()
-            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._probe_pool.shutdown(wait=True, cancel_futures=True)
+            self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
@@ -76,7 +81,8 @@ class Host:
         if kind in self._inline:
             self._reply(msg, self._inline[kind])
         elif kind in self._background:
-            self._pool.submit(self._reply, msg, self._background[kind])
+            handler, pool = self._background[kind]
+            pool.submit(self._reply, msg, handler)
         else:
             self._send({"id": msg.get("id"), "ok": False, "error": f"unknown request type: {kind}"})
 
