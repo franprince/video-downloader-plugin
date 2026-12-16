@@ -250,3 +250,89 @@ test("cookies are never kept in the stored request", async () => {
   await flush();
   assert.equal(JSON.stringify(storage.data).includes("secret"), false);
 });
+
+test("markCancelling and revertCancelling transition active downloads and restore prior state", () => {
+  const { store, create } = setup();
+  create(); // d1: downloading
+  create(); // d2: merging
+  create(); // d3: done
+  store.apply({ event: "merging", downloadId: "d2" });
+  store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  assert.equal(store.markCancelling("d1"), true);
+  assert.equal(store.get("d1").state, "cancelling");
+  assert.equal(store.markCancelling("d2"), true);
+  assert.equal(store.get("d2").state, "cancelling");
+
+  // Non-active or already-cancelling downloads return false without emitting changes.
+  assert.equal(store.markCancelling("d1"), false);
+  assert.equal(store.markCancelling("d3"), false);
+  assert.equal(store.markCancelling("missing"), false);
+  assert.equal(changes.length, 2);
+
+  // Rollback restores each download to its prior active state.
+  assert.equal(store.revertCancelling("d1"), true);
+  assert.equal(store.get("d1").state, "downloading");
+  assert.equal(store.revertCancelling("d2"), true);
+  assert.equal(store.get("d2").state, "merging");
+  assert.equal(store.revertCancelling("d1"), false);
+  assert.equal(store.revertCancelling("missing"), false);
+  assert.equal(changes.length, 4);
+});
+
+test("late progress and merging events are ignored while cancelling, while terminal events apply", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1 -> done
+  create(); // d2 -> error
+  create(); // d3 -> cancelled
+  store.apply({ event: "progress", downloadId: "d1", percent: 52, speed: 3_200_000 });
+  store.markCancelling("d1");
+  store.markCancelling("d2");
+  store.markCancelling("d3");
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  // Late progress and merging events do not overwrite cancelling or emit change events.
+  store.apply({ event: "progress", downloadId: "d1", percent: 80, speed: 5_000_000 });
+  store.apply({ event: "merging", downloadId: "d1" });
+  assert.equal(store.get("d1").state, "cancelling");
+  assert.equal(store.get("d1").percent, 52);
+  assert.equal(store.get("d1").speed, 3_200_000);
+  assert.equal(changes.length, 0);
+
+  // Terminal events override cancelling cleanly.
+  store.apply({ event: "done", downloadId: "d1", path: "/finished.mp4" });
+  assert.equal(store.get("d1").state, "done");
+  assert.equal(store.get("d1").path, "/finished.mp4");
+
+  store.apply({ event: "error", downloadId: "d2", message: "Process crashed" });
+  assert.equal(store.get("d2").state, "error");
+  assert.equal(store.get("d2").error, "Process crashed");
+
+  store.apply({ event: "cancelled", downloadId: "d3" });
+  assert.equal(store.get("d3"), undefined);
+
+  assert.equal(changes.length, 3);
+  await flush();
+  assert.deepEqual(
+    storage.data.downloads.map((x) => [x.downloadId, x.state]),
+    [["d2", "error"], ["d1", "done"]],
+  );
+});
+
+test("failActive transitions cancelling downloads to error", () => {
+  const { store, create } = setup();
+  create(); // d1: cancelling
+  create(); // d2: done
+  store.markCancelling("d1");
+  store.apply({ event: "done", downloadId: "d2", path: "/x2.mp4" });
+
+  store.failActive("The helper stopped, so this download stopped.");
+  assert.equal(store.get("d1").state, "error");
+  assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
+  assert.equal(store.get("d2").state, "done");
+});

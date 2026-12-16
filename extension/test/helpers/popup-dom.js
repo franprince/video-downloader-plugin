@@ -73,6 +73,7 @@ export function createFakeDom() {
       this.childNodes = [];
       this.attrs = new Map();
       this.listeners = new Map();
+      this.srcSetAfterErrorListener = false;
       this.writeCounts = { setAttribute: 0, textContent: 0 };
     }
 
@@ -102,6 +103,9 @@ export function createFakeDom() {
       this.writeCounts.setAttribute++;
       if (name === "id") this.id = String(value);
       if (name === "class") this.className = String(value);
+      if (name === "src") {
+        this.srcSetAfterErrorListener = (this.listeners.get("error")?.length ?? 0) > 0;
+      }
       this.attrs.set(name, String(value));
     }
 
@@ -165,10 +169,10 @@ export function createFakeDom() {
       this.parentNode = null;
     }
 
-    addEventListener(type, fn) {
+    addEventListener(type, fn, options = undefined) {
       if (typeof fn !== "function") return;
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type).push({ fn, once: Boolean(options?.once) });
     }
 
     dispatch(type, props = {}) {
@@ -180,7 +184,15 @@ export function createFakeDom() {
         stopPropagation() { this.propagationStopped = true; },
         ...props,
       };
-      for (const fn of this.listeners.get(type) || []) fn(event);
+      const entries = this.listeners.get(type);
+      if (entries && entries.length > 0) {
+        const remaining = [];
+        for (const entry of entries.slice()) {
+          entry.fn(event);
+          if (!entry.once) remaining.push(entry);
+        }
+        this.listeners.set(type, remaining);
+      }
       return event;
     }
 
