@@ -128,6 +128,84 @@ test("isSameSite enforces scheme, registrable site, and exact IP/localhost hosts
   assert.equal(isSameSite("https://www.bitfan.net/live/1", new URL("https://cdn.bitfan.net/a.m3u8")), false);
 });
 
+test("isSameSite enforces Public Suffix List rules (ICANN, private, wildcards, exceptions, bare suffixes, IDN)", () => {
+  // Private hosting suffixes: independent sites are cross-site; subdomains of one site are same-site.
+  assert.equal(isSameSite("https://attacker.github.io/page", "https://victim.github.io/video.m3u8"), false);
+  assert.equal(isSameSite("https://a.victim.github.io/page", "https://b.victim.github.io/video.m3u8"), true);
+  assert.equal(isSameSite("https://attacker.pages.dev/page", "https://victim.pages.dev/video.m3u8"), false);
+  assert.equal(isSameSite("https://cdn.victim.pages.dev/a", "https://www.victim.pages.dev/b"), true);
+  assert.equal(isSameSite("https://attacker.netlify.app/a", "https://victim.netlify.app/b"), false);
+  assert.equal(isSameSite("https://attacker.herokuapp.com/a", "https://victim.herokuapp.com/b"), false);
+
+  // Unlisted ICANN ccSLDs: independent sites are cross-site; subdomains of one site are same-site.
+  assert.equal(isSameSite("https://evil.com.pl/master.m3u8", "https://bank.com.pl/720.m3u8"), false);
+  assert.equal(isSameSite("https://www.example.com.pl/watch", "https://cdn.example.com.pl/720.m3u8"), true);
+  assert.equal(isSameSite("https://evil.co.th/a", "https://bank.co.th/b"), false);
+  assert.equal(isSameSite("https://www.example.co.th/a", "https://cdn.example.co.th/b"), true);
+
+  // Wildcard rules (*.ck, *.kawasaki.jp) and exception rules (!www.ck, !city.kawasaki.jp).
+  assert.equal(isSameSite("https://a.foo.ck/x", "https://b.foo.ck/y"), false);
+  assert.equal(isSameSite("https://sub1.a.foo.ck/x", "https://sub2.a.foo.ck/y"), true);
+  assert.equal(isSameSite("https://www.ck/x", "https://sub.www.ck/y"), true);
+  assert.equal(isSameSite("https://a.www.ck/x", "https://b.www.ck/y"), true);
+  assert.equal(isSameSite("https://www.ck/x", "https://other.ck/y"), false);
+  assert.equal(isSameSite("https://a.other.kawasaki.jp/x", "https://b.other.kawasaki.jp/y"), false);
+  assert.equal(isSameSite("https://city.kawasaki.jp/x", "https://cdn.city.kawasaki.jp/y"), true);
+
+  // Bare public suffixes never match any other host (including subdomains or other bare public suffixes).
+  assert.equal(isSameSite("https://github.io/a", "https://attacker.github.io/b"), false);
+  assert.equal(isSameSite("https://co.uk/a", "https://foo.co.uk/b"), false);
+  assert.equal(isSameSite("https://github.io/a", "https://co.uk/b"), false);
+  assert.equal(isSameSite("https://foo.ck/a", "https://a.foo.ck/b"), false);
+  assert.equal(isSameSite("https://foo.ck/a", "https://bar.ck/b"), false);
+  assert.equal(isSameSite("https://github.io/a", "https://github.io/b"), true);
+
+  // Punycode / IDN normalization and case/trailing-dot folding.
+  assert.equal(isSameSite("https://a.食狮.公司.cn/x", "https://b.食狮.公司.cn/y"), true);
+  assert.equal(isSameSite("https://a.食狮.公司.cn/x", "https://b.xn--85x722f.xn--55qx5d.cn./y"), true);
+  assert.equal(isSameSite("https://evil.公司.cn/x", "https://bank.公司.cn/y"), false);
+  assert.equal(isSameSite("https://ATTACKER.GITHUB.IO./page", "https://victim.github.io/video.m3u8"), false);
+});
+
+test("cookieUrlsForRequest and wireCookies isolate cookies across PSL cross-site pairs", () => {
+  const cookies = [
+    { name: "session_strict", value: "marker-strict", domain: "victim.github.io", path: "/", secure: true, sameSite: "strict" },
+    { name: "session_lax", value: "marker-lax", domain: "victim.github.io", path: "/", secure: true, sameSite: "lax" },
+    { name: "session_unspec", value: "marker-unspec", domain: "victim.github.io", path: "/", secure: true, sameSite: "unspecified" },
+    { name: "session_none_http", value: "marker-http", domain: "victim.github.io", path: "/", secure: false, sameSite: "no_restriction" },
+    { name: "session_none", value: "marker-none", domain: "victim.github.io", path: "/", secure: true, sameSite: "no_restriction" },
+  ];
+
+  const crossSitePairs = [
+    { pageUrl: "https://attacker.github.io/page", targetUrl: "https://victim.github.io/video.m3u8" },
+    { pageUrl: "https://evil.com.pl/page", targetUrl: "https://bank.com.pl/video.m3u8" },
+    { pageUrl: "https://attacker.pages.dev/page", targetUrl: "https://victim.pages.dev/video.m3u8" },
+  ];
+
+  for (const pair of crossSitePairs) {
+    assert.deepEqual(cookieUrlsForRequest(pair), [pair.targetUrl]);
+    assert.deepEqual(
+      wireCookies(cookies, pair).map((c) => c.name),
+      ["session_none"],
+    );
+    assert.deepEqual(
+      wireCookies([cookies[0], cookies[1]], pair),
+      [],
+    );
+  }
+
+  // Same-site subdomain under an unlisted ccSLD keeps pageUrl and all cookies.
+  const sameSitePair = {
+    pageUrl: "https://www.example.com.pl/watch",
+    targetUrl: "https://cdn.example.com.pl/video.m3u8",
+  };
+  assert.deepEqual(cookieUrlsForRequest(sameSitePair), [sameSitePair.targetUrl, sameSitePair.pageUrl]);
+  assert.deepEqual(
+    wireCookies(cookies, sameSitePair).map((c) => c.name),
+    ["session_strict", "session_lax", "session_unspec", "session_none_http", "session_none"],
+  );
+});
+
 test("cookieUrlsForRequest does not bundle pageUrl when targetUrl is cross-site", () => {
   assert.deepEqual(
     cookieUrlsForRequest({
