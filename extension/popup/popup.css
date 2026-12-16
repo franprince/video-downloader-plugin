@@ -466,14 +466,20 @@ button:focus-visible {
     border-color: GrayText;
   }
 
+  button:focus-visible {
+    outline-color: Highlight;
+  }
+
   button:not(:disabled):not([aria-disabled="true"]):hover,
   .split .caret[aria-expanded="true"] {
+    forced-color-adjust: none;
     background-color: Highlight;
     color: HighlightText;
     border-color: Highlight;
   }
 
   #copy-command[data-copy-state="error"]:not(:disabled):hover {
+    forced-color-adjust: none;
     background-color: Highlight;
     color: HighlightText;
     border-color: Highlight;

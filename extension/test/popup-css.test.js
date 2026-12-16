@@ -254,13 +254,29 @@ test("forced-colors media query restores progress fill, pct backplate, and butto
   assert.match(disabledBlock, /\bcolor\s*:\s*GrayText\b/i);
   assert.match(disabledBlock, /\bborder-color\s*:\s*GrayText\b/i);
 
+  const focusVisibleBlock = extractBlock(
+    mediaBlock,
+    /(?:^|\n)\s*button:focus-visible\s*\{/,
+  );
+  assert.match(focusVisibleBlock, /\boutline-color\s*:\s*Highlight\b/i);
+
   const activeHoverBlock = extractBlock(
     mediaBlock,
     /(?:^|\n)\s*button:not\(:disabled\):not\(\[aria-disabled="true"\]\):hover,\s*\n\s*\.split\s+\.caret\[aria-expanded="true"\]\s*\{/,
   );
+  assert.match(activeHoverBlock, /\bforced-color-adjust\s*:\s*none\b/i);
   assert.match(activeHoverBlock, /\bbackground-color\s*:\s*Highlight\b/i);
   assert.match(activeHoverBlock, /\bcolor\s*:\s*HighlightText\b/i);
   assert.match(activeHoverBlock, /\bborder-color\s*:\s*Highlight\b/i);
+
+  const copyErrorHoverBlock = extractBlock(
+    mediaBlock,
+    /(?:^|\n)\s*#copy-command\[data-copy-state="error"\]:not\(:disabled\):hover\s*\{/,
+  );
+  assert.match(copyErrorHoverBlock, /\bforced-color-adjust\s*:\s*none\b/i);
+  assert.match(copyErrorHoverBlock, /\bbackground-color\s*:\s*Highlight\b/i);
+  assert.match(copyErrorHoverBlock, /\bcolor\s*:\s*HighlightText\b/i);
+  assert.match(copyErrorHoverBlock, /\bborder-color\s*:\s*Highlight\b/i);
 
   for (const forbidden of [
     /(?:^|\n)\s*body\s*\{/,
