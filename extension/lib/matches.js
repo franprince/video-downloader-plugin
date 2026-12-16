@@ -2,7 +2,7 @@
 
 import { isLocalOrPrivateUrl } from "./url.js";
 
-export const MAX_CONCURRENT_MATCHES = 1;
+const MAX_CONCURRENT_MATCHES = 1;
 export const MAX_MATCH_CACHE = 500;
 
 export const MATCH_PRIORITY = Object.freeze({

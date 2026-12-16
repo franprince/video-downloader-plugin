@@ -96,7 +96,7 @@ test("onStreamFound ignores local or private stream URLs", async () => {
 
   await controller.onStreamFound(1, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
 
-  assert.equal(tabs.count(1), 0);
+  assert.equal(tabs.items(1).length, 0);
   assert.equal(tabs.get(1, "http://127.0.0.1:8080/live.m3u8"), undefined);
   assert.equal(thumbnails.length, 0);
   assert.equal(cookieCalls.length, 0);
@@ -126,12 +126,12 @@ test("onStreamFound skips duplicate URL check only when urlValidated is true", a
       { urlValidated: false },
     );
     assert.equal(parses, 1);
-    assert.equal(tabs.count(1), 1);
+    assert.equal(tabs.items(1).length, 1);
     assert.equal(tabs.get(1, "http://127.0.0.1:8080/live.m3u8"), undefined);
 
     await controller.onStreamFound(1, { kind: "hls", url: "http://localhost/live.m3u8", size: null }, {});
     assert.equal(parses, 2);
-    assert.equal(tabs.count(1), 1);
+    assert.equal(tabs.items(1).length, 1);
     assert.equal(tabs.get(1, "http://localhost/live.m3u8"), undefined);
   } finally {
     globalThis.URL = OriginalURL;
@@ -802,7 +802,7 @@ test("onStreamFound invokes getTab once for duplicate live refreshes and zero ad
   }
   assert.equal(getTabCalls, 1);
   assert.equal(probeCalls.length, 1);
-  assert.equal(tabs.count(1), 1);
+  assert.equal(tabs.items(1).length, 1);
 
   // Fill remaining capacity up to MAX_STREAMS_PER_TAB, then send extra distinct streams.
   for (let i = 1; i < MAX_STREAMS_PER_TAB + 15; i++) {
@@ -810,12 +810,12 @@ test("onStreamFound invokes getTab once for duplicate live refreshes and zero ad
   }
   assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
-  assert.equal(tabs.count(1), MAX_STREAMS_PER_TAB);
+  assert.equal(tabs.items(1).length, MAX_STREAMS_PER_TAB);
 
   // Private/local URLs still exit before getTab when urlValidated is false (default).
   await controller.onStreamFound(2, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
   assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
-  assert.equal(tabs.count(2), 0);
+  assert.equal(tabs.items(2).length, 0);
 });
 
 test("concurrent first-seen onStreamFound calls for the same URL store and probe only once", async () => {
@@ -850,7 +850,7 @@ test("concurrent first-seen onStreamFound calls for the same URL store and probe
   pendingGetTabs[1].resolve({ url: OTHER_PAGE, title: "Live" });
   await Promise.all([p1, p2]);
 
-  assert.equal(tabs.count(1), 1);
+  assert.equal(tabs.items(1).length, 1);
   assert.deepEqual(probeCalls, [STREAM_1]);
 });
 
@@ -927,5 +927,5 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(pickHeadersCalls, MAX_STREAMS_PER_TAB);
   assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
-  assert.equal(tabs.count(2), MAX_STREAMS_PER_TAB);
+  assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
 });
