@@ -9,6 +9,7 @@ import {
   broadcastProgress,
   broadcastState,
   buildPopupState,
+  createBadgeUpdater,
   handleCancelRequest,
   handleRevealRequest,
 } from "./lib/popup-state.js";
@@ -156,6 +157,7 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  badge.clear(tabId);
   thumbnailCache.clear(tabId);
   probeController.cancelTab(tabId);
   tabs.removeTab(tabId);
@@ -199,11 +201,14 @@ function reprobeAll() {
 // ---------------------------------------------------------------- badge
 
 chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR });
+const badge = createBadgeUpdater({
+  setBadgeText: (details) => chrome.action.setBadgeText(details),
+});
 
 tabs.onChange((tabId) => {
-  const count = tabs.count(tabId);
-  chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {}); // tab may be gone
-  broadcast(tabId);
+  const items = tabs.items(tabId);
+  badge.update(tabId, items.length);
+  broadcast(tabId, items);
 });
 
 // ---------------------------------------------------------------- downloads
@@ -258,12 +263,15 @@ downloads.onChange((change) => {
 
 const popups = new Map(); // port -> subscribed tabId
 
-function stateFor(tabId) {
-  return buildPopupState({ helper: helper.status, items: tabs.items(tabId), downloads: downloads.list() });
+function stateFor(tabId, items = tabs.items(tabId)) {
+  return buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
 }
 
-function broadcast(targetTabId = null) {
-  broadcastState(popups, stateFor, targetTabId);
+function broadcast(targetTabId = null, items = undefined) {
+  const getState = targetTabId !== null && items !== undefined
+    ? (tabId) => stateFor(tabId, items)
+    : stateFor;
+  broadcastState(popups, getState, targetTabId);
 }
 
 function handlePopup(port, msg) {
