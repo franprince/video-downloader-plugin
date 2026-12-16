@@ -5,22 +5,30 @@ import tempfile
 from pathlib import Path
 
 _HEADER = "# Netscape HTTP Cookie File\n"
-_BAD_CHARS = ("\t", "\r", "\n")
+_BAD_CHARS = ("\t", "\r", "\n", "\x00")
 
 
 def _line(cookie: dict) -> str | None:
-    name, value = cookie["name"], cookie["value"]
-    if any(c in name or c in value for c in _BAD_CHARS):
+    name = cookie.get("name")
+    value = cookie.get("value")
+    domain = cookie.get("domain")
+    raw_path = cookie.get("path")
+    path = "/" if raw_path is None or raw_path == "" else raw_path
+    if not all(isinstance(field, str) for field in (name, value, domain, path)):
         return None
-    domain = cookie["domain"]
+    if any(c in field for field in (name, value, domain, path) for c in _BAD_CHARS):
+        return None
+    bare_domain = domain.lstrip(".")
+    if not bare_domain.strip():
+        return None
     if cookie.get("hostOnly"):
-        domain, subdomains = domain.lstrip("."), "FALSE"
+        domain, subdomains = bare_domain, "FALSE"
     else:
-        domain, subdomains = "." + domain.lstrip("."), "TRUE"
+        domain, subdomains = "." + bare_domain, "TRUE"
     expiry = int(cookie["expirationDate"]) if "expirationDate" in cookie else 0  # 0 = session cookie
     prefix = "#HttpOnly_" if cookie.get("httpOnly") else ""
     secure = "TRUE" if cookie.get("secure") else "FALSE"
-    return "\t".join([prefix + domain, subdomains, cookie.get("path") or "/", secure, str(expiry), name, value]) + "\n"
+    return "\t".join([prefix + domain, subdomains, path, secure, str(expiry), name, value]) + "\n"
 
 
 def write_cookie_file(cookies: list[dict], directory: Path) -> Path:
