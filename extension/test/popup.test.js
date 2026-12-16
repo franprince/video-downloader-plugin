@@ -27,6 +27,36 @@ function matchesSimpleSelector(node, selector) {
   return true;
 }
 
+function createNodeList(items) {
+  const nodeList = {
+    length: items.length,
+    item(index) {
+      return index >= 0 && index < items.length ? items[index] : null;
+    },
+    forEach(callback, thisArg) {
+      for (let i = 0; i < items.length; i++) {
+        callback.call(thisArg, items[i], i, nodeList);
+      }
+    },
+    entries() {
+      return items.entries();
+    },
+    keys() {
+      return items.keys();
+    },
+    values() {
+      return items.values();
+    },
+    [Symbol.iterator]() {
+      return items[Symbol.iterator]();
+    },
+  };
+  for (let i = 0; i < items.length; i++) {
+    nodeList[i] = items[i];
+  }
+  return nodeList;
+}
+
 function createFakeDom() {
   const counts = {
     createElement: 0,
@@ -184,7 +214,7 @@ function createFakeDom() {
         }
       };
       walk(this);
-      return results;
+      return createNodeList(results);
     }
 
     querySelector(selector) {
@@ -1205,7 +1235,7 @@ test("card buttons and quality menus expose contextual accessible names unique p
 
   const buttonNames = [];
   for (const cardEl of list.children.filter((el) => el.hasClass("card"))) {
-    const buttons = cardEl.querySelectorAll("button").filter((b) => b.getAttribute("role") !== "menuitem");
+    const buttons = Array.from(cardEl.querySelectorAll("button")).filter((b) => b.getAttribute("role") !== "menuitem");
     for (const btn of buttons) {
       const name = resolveAccessibleName(cardEl, btn);
       assert.ok(name.length > 0, "Expected non-empty accessible name");
@@ -1260,7 +1290,7 @@ test("progress ticks cause zero menu DOM writes, zero menuitem queries, and zero
   const menuSnapshots = itemCards.map((cardEl) => {
     const caret = cardEl.querySelector("button.caret");
     const menu = cardEl.querySelector(".menu");
-    const menuitems = menu.querySelectorAll('[role="menuitem"]');
+    const menuitems = Array.from(menu.querySelectorAll('[role="menuitem"]'));
     return {
       caret,
       caretWrites: caret.writeCounts.setAttribute,
@@ -1310,7 +1340,7 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   emitState({ items: [baseItem] });
   const initialCard = list.children[1];
   assert.deepEqual(
-    initialCard.querySelectorAll('[role="menuitem"]').map((m) => m.textContent),
+    Array.from(initialCard.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
     ["1080p", "720p", "480p"],
   );
 
@@ -1330,7 +1360,7 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   const rebuiltCard1 = list.children[1];
   assert.notEqual(rebuiltCard1, initialCard);
   assert.deepEqual(
-    rebuiltCard1.querySelectorAll('[role="menuitem"]').map((m) => m.textContent),
+    Array.from(rebuiltCard1.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
     ["1080p", "720p", "360p"],
   );
 
@@ -1519,4 +1549,29 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
   assert.equal(list.children[1].querySelector(".menu").hidden, true);
   const dismissBtn = list.children[3].querySelector("button.dismiss");
   assert.equal(doc.activeElement, dismissBtn);
+});
+
+test("downloading to merging keeps focus on Cancel button and updates #live-polite", async () => {
+  const { doc, list, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "downloading", percent: 85 })],
+  });
+  const downloadingCard = list.children[1];
+  const cancelBefore = downloadingCard.querySelector("button.danger");
+  assert.ok(cancelBefore?.id);
+  cancelBefore.focus();
+  assert.equal(doc.activeElement, cancelBefore);
+
+  emitState({
+    downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "merging", percent: 100 })],
+  });
+  const mergingCard = list.children[1];
+  assert.notEqual(mergingCard, downloadingCard);
+  const cancelAfter = mergingCard.querySelector("button.danger");
+  assert.ok(cancelAfter);
+  assert.notEqual(cancelAfter, cancelBefore);
+  assert.equal(cancelAfter.id, cancelBefore.id);
+  assert.equal(doc.activeElement, cancelAfter);
+  assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
 });
