@@ -4,7 +4,7 @@
 import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
-import { readPageMeta } from "./lib/pagemeta.js";
+import { createTabThumbnailCache, readPageMeta } from "./lib/pagemeta.js";
 import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest } from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
@@ -83,10 +83,17 @@ chrome.webRequest.onHeadersReceived.addListener(
   ["responseHeaders", "extraHeaders"],
 );
 
+const thumbnailCache = createTabThumbnailCache({
+  fetchThumbnail: async (tabId) => {
+    const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
+    return frame?.result?.thumbnail ?? null;
+  },
+});
+
 async function addThumbnail(tabId, key) {
   try {
-    const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
-    tabs.setItemMeta(tabId, key, { thumbnail: frame?.result?.thumbnail ?? null });
+    const thumbnail = await thumbnailCache.get(tabId);
+    tabs.setItemMeta(tabId, key, { thumbnail });
   } catch {
     // Some pages can't be scripted; the popup shows a placeholder instead.
   }
@@ -128,6 +135,7 @@ async function checkOpenTabs() {
 
 chrome.webNavigation.onCommitted.addListener((d) => {
   if (d.frameId === 0) {
+    thumbnailCache.clear(d.tabId);
     probeController.cancelTab(d.tabId);
     tabs.reset(d.tabId);
   }
@@ -136,10 +144,12 @@ chrome.webNavigation.onCommitted.addListener((d) => {
 
 // Same-document navigations (YouTube moving between videos without a page load).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
+  if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) thumbnailCache.clear(d.tabId);
   probeController.onHistoryStateUpdated(d);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  thumbnailCache.clear(tabId);
   probeController.cancelTab(tabId);
   tabs.removeTab(tabId);
 });
