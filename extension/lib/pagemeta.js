@@ -1,8 +1,11 @@
 // Injected into the page with chrome.scripting.executeScript, so it must be self-contained.
 export function readPageMeta() {
   const absolute = (url) => {
+    const trimmed = typeof url === "string" ? url.trim() : "";
+    if (!trimmed) return null;
     try {
-      return url ? new URL(url, document.baseURI).href : null;
+      const parsed = new URL(trimmed, document.baseURI);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
     } catch {
       return null;
     }

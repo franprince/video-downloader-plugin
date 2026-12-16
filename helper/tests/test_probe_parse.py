@@ -45,6 +45,33 @@ class ParseProbeTest(unittest.TestCase):
         p = parse_probe(info, "stream", fallback_title="Fan club live 2026/10/01")
         self.assertEqual((p["childUrls"], p["title"]), (["https://c/720.m3u8"], "Fan club live 2026/10/01"))
 
+    def test_thumbnail_scheme_allowlist(self):
+        for valid in (
+            "http://example.com/thumb.jpg",
+            "https://i.ytimg.com/vi/x/maxres.jpg",
+            "HTTPS://CDN.EXAMPLE.COM/poster.png",
+        ):
+            with self.subTest(valid=valid):
+                summary = parse_probe({"title": "t", "thumbnail": valid, "formats": []}, kind="site")
+                self.assertEqual(summary["thumbnail"], valid)
+
+        for rejected in (
+            "file:///tmp/canary-thumb.png",
+            "javascript:void(0)",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "chrome-extension://abcdefghijklmnop/icon.png",
+            "http:///missing-host.png",
+            "https://",
+            "/relative/thumb.jpg",
+            "",
+            "   ",
+            None,
+            12345,
+        ):
+            with self.subTest(rejected=rejected):
+                summary = parse_probe({"title": "t", "thumbnail": rejected, "formats": []}, kind="site")
+                self.assertIsNone(summary["thumbnail"])
+
 
 class ErrorTextTest(unittest.TestCase):
     def test_needs_login(self):

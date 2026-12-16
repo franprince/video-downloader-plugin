@@ -52,11 +52,22 @@ function scopedButton(label, className, onclick, id, titleId, attrs = {}) {
   return button(label, className, onclick, { id, "aria-labelledby": `${id} ${titleId}`, ...attrs });
 }
 
+export function safeThumbnailUrl(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function card({ titleId, thumbnail, duration, tag, live, title, actions, onDismiss }) {
+  const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   return el("li", { className: "card" },
     el("div", { className: "thumb" },
-      thumbnail ? el("img", { src: thumbnail, alt: "", referrerpolicy: "no-referrer" }) : null,
+      safeThumb ? el("img", { src: safeThumb, alt: "", referrerpolicy: "no-referrer" }) : null,
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null),
     el("div", { className: "body" },
       el("h2", { className: "title", title },
