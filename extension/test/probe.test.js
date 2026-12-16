@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
 import { createProbeController } from "../lib/probe.js";
 import { TabStore } from "../lib/tabs.js";
 
@@ -422,6 +423,209 @@ test("hidden streams added via onStreamFound emit 0 onChange events on site-matc
   // The hidden streams are still stored, just not announced.
   assert.equal(tabs.items(1).length, 1);
   for (let i = 0; i < 10; i++) assert.ok(tabs.get(1, `https://cdn.example.com/hidden-${i}.m3u8`));
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("rapid onHistoryStateUpdated calls do not prematurely flush deferred streams while newer navigation is matching", async () => {
+  const pendingChecks = new Map();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    checkSiteImpl: async ({ tabs: store, controller: ctrl, tabId, url }) => {
+      const d = deferred();
+      pendingChecks.set(url, d);
+      const matched = await d.promise;
+      if (matched) {
+        const item = store.addSite(tabId, { url, pageUrl: url, referer: null, extractor: "Youtube" });
+        if (item) await ctrl.probe(tabId, item);
+      }
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(probeCalls.length, 0);
+
+  // First SPA navigation starts matching SITE_B, then is superseded by SITE_C before SITE_B finishes.
+  const nav1 = controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: SITE_B });
+  const nav2 = controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: "https://www.youtube.com/watch?v=ccc" });
+
+  // Superseded nav1 resolves with no match (simulating matchScheduler.cancelTab) while nav2 is still in-flight.
+  pendingChecks.get(SITE_B).resolve(false);
+  await nav1;
+
+  // Deferred stream must NOT be flushed prematurely while nav2 is still matching.
+  assert.equal(thumbnails.length, 0);
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+
+  // Latest nav2 matches a site video -> stream remains deferred and only the latest site is probed.
+  pendingChecks.get("https://www.youtube.com/watch?v=ccc").resolve(true);
+  await nav2;
+
+  assert.equal(thumbnails.length, 0);
+  assert.deepEqual(probeCalls.map((p) => p.url), ["https://www.youtube.com/watch?v=ccc"]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+
+  // Now navigate to a non-site page -> latest navigation finishes with no site match and flushes deferred stream once.
+  const nav3 = controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  pendingChecks.get(OTHER_PAGE).resolve(false);
+  await nav3;
+
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), ["https://www.youtube.com/watch?v=ccc", STREAM_1]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+});
+
+test("full-tab cancelTab prevents in-flight onHistoryStateUpdated from flushing deferred streams", async () => {
+  const checkGate = deferred();
+  const { tabs, controller, probeCalls } = makeHarness({
+    checkSiteImpl: async () => {
+      await checkGate.promise;
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  const nav = controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  controller.cancelTab(1);
+  checkGate.resolve();
+  await nav;
+
+  assert.equal(probeCalls.length, 0);
+});
+
+test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandoned site probes, preserve stream probes, and ignore subframe/same-URL updates", async () => {
+  const tabs = new TabStore();
+  const pendingMatches = new Map();
+  const pendingProbes = new Map();
+  const startedProbes = [];
+  const cancelledIds = [];
+  let nextId = 1;
+  let currentTabUrl = SITE_A;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      if (method === "cancel_probe") {
+        cancelledIds.push(...payload.requestIds);
+        return Promise.resolve({});
+      }
+      if (method === "match") {
+        const d = deferred();
+        pendingMatches.set(payload.url, d);
+        return d.promise;
+      }
+      assert.equal(method, "probe");
+      const id = nextId++;
+      if (onId) onId(id);
+      startedProbes.push({ id, url: payload.url, kind: payload.kind });
+      const d = deferred();
+      pendingProbes.set(payload.url, d);
+      return d.promise;
+    },
+  };
+
+  const matchScheduler = new MatchScheduler({
+    runMatch: async (url) => (await helper.request("match", { url })).extractor,
+  });
+
+  let probeController;
+  const siteMatcher = createSiteMatcher({
+    scheduler: matchScheduler,
+    tabs,
+    getTab: async () => ({ url: currentTabUrl, title: "Watch" }),
+    queryTabs: async () => [],
+    probe: (tabId, item, options) => probeController.probe(tabId, item, options),
+  });
+
+  probeController = createProbeController({
+    tabs,
+    getTab: async () => ({ url: currentTabUrl, title: "Watch" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
+  });
+
+  // Mirrors background.js onHistoryStateUpdated listener.
+  function dispatchHistoryStateUpdated(d) {
+    if (d.frameId === 0) currentTabUrl = d.url;
+    if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) {
+      matchScheduler.cancelTab(d.tabId);
+      probeController.cancelTab(d.tabId, { source: "site" });
+    }
+    return probeController.onHistoryStateUpdated(d);
+  }
+
+  // Start an active stream probe on tab 1 before site navigation.
+  const streamFound = probeController.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(startedProbes, [{ id: 1, url: STREAM_1, kind: "stream" }]);
+
+  // Navigate to SITE_A -> matches and starts active site probe (id 2).
+  const navA = dispatchHistoryStateUpdated({ tabId: 1, frameId: 0, url: SITE_A });
+  pendingMatches.get(SITE_A).resolve({ extractor: "Youtube" });
+  await navA;
+  assert.deepEqual(startedProbes, [
+    { id: 1, url: STREAM_1, kind: "stream" },
+    { id: 2, url: SITE_A, kind: "site" },
+  ]);
+
+  // Same-URL history update must NOT cancel SITE_A probe or STREAM_1 probe.
+  await dispatchHistoryStateUpdated({ tabId: 1, frameId: 0, url: SITE_A });
+  assert.deepEqual(cancelledIds, []);
+  assert.ok(tabs.get(1, SITE_A));
+
+  // Subframe history update must NOT cancel main-frame SITE_A probe or reset site items.
+  const subNav = dispatchHistoryStateUpdated({ tabId: 1, frameId: 5, url: "https://player.example.com/embed/1" });
+  assert.deepEqual(cancelledIds, []);
+  assert.ok(tabs.get(1, SITE_A));
+  pendingMatches.get("https://player.example.com/embed/1").resolve({ extractor: null });
+  await subNav;
+
+  // Rapidly navigate across 5 more main-frame URLs while SITE_A probe (id 2) is in-flight.
+  const urls = [1, 2, 3, 4, 5].map((n) => `https://www.youtube.com/watch?v=v${n}`);
+  const navPromises = urls.map((url) => dispatchHistoryStateUpdated({ tabId: 1, frameId: 0, url }));
+
+  // Abandoned SITE_A probe (id 2) was cancelled, while active stream probe (id 1) was NOT cancelled.
+  assert.deepEqual(cancelledIds, [2]);
+  pendingProbes.get(SITE_A).reject(new Error("Probe cancelled"));
+
+  // First rapid match (v1) finishes after being superseded -> only final match (v5) should run next.
+  pendingMatches.get(urls[0]).resolve({ extractor: "Youtube" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pendingMatches.has(urls[1]), false);
+  assert.equal(pendingMatches.has(urls[2]), false);
+  assert.equal(pendingMatches.has(urls[3]), false);
+  assert.equal(pendingMatches.has(urls[4]), true);
+
+  pendingMatches.get(urls[4]).resolve({ extractor: "Youtube" });
+  await Promise.all(navPromises);
+
+  // Only the final site URL is in TabStore and probed (0 stale site items).
+  const siteUrls = tabs.items(1).filter((i) => i.source === "site").map((i) => i.url);
+  assert.deepEqual(siteUrls, [urls[4]]);
+  assert.deepEqual(
+    startedProbes.filter((p) => p.kind === "site").map((p) => p.url),
+    [SITE_A, urls[4]],
+  );
+
+  // Active stream probe (id 1) and final site probe (id 3) both complete cleanly.
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Stream 1" }) });
+  pendingProbes.get(urls[4]).resolve({ info: okInfo({ title: "Final Video" }) });
+  await streamFound;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, urls[4]).status, "ready");
+  assert.equal(tabs.get(1, SITE_A), undefined);
 });
 
 test("reprobeAll dispatches active-tab items before background-tab items while preserving batched onChange", async () => {

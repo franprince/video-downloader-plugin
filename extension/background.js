@@ -152,7 +152,11 @@ chrome.webNavigation.onCommitted.addListener((d) => {
 
 // Same-document navigations (YouTube moving between videos without a page load).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) thumbnailCache.clear(d.tabId);
+  if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) {
+    thumbnailCache.clear(d.tabId);
+    matchScheduler.cancelTab(d.tabId);
+    probeController.cancelTab(d.tabId, { source: "site" });
+  }
   probeController.onHistoryStateUpdated(d);
 });
 

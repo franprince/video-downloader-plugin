@@ -339,3 +339,205 @@ test("failed thumbnail removes img, preserves duration, skips re-creating on re-
     [SAMPLE_PNG_1, SAMPLE_PNG_3].sort(),
   );
 });
+
+function createFakeIntersectionObserver() {
+  const instances = [];
+  class FakeIntersectionObserver {
+    constructor(callback, options = {}) {
+      this.callback = callback;
+      this.options = options;
+      this.observed = new Set();
+      this.observeCalls = [];
+      this.unobserveCalls = [];
+      instances.push(this);
+    }
+
+    observe(target) {
+      this.observed.add(target);
+      this.observeCalls.push(target);
+    }
+
+    unobserve(target) {
+      this.observed.delete(target);
+      this.unobserveCalls.push(target);
+    }
+
+    disconnect() {
+      this.observed.clear();
+    }
+
+    trigger(entries) {
+      this.callback(entries, this);
+    }
+  }
+  return { FakeIntersectionObserver, instances };
+}
+
+function makeReadyItem(index, extra = {}) {
+  return {
+    key: `item-${index}`,
+    url: `https://example.com/v/${index}`,
+    source: "site",
+    kind: null,
+    extractor: "Youtube",
+    status: "ready",
+    title: `Video ${index}`,
+    thumbnail: `https://cdn.example.com/thumb-${index}.jpg`,
+    error: null,
+    drm: false,
+    info: { duration: 60 + index, live: false, drm: false, heights: [1080] },
+    ...extra,
+  };
+}
+
+test("IntersectionObserver defers off-screen thumbnail fetches and loads cards as they enter viewport margin", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+  const sentBefore = lazyEnv.sent.length;
+
+  const items = Array.from({ length: 40 }, (_, i) => makeReadyItem(i));
+  lazyEnv.emitState({ items, downloads: [] });
+
+  // Observer is rooted at <main> with a vertical prefetch margin.
+  assert.equal(instances.length, 1);
+  const io = instances[0];
+  assert.equal(io.options.root, lazyEnv.main);
+  assert.equal(io.options.rootMargin, "160px 0px");
+
+  // No eager fetch_thumbnail IPCs are sent before intersection.
+  assert.deepEqual(lazyEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail"), []);
+
+  const cards = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+  assert.equal(cards.length, 40);
+  assert.equal(io.observed.size, 40);
+
+  // Simulate 8 cards intersecting the 580px viewport + 160px margin; 32 off-screen cards stay non-intersecting.
+  io.trigger(cards.map((target, idx) => ({ target, isIntersecting: idx < 8 })));
+
+  const initialThumbReqs = lazyEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail");
+  assert.equal(initialThumbReqs.length, 8);
+  assert.deepEqual(
+    initialThumbReqs.map((m) => m.url),
+    Array.from({ length: 8 }, (_, i) => `https://cdn.example.com/thumb-${i}.jpg`),
+  );
+
+  // Intersecting cards are unobserved; off-screen cards remain observed.
+  assert.equal(io.observed.size, 32);
+
+  // Scrolling card #20 into the observed margin triggers a single fetch_thumbnail and paints <img> on reply.
+  const sentBeforeScroll = lazyEnv.sent.length;
+  io.trigger([{ target: cards[20], isIntersecting: true }]);
+  const scrollThumbReqs = lazyEnv.sent.slice(sentBeforeScroll).filter((m) => m.type === "fetch_thumbnail");
+  assert.deepEqual(scrollThumbReqs, [{ type: "fetch_thumbnail", url: "https://cdn.example.com/thumb-20.jpg" }]);
+  assert.equal(io.observed.has(cards[20]), false);
+
+  lazyEnv.emitMessage({ type: "thumbnail", url: "https://cdn.example.com/thumb-20.jpg", dataUrl: SAMPLE_PNG_1 });
+  const img20 = cards[20].querySelector(".thumb")?.querySelector("img");
+  assert.ok(img20);
+  assert.equal(img20.getAttribute("src"), SAMPLE_PNG_1);
+  assert.equal(img20.getAttribute("referrerpolicy"), "no-referrer");
+
+  // Re-rendering card #20 with a changed title renders its cached session thumbnail synchronously without re-observing.
+  const observeCallsBefore = io.observeCalls.length;
+  const sentBeforeRerender = lazyEnv.sent.length;
+  const updatedItems = items.slice();
+  updatedItems[20] = makeReadyItem(20, { title: "Video 20 (Updated)" });
+  lazyEnv.emitState({ items: updatedItems, downloads: [] });
+  assert.equal(io.observeCalls.length, observeCallsBefore, "already-resolved card should not re-register with observer");
+  assert.deepEqual(lazyEnv.sent.slice(sentBeforeRerender).filter((m) => m.type === "fetch_thumbnail"), []);
+  const rebuiltCard20 = Array.from(lazyEnv.list.querySelectorAll("li.card"))[20];
+  assert.equal(rebuiltCard20.querySelector(".thumb")?.querySelector("img")?.getAttribute("src"), SAMPLE_PNG_1);
+});
+
+test("removing or replacing cards unobserves old elements and ignores stale intersection callbacks", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+
+  const item0 = makeReadyItem(0);
+  const item1 = makeReadyItem(1);
+  lazyEnv.emitState({ items: [item0, item1], downloads: [] });
+
+  const io = instances[0];
+  const [oldCard0, oldCard1] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+  assert.equal(io.observed.has(oldCard0), true);
+  assert.equal(io.observed.has(oldCard1), true);
+
+  // Replace item0 (title changed) and remove item1.
+  lazyEnv.emitState({ items: [makeReadyItem(0, { title: "Video 0 Replaced" })], downloads: [] });
+
+  assert.equal(io.observed.has(oldCard0), false, "replaced card should be unobserved");
+  assert.equal(io.observed.has(oldCard1), false, "removed card should be unobserved");
+  assert.equal(io.unobserveCalls.includes(oldCard0), true);
+  assert.equal(io.unobserveCalls.includes(oldCard1), true);
+
+  // Stale intersection callbacks for detached elements must emit zero fetch_thumbnail messages.
+  const sentBefore = lazyEnv.sent.length;
+  io.trigger([
+    { target: oldCard0, isIntersecting: true },
+    { target: oldCard1, isIntersecting: true },
+  ]);
+  assert.deepEqual(lazyEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail"), []);
+});
+
+test("helperReady transition from unavailable to ready re-evaluates visible cards without scrolling", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+  const items = [makeReadyItem(0), makeReadyItem(1), makeReadyItem(2)];
+
+  // Initial render while helper is unavailable emits zero requests and observes nothing.
+  const sentBefore = lazyEnv.sent.length;
+  lazyEnv.emitState({
+    helper: { status: "missing", message: "Helper not installed", fix: "./install.sh" },
+    items,
+    downloads: [],
+  });
+  assert.deepEqual(lazyEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail"), []);
+  assert.equal(instances.length, 0);
+
+  // Helper transitions to ok: observer registers cards and immediately triggers visible ones.
+  lazyEnv.emitState({
+    helper: { status: "ok" },
+    items,
+    downloads: [],
+  });
+  assert.equal(instances.length, 1);
+  const io = instances[0];
+  const cards = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+  assert.equal(io.observed.size, 3);
+
+  // Browser delivers initial intersection for visible cards upon observe() without any scroll event.
+  io.trigger([
+    { target: cards[0], isIntersecting: true },
+    { target: cards[1], isIntersecting: true },
+    { target: cards[2], isIntersecting: false },
+  ]);
+  const thumbReqs = lazyEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail");
+  assert.deepEqual(
+    thumbReqs.map((m) => m.url),
+    ["https://cdn.example.com/thumb-0.jpg", "https://cdn.example.com/thumb-1.jpg"],
+  );
+});
+
+test("failed thumbnails are unobserved and do not re-fetch on re-render or scroll", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+  const item = makeReadyItem(0);
+
+  lazyEnv.emitState({ items: [item], downloads: [] });
+  const io = instances[0];
+  const [card0] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+
+  const sentBefore = lazyEnv.sent.length;
+  io.trigger([{ target: card0, isIntersecting: true }]);
+  assert.equal(lazyEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail").length, 1);
+
+  // Helper reports null (failed thumbnail).
+  lazyEnv.emitMessage({ type: "thumbnail", url: item.thumbnail, dataUrl: null });
+
+  // Re-rendering with updated title must neither re-observe nor re-fetch the failed URL.
+  const sentAfterFail = lazyEnv.sent.length;
+  const observeCountAfterFail = io.observeCalls.length;
+  lazyEnv.emitState({ items: [makeReadyItem(0, { title: "Video 0 Updated" })], downloads: [] });
+  assert.equal(io.observeCalls.length, observeCountAfterFail);
+  assert.deepEqual(lazyEnv.sent.slice(sentAfterFail).filter((m) => m.type === "fetch_thumbnail"), []);
+});

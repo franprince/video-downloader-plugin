@@ -286,10 +286,15 @@ button:focus-visible {
   min-width: 28px;
   min-height: 28px;
   padding: 5px 7px;
+}
+.split .caret-icon {
+  display: inline-block;
   transition: transform 0.15s ease;
 }
 .split .caret[aria-expanded="true"] {
   background: var(--accent-hover);
+}
+.split .caret[aria-expanded="true"] .caret-icon {
   transform: rotate(180deg);
 }
 .split button:focus-visible { position: relative; z-index: 1; }
@@ -337,7 +342,7 @@ button:focus-visible {
 @keyframes slide { from { left: -35%; } to { left: 100%; } }
 @media (prefers-reduced-motion: reduce) {
   .fill { transition: none; }
-  .split .caret { transition: none; }
+  .split .caret-icon { transition: none; }
   .bar.indeterminate .fill {
     animation: none;
     left: 0;

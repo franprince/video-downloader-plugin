@@ -1,4 +1,5 @@
 import errno
+import http.cookiejar
 import http.server
 import socket
 import threading
@@ -7,11 +8,15 @@ import unittest
 import urllib.request
 from unittest import mock
 
+import bvd.hls as hls_mod
 from bvd.hls import (
     FetchCancelled,
     _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
+    _PinnedHTTPSHandler,
+    _build_opener,
     _connect_pinned,
+    _get_default_https_context,
     _pinned_addrs_for,
     fetch_text,
     hls_summary,
@@ -263,6 +268,7 @@ class FetchTextTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
+             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()):
             body = fetch_text(f"https://cdn.example:{port}/media.m3u8", {}, None)
 
@@ -777,6 +783,175 @@ class ValidatePublicUrlTest(unittest.TestCase):
                 for pinned_addrs in (None, ("93.184.216.34",)):
                     with self.subTest(url=url, pinned_addrs=pinned_addrs), self.assertRaises(ValueError):
                         validate_public_url(url, pinned_addrs=pinned_addrs)
+
+
+class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        clear_failed_addr_cache()
+        self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
+
+    def test_handler_init_does_not_eagerly_create_ssl_context(self):
+        with mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("ssl._create_default_https_context", side_effect=AssertionError("unexpected eager SSLContext")):
+            handler = _PinnedHTTPSHandler()
+        self.assertIsNone(handler._context)
+
+    def test_reuses_single_ssl_context_across_requests_redirects_and_cookie_openers(self):
+        class RedirectAndOkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", f"https://cdn.example:{port}/media.m3u8")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), RedirectAndOkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_create_connection = socket.create_connection
+        real_getaddrinfo = socket.getaddrinfo
+        wrapped_hostnames = []
+
+        class FakeSSLContext:
+            post_handshake_auth = None
+
+            def set_alpn_protocols(self, protocols):
+                self.alpn_protocols = list(protocols)
+
+            def wrap_socket(self, sock, *, server_hostname=None):
+                wrapped_hostnames.append(server_hostname)
+                return sock
+
+        fake_ctx = FakeSSLContext()
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address in (("93.184.216.34", port), ("93.184.216.35", port)):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "public.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            if host == "cdn.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
+             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("ssl._create_default_https_context", return_value=fake_ctx) as create_ctx:
+            # 1. HTTPS redirect hop (public.example -> cdn.example): 2 HTTPS connections.
+            body1 = fetch_text(f"https://public.example:{port}/redir", {}, None)
+            # 2. Repeated cookieless HTTPS request: 1 HTTPS connection.
+            body2 = fetch_text(f"https://cdn.example:{port}/media.m3u8", {}, None)
+            # 3. Separate cookie-bearing opener constructing a new _PinnedHTTPSHandler: 1 HTTPS connection.
+            cookie_opener = _build_opener(http.cookiejar.CookieJar())
+            req = urllib.request.Request(f"https://cdn.example:{port}/media.m3u8")
+            req._bvd_pinned_addrs = ("93.184.216.35",)
+            with cookie_opener.open(req, timeout=5) as resp:
+                body3 = resp.read().decode("utf-8")
+
+        self.assertEqual(body1, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(body2, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(body3, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(create_ctx.call_count, 1)
+        self.assertEqual(wrapped_hostnames, ["public.example", "cdn.example", "cdn.example", "cdn.example"])
+        self.assertEqual(fake_ctx.alpn_protocols, ["http/1.1"])
+
+    def test_explicit_context_overrides_shared_default_without_mutating_cache(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_create_connection = socket.create_connection
+        wrapped_hostnames = []
+
+        class CustomSSLContext:
+            def wrap_socket(self, sock, *, server_hostname=None):
+                wrapped_hostnames.append(server_hostname)
+                return sock
+
+        custom_ctx = CustomSSLContext()
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(_PinnedHTTPSHandler(context=custom_ctx))
+        req = urllib.request.Request(f"https://cdn.example:{port}/media.m3u8")
+        req._bvd_pinned_addrs = ("93.184.216.34",)
+
+        with mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
+             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("ssl._create_default_https_context", side_effect=AssertionError("shared context should not be created")):
+            with opener.open(req, timeout=5) as resp:
+                body = resp.read().decode("utf-8")
+            self.assertIsNone(hls_mod._DEFAULT_HTTPS_CONTEXT)
+
+        self.assertEqual(body, "#EXTM3U\n")
+        self.assertEqual(wrapped_hostnames, ["cdn.example"])
+
+    def test_concurrent_get_default_https_context_initializes_once(self):
+        class FakeSSLContext:
+            post_handshake_auth = None
+
+            def set_alpn_protocols(self, protocols):
+                self.alpn_protocols = list(protocols)
+
+        created = []
+
+        def slow_create():
+            time.sleep(0.01)
+            ctx = FakeSSLContext()
+            created.append(ctx)
+            return ctx
+
+        worker_count = 8
+        barrier = threading.Barrier(worker_count)
+        results = [None] * worker_count
+
+        def worker(idx):
+            barrier.wait()
+            results[idx] = _get_default_https_context()
+
+        with mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("ssl._create_default_https_context", side_effect=slow_create) as create_ctx:
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(worker_count)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        self.assertEqual(create_ctx.call_count, 1)
+        self.assertEqual(len(created), 1)
+        self.assertTrue(all(ctx is created[0] for ctx in results))
 
 
 if __name__ == "__main__":

@@ -567,14 +567,14 @@ class PlainHttpRelayTest(unittest.TestCase):
 
     def get(self, port, path="/video"):
         req = (f"GET http://media.example:{port}{path} HTTP/1.1\r\nHost: media.example:{port}\r\n"
-               f"Proxy-Authorization: {self.auth}\r\n\r\n").encode("ascii")
+               f"Proxy-Authorization: {self.auth}\r\nConnection: close\r\n\r\n").encode("ascii")
         return _raw_proxy_request(self.proxy.host, self.proxy.port, req)
 
     def test_request_body_split_across_tcp_segments_is_forwarded_whole(self):
         upstream = self.upstream(
             lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), body_length=10)
         head = (f"POST http://media.example:{upstream.port}/api HTTP/1.1\r\nHost: media.example\r\n"
-                f"Content-Length: 10\r\nProxy-Authorization: {self.auth}\r\n\r\n").encode("ascii")
+                f"Content-Length: 10\r\nProxy-Authorization: {self.auth}\r\nConnection: close\r\n\r\n").encode("ascii")
         with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.sendall(head + b"01234")
@@ -600,6 +600,7 @@ class PlainHttpRelayTest(unittest.TestCase):
             f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
             f"Host: media.example:{upstream.port}\r\n"
             f"Proxy-Authorization: {self.auth}\r\n"
+            f"Connection: close\r\n"
             f"Transfer-Encoding: chunked\r\n"
             f"Trailer: X-Checksum, X-Extra\r\n"
             f"\r\n"
@@ -629,6 +630,7 @@ class PlainHttpRelayTest(unittest.TestCase):
             f"GET http://media.example:{upstream.port}/segment.ts HTTP/1.1\r\n"
             f"Host: media.example:{upstream.port}\r\n"
             f"Proxy-Authorization: {self.auth}\r\n"
+            f"Connection: close\r\n"
             f"{filler_headers}\r\n"
         ).encode("ascii")
         self.assertGreaterEqual(len(req), 950)
@@ -733,6 +735,7 @@ class PlainHttpRelayTest(unittest.TestCase):
                 f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
                 f"Host: media.example:{upstream.port}\r\n"
                 f"Proxy-Authorization: {self.auth}\r\n"
+                f"Connection: close\r\n"
                 f"Content-Length: 16\r\n\r\n"
                 f"{'a' * 16}"
             ).encode("ascii")
@@ -786,6 +789,7 @@ class PlainHttpRelayTest(unittest.TestCase):
                 f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
                 f"Host: media.example:{upstream.port}\r\n"
                 f"Proxy-Authorization: {self.auth}\r\n"
+                f"Connection: close\r\n"
                 f"Transfer-Encoding: chunked\r\n\r\n"
                 f"6\r\n123456\r\n"
                 f"4\r\n7890\r\n"
@@ -794,6 +798,319 @@ class PlainHttpRelayTest(unittest.TestCase):
             ok_resp = _raw_proxy_request(self.proxy.host, self.proxy.port, cumulative_ok_req)
             self.assertTrue(ok_resp.startswith(b"HTTP/1.1 200 "), ok_resp[:120])
             self.assertEqual(len(upstream.requests), 1)
+
+
+class PlainHttpKeepAliveTest(unittest.TestCase):
+    """Verify HTTP/1.1 keep-alive and upstream pooling behavior for plain-HTTP requests."""
+
+    def setUp(self):
+        netguard.clear_dns_cache()
+        clear_failed_addr_cache()
+        self.addCleanup(netguard.clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
+        self.proxy = SSRFGuardProxy()
+        self.addCleanup(self.proxy.close)
+        self.auth = _auth_header(self.proxy.url)
+
+    def _start_keepalive_upstream(self, handler_cls=None):
+        class CountingServer(http.server.ThreadingHTTPServer):
+            def __init__(self, addr, cls):
+                self.accepted_connections = 0
+                super().__init__(addr, cls)
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                self.accepted_connections += 1
+                return sock, addr
+
+        if handler_cls is None:
+            class DefaultHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                disable_nagle_algorithm = True
+
+                def do_GET(self):
+                    body = f"reply:{self.path}".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_HEAD(self):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1234")
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+
+            handler_cls = DefaultHandler
+
+        server = CountingServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_reuses_single_client_and_upstream_tcp_connection_across_requests(self):
+        upstream = self._start_keepalive_upstream()
+        up_port = upstream.server_address[1]
+
+        proxy_accepted = [0]
+        orig_get_request = self.proxy._server.get_request
+
+        def counting_get_request():
+            sock, addr = orig_get_request()
+            proxy_accepted[0] += 1
+            return sock, addr
+
+        self.proxy._server.get_request = counting_get_request
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            conn = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(conn.close)
+            for i in range(10):
+                conn.request(
+                    "GET",
+                    f"http://cdn.example:{up_port}/seg-{i}.ts",
+                    headers={"Host": f"cdn.example:{up_port}", "Proxy-Authorization": self.auth},
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Connection"), "keep-alive")
+                self.assertEqual(body, f"reply:/seg-{i}.ts".encode("utf-8"))
+
+            # HEAD responses with Content-Length should also preserve both connections.
+            conn.request(
+                "HEAD",
+                f"http://cdn.example:{up_port}/seg-head.ts",
+                headers={"Host": f"cdn.example:{up_port}", "Proxy-Authorization": self.auth},
+            )
+            head_resp = conn.getresponse()
+            self.assertEqual(head_resp.status, 200)
+            self.assertEqual(head_resp.read(), b"")
+            self.assertEqual(head_resp.getheader("Connection"), "keep-alive")
+
+        self.assertEqual(proxy_accepted[0], 1)
+        self.assertEqual(upstream.accepted_connections, 1)
+
+    def test_retries_stale_pooled_socket_for_idempotent_get_but_not_post(self):
+        # Upstream handles one request on a socket, then accepts a second request on that same
+        # socket and immediately closes without replying (simulating a keep-alive close race).
+        accepted = [0]
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        up_port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        def read_http_request(conn):
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return b""
+                data += chunk
+            return data
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                accepted[0] += 1
+                conn_num = accepted[0]
+                with c:
+                    c.settimeout(5)
+                    req1 = read_http_request(c)
+                    if not req1:
+                        continue
+                    body = f"conn-{conn_num}".encode("ascii")
+                    c.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                    # Wait for a second request on the reused socket, then drop it without a response.
+                    read_http_request(c)
+
+        threading.Thread(target=serve, daemon=True).start()
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(client.close)
+
+            # 1st GET populates the upstream pool (conn #1).
+            client.request(
+                "GET",
+                f"http://retry.example:{up_port}/a",
+                headers={"Host": f"retry.example:{up_port}", "Proxy-Authorization": self.auth},
+            )
+            r1 = client.getresponse()
+            self.assertEqual((r1.status, r1.read()), (200, b"conn-1"))
+
+            # 2nd GET reuses conn #1, gets dropped before response headers, and retries on conn #2.
+            client.request(
+                "GET",
+                f"http://retry.example:{up_port}/b",
+                headers={"Host": f"retry.example:{up_port}", "Proxy-Authorization": self.auth},
+            )
+            r2 = client.getresponse()
+            self.assertEqual((r2.status, r2.read()), (200, b"conn-2"))
+            self.assertEqual(accepted[0], 2)
+
+            # POST reuses conn #2, gets dropped, and must NOT retry (returns 502 and closes client).
+            client.request(
+                "POST",
+                f"http://retry.example:{up_port}/submit",
+                body=b"data",
+                headers={
+                    "Host": f"retry.example:{up_port}",
+                    "Proxy-Authorization": self.auth,
+                    "Content-Length": "4",
+                },
+            )
+            r3 = client.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 502)
+            self.assertEqual(r3.getheader("Connection"), "close")
+            self.assertEqual(accepted[0], 2)
+
+    def test_evicts_pooled_upstream_socket_when_dns_changes(self):
+        upstream = self._start_keepalive_upstream()
+        up_port = upstream.server_address[1]
+        real_create_connection = socket.create_connection
+        connected_ips: list[str] = []
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address != (self.proxy.host, self.proxy.port):
+                connected_ips.append(address[0])
+                if address[0] in ("93.184.216.34", "93.184.216.35") and address[1] == up_port:
+                    return real_create_connection(("127.0.0.1", up_port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        dns_results = iter([("93.184.216.34",), ("93.184.216.35",)])
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", side_effect=lambda _url: next(dns_results)), \
+             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+            client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(client.close)
+
+            client.request(
+                "GET",
+                f"http://cdn.example:{up_port}/one",
+                headers={"Host": f"cdn.example:{up_port}", "Proxy-Authorization": self.auth},
+            )
+            r1 = client.getresponse()
+            self.assertEqual((r1.status, r1.read()), (200, b"reply:/one"))
+
+            client.request(
+                "GET",
+                f"http://cdn.example:{up_port}/two",
+                headers={"Host": f"cdn.example:{up_port}", "Proxy-Authorization": self.auth},
+            )
+            r2 = client.getresponse()
+            self.assertEqual((r2.status, r2.read()), (200, b"reply:/two"))
+
+        self.assertEqual(connected_ips, ["93.184.216.34", "93.184.216.35"])
+        self.assertEqual(upstream.accepted_connections, 2)
+
+    def test_http10_close_delimited_response_forces_connection_close(self):
+        upstream = _ScriptedUpstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.0 200 OK\r\n\r\nclose-delimited-body")
+        )
+        self.addCleanup(upstream.close)
+
+        req = (
+            f"GET http://media.example:{upstream.port}/legacy HTTP/1.0\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+
+        head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head[:120])
+        self.assertIn(b"connection: close", head.lower())
+        self.assertEqual(body, b"close-delimited-body")
+
+    def test_upstream_connection_close_keeps_client_alive_and_reopens_upstream(self):
+        class CloseUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                body = self.path.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        upstream = self._start_keepalive_upstream(CloseUpstreamHandler)
+        up_port = upstream.server_address[1]
+        proxy_accepted = [0]
+        orig_get_request = self.proxy._server.get_request
+
+        def counting_get_request():
+            sock, addr = orig_get_request()
+            proxy_accepted[0] += 1
+            return sock, addr
+
+        self.proxy._server.get_request = counting_get_request
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(client.close)
+            for path in ("/first", "/second"):
+                client.request(
+                    "GET",
+                    f"http://cdn.example:{up_port}{path}",
+                    headers={"Host": f"cdn.example:{up_port}", "Proxy-Authorization": self.auth},
+                )
+                r = client.getresponse()
+                self.assertEqual((r.status, r.read()), (200, path.encode("utf-8")))
+                self.assertEqual(r.getheader("Connection"), "keep-alive")
+
+        self.assertEqual(proxy_accepted[0], 1)
+        self.assertEqual(upstream.accepted_connections, 2)
+
+    def test_proxy_close_aborts_idle_pooled_upstream_sockets(self):
+        upstream = self._start_keepalive_upstream()
+        up_port = upstream.server_address[1]
+        proxy = SSRFGuardProxy()
+        auth = _auth_header(proxy.url)
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            client = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5)
+            client.request(
+                "GET",
+                f"http://cdn.example:{up_port}/keep",
+                headers={"Host": f"cdn.example:{up_port}", "Proxy-Authorization": auth},
+            )
+            r = client.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+            client.close()
+
+        with proxy._server._sockets_lock:
+            pooled = [e.conn.sock for b in proxy._server._upstream_pool.values() for e in b]
+            self.assertEqual(len(pooled), 1)
+            pooled_sock = pooled[0]
+            self.assertIn(pooled_sock, proxy._server._active_sockets)
+
+        proxy.close()
+        self.assertEqual(pooled_sock.fileno(), -1)
+        with proxy._server._sockets_lock:
+            self.assertEqual(len(proxy._server._upstream_pool), 0)
+            self.assertEqual(len(proxy._server._active_sockets), 0)
 
 
 class ProxyConnectionCapTest(unittest.TestCase):

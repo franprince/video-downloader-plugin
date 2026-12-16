@@ -87,28 +87,50 @@ export class ProbeScheduler {
     return promise;
   }
 
-  cancelTab(tabId) {
+  cancelTab(tabId, options) {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
+    const source = options?.source ?? null;
+
     if (tab.queued.size > 0) {
       const kept = [];
       const dropped = [];
       for (const entry of this._queue) {
-        if (entry.tabId === tabId) dropped.push(entry);
-        else kept.push(entry);
+        if (entry.tabId === tabId && (source == null || entry.item.source === source)) {
+          dropped.push(entry);
+        } else {
+          kept.push(entry);
+        }
       }
       this._queue = kept;
-      tab.queued.clear();
+      if (source == null) {
+        tab.queued.clear();
+      } else {
+        for (const queued of dropped) tab.queued.delete(queued.item.key);
+      }
       for (const queued of dropped) queued.resolve();
     }
+
     const requestIds = [];
-    for (const entry of tab.active.values()) {
-      entry.cancelled = true;
-      if (entry.requestId !== null) requestIds.push(entry.requestId);
+    if (source == null) {
+      for (const entry of tab.active.values()) {
+        entry.cancelled = true;
+        if (entry.requestId !== null) requestIds.push(entry.requestId);
+      }
+      this._activeTotal -= tab.active.size;
+      tab.active.clear();
+      this._tabs.delete(tabId);
+    } else {
+      for (const [key, entry] of tab.active) {
+        if (entry.source !== source) continue;
+        entry.cancelled = true;
+        if (entry.requestId !== null) requestIds.push(entry.requestId);
+        tab.active.delete(key);
+        this._activeTotal--;
+      }
+      this._cleanupTab(tabId);
     }
-    this._activeTotal -= tab.active.size;
-    tab.active.clear();
-    this._tabs.delete(tabId);
+
     if (requestIds.length > 0) {
       this._cancelRequests(requestIds);
     }
@@ -140,7 +162,7 @@ export class ProbeScheduler {
   }
 
   _start(tabId, tab, item, priority) {
-    const entry = { requestId: null, cancelled: false, promise: null };
+    const entry = { source: item.source, requestId: null, cancelled: false, promise: null };
     tab.active.set(item.key, entry);
     this._activeTotal++;
     const promise = (async () => {

@@ -140,17 +140,24 @@ test(".section-action meets 24px minimum target height", () => {
   assert.ok(parsePx(block, "min-height") >= 24);
 });
 
-test(".split .caret transitions transform and styles expanded state with active background and rotation", () => {
+test(".split .caret-icon transitions and rotates while .split .caret keeps stationary active background", () => {
   const caretBlock = extractBlock(css, /\.split\s+\.caret\s*\{/);
-  assert.match(caretBlock, /\btransition\s*:[^;]*\btransform\b/i);
+  assert.doesNotMatch(caretBlock, /\btransform\b/i);
+
+  const caretIconBlock = extractBlock(css, /\.split\s+\.caret-icon\s*\{/);
+  assert.match(caretIconBlock, /\bdisplay\s*:\s*inline-block\b/i);
+  assert.match(caretIconBlock, /\btransition\s*:[^;]*\btransform\b/i);
 
   const expandedBlock = extractBlock(css, /\.split\s+\.caret\[aria-expanded="true"\]\s*\{/);
   assert.match(expandedBlock, /\bbackground\s*:\s*var\(--accent-hover\)/i);
-  assert.match(expandedBlock, /\btransform\s*:\s*rotate\(180deg\)/i);
+  assert.doesNotMatch(expandedBlock, /\btransform\b/i);
+
+  const expandedIconBlock = extractBlock(css, /\.split\s+\.caret\[aria-expanded="true"\]\s+\.caret-icon\s*\{/);
+  assert.match(expandedIconBlock, /\btransform\s*:\s*rotate\(180deg\)/i);
 
   const mediaBlock = extractBlock(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/);
-  const reducedCaretBlock = extractBlock(mediaBlock, /\.split\s+\.caret\s*\{/);
-  assert.match(reducedCaretBlock, /\btransition\s*:\s*none\b/i);
+  const reducedCaretIconBlock = extractBlock(mediaBlock, /\.split\s+\.caret-icon\s*\{/);
+  assert.match(reducedCaretIconBlock, /\btransition\s*:\s*none\b/i);
 });
 
 test(".danger and .secondary hover styles are scoped with :not(:disabled)", () => {

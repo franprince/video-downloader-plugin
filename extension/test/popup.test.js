@@ -272,7 +272,12 @@ test("tab item quality menu toggles open and closed and survives download progre
 
   const itemCard = getCards(list)[1];
   const caret = itemCard.querySelector("button.caret");
+  const caretIcon = caret.querySelector("span.caret-icon");
   const menu = itemCard.querySelector(".menu");
+  assert.ok(caretIcon);
+  assert.equal(caretIcon.getAttribute("aria-hidden"), "true");
+  assert.equal(caretIcon.textContent, "▾");
+  assert.equal(caret.getAttribute("aria-label"), "Other qualities for Tab Video multi");
   assert.equal(menu.hidden, true);
   assert.equal(caret.getAttribute("aria-expanded"), "false");
 

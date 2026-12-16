@@ -42,6 +42,10 @@ const cancelErrors = new Map(); // downloadId -> transient cancel failure messag
 const failedThumbnails = new Set(); // thumbnail URLs that failed to load during this popup session
 const resolvedThumbnails = new Map(); // normalized http(s) thumbnail URL -> validated data:image/... URI
 const pendingThumbnails = new Set(); // normalized http(s) thumbnail URLs currently requested from helper
+const observedThumbnails = new Map(); // card element -> rendered entry awaiting viewport intersection
+const THUMBNAIL_ROOT_MARGIN = "160px 0px";
+let thumbnailObserver = null;
+let currentHelperReady = false;
 
 function send(msg) {
   port.postMessage(msg);
@@ -104,6 +108,12 @@ function thumbnailImg(dataUrl, sourceUrl) {
   return img;
 }
 
+function cachedThumbnailImg(safeThumb) {
+  if (!safeThumb || failedThumbnails.has(safeThumb)) return null;
+  const cached = resolvedThumbnails.get(safeThumb);
+  return cached ? thumbnailImg(cached, safeThumb) : null;
+}
+
 function requestThumbnail(safeThumb, helperReady) {
   if (!safeThumb || !helperReady) return null;
   if (failedThumbnails.has(safeThumb)) return null;
@@ -116,6 +126,76 @@ function requestThumbnail(safeThumb, helperReady) {
   return null;
 }
 
+function unobserveThumbnail(element) {
+  if (!element) return;
+  if (!observedThumbnails.delete(element)) return;
+  thumbnailObserver?.unobserve(element);
+}
+
+function clearThumbnailObservations() {
+  if (thumbnailObserver) {
+    for (const element of observedThumbnails.keys()) {
+      thumbnailObserver.unobserve(element);
+    }
+  }
+  observedThumbnails.clear();
+}
+
+function getThumbnailObserver() {
+  if (thumbnailObserver) return thumbnailObserver;
+  if (typeof IntersectionObserver !== "function") return null;
+  const root = document.querySelector?.("main") ?? null;
+  thumbnailObserver = new IntersectionObserver(
+    (entries) => {
+      for (const ioEntry of entries) {
+        if (!ioEntry.isIntersecting) continue;
+        const rowEntry = observedThumbnails.get(ioEntry.target);
+        if (!rowEntry || !currentHelperReady) continue;
+        unobserveThumbnail(ioEntry.target);
+        const thumbBox = rowEntry.refs?.thumbBox || ioEntry.target.querySelector(".thumb");
+        if (!thumbBox || thumbBox.querySelector("img")) continue;
+        const img = requestThumbnail(rowEntry.thumbUrl, currentHelperReady);
+        if (img) thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+      }
+    },
+    { root, rootMargin: THUMBNAIL_ROOT_MARGIN, threshold: 0 },
+  );
+  return thumbnailObserver;
+}
+
+function scheduleThumbnail(entry, helperReady) {
+  if (!entry?.element) return;
+  const safeThumb = entry.thumbUrl;
+  if (!safeThumb || failedThumbnails.has(safeThumb)) {
+    unobserveThumbnail(entry.element);
+    return;
+  }
+  const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
+  if (!thumbBox || thumbBox.querySelector("img")) {
+    unobserveThumbnail(entry.element);
+    return;
+  }
+  const cachedImg = cachedThumbnailImg(safeThumb);
+  if (cachedImg) {
+    thumbBox.insertBefore(cachedImg, thumbBox.childNodes[0] ?? null);
+    unobserveThumbnail(entry.element);
+    return;
+  }
+  if (!helperReady || pendingThumbnails.has(safeThumb)) {
+    unobserveThumbnail(entry.element);
+    return;
+  }
+  const observer = getThumbnailObserver();
+  if (!observer) {
+    requestThumbnail(safeThumb, true);
+    return;
+  }
+  if (observedThumbnails.get(entry.element) !== entry) {
+    observedThumbnails.set(entry.element, entry);
+    observer.observe(entry.element);
+  }
+}
+
 function handleThumbnailResponse({ url, dataUrl }) {
   if (typeof url !== "string" || !url) return;
   pendingThumbnails.delete(url);
@@ -123,12 +203,16 @@ function handleThumbnailResponse({ url, dataUrl }) {
   if (!safeData) {
     failedThumbnails.add(url);
     resolvedThumbnails.delete(url);
+    for (const entry of rendered.values()) {
+      if (entry.thumbUrl === url) unobserveThumbnail(entry.element);
+    }
     return;
   }
   if (failedThumbnails.has(url)) return;
   resolvedThumbnails.set(url, safeData);
   for (const entry of rendered.values()) {
     if (entry.thumbUrl !== url) continue;
+    unobserveThumbnail(entry.element);
     const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
     if (!thumbBox || thumbBox.querySelector("img")) continue;
     const img = thumbnailImg(safeData, url);
@@ -136,11 +220,11 @@ function handleThumbnailResponse({ url, dataUrl }) {
   }
 }
 
-function card({ titleId, dismissId = null, thumbnail, helperReady = true, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
+function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
-    requestThumbnail(safeThumb, helperReady));
+    cachedThumbnailImg(safeThumb));
   const element = el("li", { className: "card" },
     thumbBox,
     el("div", { className: "body" },
@@ -342,7 +426,7 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
   let caret = null;
   let menu = null;
   if (heights.length > 1) {
-    caret = button("▾", "primary caret", null, {
+    caret = button(el("span", { className: "caret-icon", "aria-hidden": "true" }, "▾"), "primary caret", null, {
       id: `${idPrefix}-caret`,
       title: helperReady ? "Other qualities" : helperDisabledTitle,
       "aria-label": qualitiesLabel,
@@ -921,12 +1005,14 @@ function render(state) {
   const focusCtx = captureFocusContext();
   const bannerVisible = renderBanner(state.helper);
   const helperReady = state.helper?.status === "ok";
+  currentHelperReady = helperReady;
   const helperDisabledTitle = helperReady
     ? null
     : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable");
   if (!helperReady) {
     menuController.close();
     pendingThumbnails.clear();
+    clearThumbnailObservations();
   }
   const sectionPlans = buildSections(state.items, state.downloads).map((section) => ({
     section,
@@ -944,6 +1030,7 @@ function render(state) {
         cancelErrors.delete(downloadId);
       }
       expandedErrors.delete(key);
+      unobserveThumbnail(element);
       element.remove();
       rendered.delete(key);
     }
@@ -974,6 +1061,7 @@ function render(state) {
       const view = rowViews[rowIndex];
       let entry = rendered.get(view.key);
       if (!entry || !view.matches(entry.snapshot)) {
+        if (entry) unobserveThumbnail(entry.element);
         const built = view.build();
         if (entry?.element.parentNode === cardList) entry.element.replaceWith(built.element);
         else entry?.element.remove();
@@ -988,6 +1076,7 @@ function render(state) {
         if (currentAtIndex) cardList.insertBefore(entry.element, currentAtIndex);
         else cardList.append(entry.element);
       }
+      scheduleThumbnail(entry, helperReady);
     }
   }
   list.hidden = sectionPlans.length === 0;

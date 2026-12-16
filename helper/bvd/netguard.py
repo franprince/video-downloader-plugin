@@ -276,7 +276,7 @@ def _dial_socket(
     return socket.create_connection((addr, port), timeout=timeout, source_address=source_address)
 
 
-def connect_pinned(
+def connect_pinned_with_addr(
     addrs: tuple[str, ...],
     port: int,
     timeout: float | object | None = _CONNECT_TIMEOUT,
@@ -284,7 +284,7 @@ def connect_pinned(
     source_address: tuple[str, int] | None = None,
     cancel_event: threading.Event | None = None,
     stagger_delay: float | None = None,
-) -> socket.socket:
+) -> tuple[socket.socket, str]:
     """Open a TCP socket directly to one of the already-validated public IP addresses."""
     if cancel_event is not None and cancel_event.is_set():
         raise ConnectCancelled("connect cancelled")
@@ -300,7 +300,7 @@ def connect_pinned(
             sock = _dial_socket(addr, port, effective_timeout, source_address)
             _apply_tcp_nodelay(sock)
             _clear_connect_failure(addr, port)
-            return sock
+            return sock, addr
         except OSError:
             _record_connect_failure(addr, port)
             raise
@@ -427,10 +427,32 @@ def connect_pinned(
         if result_idx is not None:
             for failed_idx in range(result_idx):
                 _record_connect_failure(candidates[failed_idx], port)
-        return result_sock
+            return result_sock, candidates[result_idx]
+        return result_sock, candidates[0]
 
     for failed_idx in range(launched):
         _record_connect_failure(candidates[failed_idx], port)
     if final_err is not None:
         raise final_err
     raise TimeoutError(f"timed out connecting to {candidates!r} on port {port}")
+
+
+def connect_pinned(
+    addrs: tuple[str, ...],
+    port: int,
+    timeout: float | object | None = _CONNECT_TIMEOUT,
+    *,
+    source_address: tuple[str, int] | None = None,
+    cancel_event: threading.Event | None = None,
+    stagger_delay: float | None = None,
+) -> socket.socket:
+    """Open a TCP socket directly to one of the already-validated public IP addresses."""
+    sock, _addr = connect_pinned_with_addr(
+        addrs,
+        port,
+        timeout=timeout,
+        source_address=source_address,
+        cancel_event=cancel_event,
+        stagger_delay=stagger_delay,
+    )
+    return sock

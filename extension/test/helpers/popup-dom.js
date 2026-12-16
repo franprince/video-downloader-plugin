@@ -243,6 +243,10 @@ export function createFakeDom() {
     getElementById(id) {
       return byId.get(id) ?? null;
     },
+    querySelector(selector) {
+      if (selector === "main") return main;
+      return main.querySelector(selector);
+    },
     addEventListener(type, fn) {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
@@ -252,6 +256,7 @@ export function createFakeDom() {
     },
   };
 
+  const main = new FakeElement("main", doc);
   const list = new FakeElement("div", doc);
   list.id = "list";
   list.className = "sections";
@@ -280,6 +285,7 @@ export function createFakeDom() {
   livePolite.id = "live-polite";
   const liveAssertive = new FakeElement("div", doc);
   liveAssertive.id = "live-assertive";
+  main.append(banner, list, empty, livePolite, liveAssertive);
 
   const byId = new Map([
     ["list", list],
@@ -299,16 +305,21 @@ export function createFakeDom() {
     counts.menuitemQueries = 0;
   }
 
-  return { doc, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
+  return { doc, main, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
 }
 
-export async function mountPopup() {
+export async function mountPopup({ IntersectionObserver: intersectionObserver = undefined } = {}) {
   const dom = createFakeDom();
   const sent = [];
   const messageListeners = [];
 
   globalThis.document = dom.doc;
   globalThis.location = { search: "?tab=7" };
+  if (intersectionObserver === undefined) {
+    delete globalThis.IntersectionObserver;
+  } else {
+    globalThis.IntersectionObserver = intersectionObserver;
+  }
   globalThis.chrome = {
     tabs: { query: async () => [{ id: 7 }] },
     runtime: {
