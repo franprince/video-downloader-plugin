@@ -7,11 +7,10 @@ import re
 import socket
 import sys
 import threading
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .netguard import is_public_ip, validate_public_url
+from .netguard import validate_public_url
 
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
@@ -90,30 +89,6 @@ def _watch_cancel(cancel_state: _FetchCancelState) -> None:
         if cancel_state.event.wait(_CANCEL_POLL_SECONDS):
             cancel_state.cancel_active_socket()
             return
-
-
-def _validate_pinned_addrs(url: str, pinned_addrs: tuple[str, ...]) -> tuple[str, ...]:
-    if not isinstance(url, str) or not url:
-        raise ValueError("refusing empty or invalid URL")
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"refusing non-HTTP URL: {url[:100]}")
-    if not parsed.hostname:
-        raise ValueError(f"refusing URL without hostname: {url[:100]}")
-    # Access parsed.port to reject malformed/out-of-range ports early.
-    _ = parsed.port
-    if not isinstance(pinned_addrs, tuple) or not pinned_addrs:
-        raise ValueError("refusing empty or invalid pinned_addrs")
-    for addr in pinned_addrs:
-        if not isinstance(addr, str) or not addr:
-            raise ValueError(f"invalid pinned address {addr!r}")
-        try:
-            public = is_public_ip(addr)
-        except ValueError as e:
-            raise ValueError(f"invalid pinned address {addr!r}") from e
-        if not public:
-            raise ValueError(f"refusing non-public pinned address {addr}")
-    return pinned_addrs
 
 
 def _is_drm_key(attributes: str) -> bool:
@@ -264,10 +239,7 @@ def fetch_text(
         raise FetchCancelled("HLS fetch cancelled")
     # The URL can come from a remote playlist, so only public web fetches are allowed:
     # no file:, ftp:, data:, or non-public IP targets, not even through a redirect or DNS rebinding.
-    if pinned_addrs is None:
-        addrs = validate_public_url(url)
-    else:
-        addrs = _validate_pinned_addrs(url, pinned_addrs)
+    addrs = validate_public_url(url, pinned_addrs=pinned_addrs)
     if cookie_path:
         from yt_dlp.cookies import YoutubeDLCookieJar  # handles #HttpOnly_ lines and 0 = session
 

@@ -124,7 +124,7 @@ function createFakeDom() {
     }
 
     append(...nodes) {
-      if (this === list) counts.listAppend++;
+      if (this === list || this.hasClass("card-list")) counts.listAppend++;
       for (const raw of nodes) {
         const node = raw instanceof FakeElement ? raw : String(raw);
         this._detachChild(node);
@@ -134,7 +134,7 @@ function createFakeDom() {
     }
 
     insertBefore(node, refNode) {
-      if (this === list) counts.listInsertBefore++;
+      if (this === list || this.hasClass("card-list")) counts.listInsertBefore++;
       this._detachChild(node);
       if (node instanceof FakeElement) node.parentNode = this;
       if (refNode === null || refNode === undefined) {
@@ -193,6 +193,9 @@ function createFakeDom() {
     }
 
     focus() {
+      for (let cur = this; cur; cur = cur.parentNode) {
+        if (cur.hidden) return;
+      }
       this.doc.activeElement = this;
     }
 
@@ -241,8 +244,9 @@ function createFakeDom() {
     },
   };
 
-  const list = new FakeElement("main", doc);
+  const list = new FakeElement("div", doc);
   list.id = "list";
+  list.className = "sections";
   const empty = new FakeElement("section", doc);
   empty.id = "empty";
   const banner = new FakeElement("section", doc);
@@ -380,14 +384,22 @@ function makeItem(key, extra = {}) {
   };
 }
 
+function getSections(list) {
+  return list.children.filter((el) => el.tagName === "SECTION" && el.hasClass("card-section"));
+}
+
+function getCards(list) {
+  return Array.from(list.querySelectorAll("li.card"));
+}
+
 test("progress ticks patch in place and keep card, img, and cancel button references", async () => {
   const { list, counts, resetCounts, emitState } = await mountPopup();
 
   emitState({ downloads: [makeDownload("d1", { percent: 12.4, speed: 1_500_000 })] });
-  assert.equal(list.children.length, 2);
-  assert.equal(list.children[0].querySelector(".section-title").textContent, "Active downloads");
+  assert.equal(getSections(list).length, 1);
+  assert.equal(getSections(list)[0].querySelector(".section-title").textContent, "Active downloads");
 
-  const cardBefore = list.children[1];
+  const cardBefore = getCards(list)[0];
   const imgBefore = cardBefore.querySelector("img");
   const cancelBefore = cardBefore.querySelector("button.danger");
   const bar = cardBefore.querySelector(".bar");
@@ -404,7 +416,7 @@ test("progress ticks patch in place and keep card, img, and cancel button refere
 
   emitState({ downloads: [makeDownload("d1", { percent: 47.9, speed: 3_200_000 })] });
 
-  assert.equal(list.children[1], cardBefore);
+  assert.equal(getCards(list)[0], cardBefore);
   assert.equal(cardBefore.querySelector("img"), imgBefore);
   assert.equal(cardBefore.querySelector("button.danger"), cancelBefore);
   assert.equal(bar.getAttribute("aria-valuenow"), "47");
@@ -429,7 +441,8 @@ test("steady-state progress ticks across 3 downloads and 10 items trigger zero D
   const items = Array.from({ length: 10 }, (_, i) => makeItem(`v${i}`));
 
   emitState({ downloads, items });
-  assert.equal(list.children.length, 15);
+  assert.equal(getSections(list).length, 2);
+  assert.equal(getCards(list).length, 13);
 
   resetCounts();
 
@@ -456,8 +469,7 @@ test("multi-download ticks skip redundant DOM writes on unchanged downloads and 
   const d2 = makeDownload("d2", { percent: 50, speed: 4_000_000 });
   emitState({ downloads: [d1, d2] });
 
-  const card1 = list.children[1];
-  const card2 = list.children[2];
+  const [card1, card2] = getCards(list);
   const bar2 = card2.querySelector(".bar");
   const fill2 = card2.querySelector(".fill");
   const pct2 = card2.querySelector(".pct");
@@ -499,13 +511,15 @@ test("state transitions from downloading to merging, done, error, and cancelled 
 
   // 1. downloading (hides matching tab item)
   emitState({ downloads: [makeDownload("d1")], items: [tabItem] });
-  assert.equal(list.children.length, 2);
-  const downloadingCard = list.children[1];
+  assert.equal(getSections(list).length, 1);
+  assert.equal(getCards(list).length, 1);
+  const downloadingCard = getCards(list)[0];
 
   // 2. downloading -> merging
   emitState({ downloads: [makeDownload("d1", { state: "merging" })], items: [tabItem] });
-  assert.equal(list.children.length, 2);
-  const mergingCard = list.children[1];
+  assert.equal(getSections(list).length, 1);
+  assert.equal(getCards(list).length, 1);
+  const mergingCard = getCards(list)[0];
   assert.notEqual(mergingCard, downloadingCard);
   assert.equal(mergingCard.querySelector(".pct").textContent, "Merging…");
   assert.ok(mergingCard.querySelector("button.danger"));
@@ -515,9 +529,9 @@ test("state transitions from downloading to merging, done, error, and cancelled 
     downloads: [makeDownload("d1", { state: "done", path: "/tmp/video.mp4" })],
     items: [tabItem],
   });
-  assert.equal(list.children.length, 2);
-  assert.equal(list.children[0].querySelector(".section-title").textContent, "Recent downloads");
-  const doneCard = list.children[1];
+  assert.equal(getSections(list).length, 1);
+  assert.equal(getSections(list)[0].querySelector(".section-title").textContent, "Recent downloads");
+  const doneCard = getCards(list)[0];
   assert.notEqual(doneCard, mergingCard);
   const showBtn = doneCard.querySelector("button.primary");
   const dismissBtn = doneCard.querySelector("button.dismiss");
@@ -535,19 +549,20 @@ test("state transitions from downloading to merging, done, error, and cancelled 
     downloads: [makeDownload("d1", { state: "error", error: "Network failed" })],
     items: [tabItem],
   });
-  assert.equal(list.children.length, 4);
-  assert.equal(list.children[0].querySelector(".section-title").textContent, "On this tab");
-  assert.equal(list.children[1].querySelector("button.primary").textContent, "Download");
-  assert.equal(list.children[2].querySelector(".section-title").textContent, "Recent downloads");
-  const errorCard = list.children[3];
+  assert.equal(getSections(list).length, 2);
+  assert.equal(getSections(list)[0].querySelector(".section-title").textContent, "On this tab");
+  assert.equal(getSections(list)[1].querySelector(".section-title").textContent, "Recent downloads");
+  const [tabCard, errorCard] = getCards(list);
+  assert.equal(tabCard.querySelector("button.primary").textContent, "Download");
   assert.equal(errorCard.querySelector(".error").textContent, "Network failed");
   assert.equal(errorCard.querySelector("button.secondary").textContent, "Retry");
   assert.ok(errorCard.querySelector("button.dismiss"));
 
   // 5. cancelled (removed from downloads) leaves only the tab item
   emitState({ downloads: [], items: [tabItem] });
-  assert.equal(list.children.length, 2);
-  assert.equal(list.children[1].querySelector("button.primary").textContent, "Download");
+  assert.equal(getSections(list).length, 1);
+  assert.equal(getCards(list).length, 1);
+  assert.equal(getCards(list)[0].querySelector("button.primary").textContent, "Download");
 });
 
 test("new download insertion at index 0 and row reordering only move mismatched elements", async () => {
@@ -558,20 +573,19 @@ test("new download insertion at index 0 and row reordering only move mismatched 
   const itemB = makeItem("b");
 
   emitState({ downloads: [d1], items: [itemA, itemB] });
-  assert.equal(list.children.length, 5);
-  const cardD1 = list.children[1];
-  const cardA = list.children[3];
-  const cardB = list.children[4];
+  assert.equal(getSections(list).length, 2);
+  assert.equal(getCards(list).length, 3);
+  const [cardD1, cardA, cardB] = getCards(list);
 
   // Insert a new download d2 at index 0 of Active downloads; d1, itemA, itemB remain in order after it.
   resetCounts();
   const d2 = makeDownload("d2", { percent: 0 });
   emitState({ downloads: [d2, d1], items: [itemA, itemB] });
 
-  assert.equal(list.children.length, 6);
-  assert.equal(list.children[2], cardD1);
-  assert.equal(list.children[4], cardA);
-  assert.equal(list.children[5], cardB);
+  assert.equal(getCards(list).length, 4);
+  assert.equal(getCards(list)[1], cardD1);
+  assert.equal(getCards(list)[2], cardA);
+  assert.equal(getCards(list)[3], cardB);
   assert.equal(counts.listInsertBefore, 1);
   assert.equal(counts.listAppend, 0);
 
@@ -579,9 +593,9 @@ test("new download insertion at index 0 and row reordering only move mismatched 
   resetCounts();
   emitState({ downloads: [d1, d2], items: [itemA, itemB] });
 
-  assert.equal(list.children[1], cardD1);
-  assert.equal(list.children[4], cardA);
-  assert.equal(list.children[5], cardB);
+  assert.equal(getCards(list)[0], cardD1);
+  assert.equal(getCards(list)[2], cardA);
+  assert.equal(getCards(list)[3], cardB);
   assert.equal(counts.listInsertBefore, 1);
   assert.equal(counts.listAppend, 0);
 });
@@ -593,7 +607,7 @@ test("tab item quality menu toggles open and closed and survives download progre
   const item = makeItem("multi");
   emitState({ downloads: [d1], items: [item] });
 
-  const itemCard = list.children[3];
+  const itemCard = getCards(list)[1];
   const caret = itemCard.querySelector("button.caret");
   const menu = itemCard.querySelector(".menu");
   assert.equal(menu.hidden, true);
@@ -607,7 +621,7 @@ test("tab item quality menu toggles open and closed and survives download progre
   // Download progress tick does not rebuild item card or close the open menu
   resetCounts();
   emitState({ downloads: [{ ...d1, percent: 35, speed: 2_000_000 }], items: [item] });
-  assert.equal(list.children[3], itemCard);
+  assert.equal(getCards(list)[1], itemCard);
   assert.equal(menu.hidden, false);
   assert.equal(caret.getAttribute("aria-expanded"), "true");
   assert.equal(counts.createElement, 0);
@@ -634,11 +648,12 @@ test("downloading and merging progress bars expose ARIA role, scoped label, boun
     ],
   });
 
-  assert.equal(list.children.length, 3);
+  const cards = getCards(list);
+  assert.equal(cards.length, 2);
 
-  const downloadingBar = list.children[1].querySelector(".bar");
-  const downloadingFill = list.children[1].querySelector(".fill");
-  const downloadingPct = list.children[1].querySelector(".pct");
+  const downloadingBar = cards[0].querySelector(".bar");
+  const downloadingFill = cards[0].querySelector(".fill");
+  const downloadingPct = cards[0].querySelector(".pct");
   assert.equal(downloadingBar.getAttribute("role"), "progressbar");
   assert.equal(downloadingBar.getAttribute("aria-label"), "Download progress for Ocean Documentary");
   assert.equal(downloadingBar.getAttribute("aria-valuemin"), "0");
@@ -649,9 +664,9 @@ test("downloading and merging progress bars expose ARIA role, scoped label, boun
   assert.equal(downloadingFill.getAttribute("style"), "width: 42.8%");
   assert.equal(downloadingPct.textContent, "42%");
 
-  const mergingBar = list.children[2].querySelector(".bar");
-  const mergingFill = list.children[2].querySelector(".fill");
-  const mergingPct = list.children[2].querySelector(".pct");
+  const mergingBar = cards[1].querySelector(".bar");
+  const mergingFill = cards[1].querySelector(".fill");
+  const mergingPct = cards[1].querySelector(".pct");
   assert.equal(mergingBar.getAttribute("role"), "progressbar");
   assert.equal(mergingBar.getAttribute("aria-label"), "Merging Mountain Timelapse");
   assert.equal(mergingBar.getAttribute("aria-valuetext"), "Merging");
@@ -675,7 +690,7 @@ test("downloading progress bar clamps out-of-bounds and non-finite percentages o
   });
 
   const checkBar = (index, expectedVal, expectedStyle) => {
-    const card = list.children[index + 1];
+    const card = getCards(list)[index];
     const bar = card.querySelector(".bar");
     const fill = card.querySelector(".fill");
     const pct = card.querySelector(".pct");
@@ -733,10 +748,11 @@ test("progress bar aria-label falls back to request URL or generic label when ti
     ],
   });
 
-  assert.equal(list.children[1].querySelector(".bar").getAttribute("aria-label"), "Download progress for https://cdn.example.com/clip.m3u8");
-  assert.equal(list.children[2].querySelector(".bar").getAttribute("aria-label"), "Merging https://cdn.example.com/movie.m3u8");
-  assert.equal(list.children[3].querySelector(".bar").getAttribute("aria-label"), "Download progress");
-  assert.equal(list.children[4].querySelector(".bar").getAttribute("aria-label"), "Merging download");
+  const cards = getCards(list);
+  assert.equal(cards[0].querySelector(".bar").getAttribute("aria-label"), "Download progress for https://cdn.example.com/clip.m3u8");
+  assert.equal(cards[1].querySelector(".bar").getAttribute("aria-label"), "Merging https://cdn.example.com/movie.m3u8");
+  assert.equal(cards[2].querySelector(".bar").getAttribute("aria-label"), "Download progress");
+  assert.equal(cards[3].querySelector(".bar").getAttribute("aria-label"), "Merging download");
 });
 
 test("multi-quality re-render preserves open menu state and id, while non-menu transitions unregister it", async () => {
@@ -745,7 +761,7 @@ test("multi-quality re-render preserves open menu state and id, while non-menu t
   // Start with a multi-quality item and open its menu.
   const baseItem = makeItem("multi-1");
   emitState({ items: [baseItem] });
-  const initialCard = list.children[1];
+  const initialCard = getCards(list)[0];
   const initialCaret = initialCard.querySelector("button.caret");
   const initialMenu = initialCard.querySelector(".menu");
   const initialMenuId = initialMenu.id;
@@ -755,7 +771,7 @@ test("multi-quality re-render preserves open menu state and id, while non-menu t
 
   // Re-render the same multi-quality item with updated title -> rebuilds card but keeps menu open and same id.
   emitState({ items: [makeItem("multi-1", { title: "Updated Title" })] });
-  const rebuiltCard = list.children[1];
+  const rebuiltCard = getCards(list)[0];
   assert.notEqual(rebuiltCard, initialCard);
   const rebuiltCaret = rebuiltCard.querySelector("button.caret");
   const rebuiltMenu = rebuiltCard.querySelector(".menu");
@@ -779,38 +795,38 @@ test("multi-quality re-render preserves open menu state and id, while non-menu t
   for (const { item: nextState, expectedError, expectedLive } of nonMenuStates) {
     // Re-open on multi-quality first.
     emitState({ items: [makeItem("multi-1")] });
-    list.children[1].querySelector("button.caret").click();
-    assert.equal(list.children[1].querySelector(".menu").hidden, false);
+    getCards(list)[0].querySelector("button.caret").click();
+    assert.equal(getCards(list)[0].querySelector(".menu").hidden, false);
 
     // Transition to non-menu state.
     emitState({ items: [nextState] });
-    assert.equal(list.children[1].querySelector("button.caret"), null);
-    if (expectedError) assert.ok(list.children[1].querySelector(".error"));
+    assert.equal(getCards(list)[0].querySelector("button.caret"), null);
+    if (expectedError) assert.ok(getCards(list)[0].querySelector(".error"));
     if (expectedLive) {
-      assert.equal(list.children[1].querySelector(".error"), null);
-      assert.ok(list.children[1].querySelector(".muted"));
+      assert.equal(getCards(list)[0].querySelector(".error"), null);
+      assert.ok(getCards(list)[0].querySelector(".muted"));
     }
 
     // Return to multi-quality: menu must start closed because openKey was cleared on unregister.
     emitState({ items: [makeItem("multi-1")] });
-    const menuAfter = list.children[1].querySelector(".menu");
-    const caretAfter = list.children[1].querySelector("button.caret");
+    const menuAfter = getCards(list)[0].querySelector(".menu");
+    const caretAfter = getCards(list)[0].querySelector("button.caret");
     assert.equal(menuAfter.hidden, true);
     assert.equal(caretAfter.getAttribute("aria-expanded"), "false");
   }
 });
 
 test("restoreFocusAfterRender restores focus on rebuild, item-to-download transition, nearby card, and empty list", async () => {
-  const { doc, list, emitState } = await mountPopup();
+  const { doc, list, empty, emitState } = await mountPopup();
 
   // 1. Same-key rebuild focuses primary control of replacement card.
   emitState({ items: [makeItem("a"), makeItem("b")] });
-  const downloadBtnA = list.children[1].querySelector("button.primary");
+  const downloadBtnA = getCards(list)[0].querySelector("button.primary");
   downloadBtnA.focus();
   assert.equal(doc.activeElement, downloadBtnA);
 
   emitState({ items: [makeItem("a", { title: "Updated A" }), makeItem("b")] });
-  const rebuiltBtnA = list.children[1].querySelector("button.primary");
+  const rebuiltBtnA = getCards(list)[0].querySelector("button.primary");
   assert.notEqual(rebuiltBtnA, downloadBtnA);
   assert.equal(doc.activeElement, rebuiltBtnA);
 
@@ -819,17 +835,17 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
     downloads: [makeDownload("d-a", { itemKey: "a" })],
     items: [makeItem("a", { title: "Updated A" }), makeItem("b")],
   });
-  const cancelBtnA = list.children[1].querySelector("button.danger");
+  const cancelBtnA = getCards(list)[0].querySelector("button.danger");
   assert.equal(doc.activeElement, cancelBtnA);
 
   // 3. Removing focused card falls back to nearby card's primary control.
   emitState({ downloads: [], items: [makeItem("b")] });
-  const downloadBtnB = list.children[1].querySelector("button.primary");
+  const downloadBtnB = getCards(list)[0].querySelector("button.primary");
   assert.equal(doc.activeElement, downloadBtnB);
 
-  // 4. Removing all cards falls back to focusing the list container.
+  // 4. Removing all cards falls back to focusing the visible empty container.
   emitState({ downloads: [], items: [] });
-  assert.equal(doc.activeElement, list);
+  assert.equal(doc.activeElement, empty);
 });
 
 test("progress delta messages patch bar, fill, pct, and speed in place with zero DOM rebuilds", async () => {
@@ -843,7 +859,7 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
     items: [makeItem("v1")],
   });
 
-  const card1 = list.children[1];
+  const [card1, card2] = getCards(list);
   const img1 = card1.querySelector("img");
   const cancel1 = card1.querySelector("button.danger");
   const bar1 = card1.querySelector(".bar");
@@ -851,7 +867,6 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
   const pct1 = card1.querySelector(".pct");
   const speed1 = card1.querySelector(".speed");
 
-  const card2 = list.children[2];
   const bar2 = card2.querySelector(".bar");
   const bar2WritesBefore = bar2.writeCounts.setAttribute;
 
@@ -859,7 +874,7 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
 
   emitProgress({ downloadId: "d1", percent: 67.8, speed: 3_400_000 });
 
-  assert.equal(list.children[1], card1);
+  assert.equal(getCards(list)[0], card1);
   assert.equal(card1.querySelector("img"), img1);
   assert.equal(card1.querySelector("button.danger"), cancel1);
   assert.equal(bar1.getAttribute("aria-valuenow"), "67");
@@ -909,8 +924,9 @@ test("progress delta messages ignore pre-state ticks, unknown IDs, and non-downl
     ],
   });
 
-  const mergingPct = list.children[1].querySelector(".pct");
-  const mergingBar = list.children[1].querySelector(".bar");
+  const mergingCard = getCards(list)[0];
+  const mergingPct = mergingCard.querySelector(".pct");
+  const mergingBar = mergingCard.querySelector(".bar");
   const mergingPctWrites = mergingPct.writeCounts.textContent;
   const mergingBarWrites = mergingBar.writeCounts.setAttribute;
 
@@ -927,8 +943,8 @@ test("progress delta messages ignore pre-state ticks, unknown IDs, and non-downl
   assert.equal(counts.replaceWith, 0);
 });
 
-test("renders grouped section headers, Clear finished action, and restores focus after clearing", async () => {
-  const { doc, list, sent, emitState } = await mountPopup();
+test("renders labeled section regions with dedicated card lists, Clear finished action, and restores focus after clearing", async () => {
+  const { doc, list, empty, sent, emitState } = await mountPopup();
 
   const activeDl = makeDownload("d-active", { state: "downloading", percent: 50 });
   const tabItem = makeItem("tab-1");
@@ -937,15 +953,51 @@ test("renders grouped section headers, Clear finished action, and restores focus
 
   emitState({ downloads: [activeDl, doneDl, errDl], items: [tabItem] });
 
-  const headers = list.children.filter((el) => el.hasClass("section-header"));
-  assert.deepEqual(
-    headers.map((h) => h.querySelector(".section-title").textContent),
-    ["Active downloads", "On this tab", "Recent downloads"],
-  );
-  assert.equal(headers[0].querySelector(".section-action"), null);
-  assert.equal(headers[1].querySelector(".section-action"), null);
+  assert.equal(list.tagName, "DIV");
+  assert.equal(list.getAttribute("role"), null);
 
-  const clearBtn = headers[2].querySelector(".section-action");
+  const sections = getSections(list);
+  assert.equal(sections.length, 3);
+  assert.equal(list.children.length, 3);
+
+  const expectedSections = [
+    { id: "active", title: "Active downloads", cardCount: 1 },
+    { id: "tab", title: "On this tab", cardCount: 1 },
+    { id: "recent", title: "Recent downloads", cardCount: 2 },
+  ];
+
+  sections.forEach((sectionEl, idx) => {
+    const expected = expectedSections[idx];
+    const expectedTitleId = `section-${expected.id}-title`;
+    assert.equal(sectionEl.tagName, "SECTION");
+    assert.equal(sectionEl.getAttribute("aria-labelledby"), expectedTitleId);
+
+    const header = sectionEl.children[0];
+    assert.equal(header.tagName, "DIV");
+    assert.equal(header.hasClass("section-header"), true);
+    assert.equal(header.getAttribute("role"), null);
+
+    const heading = header.querySelector("h2.section-title");
+    assert.ok(heading);
+    assert.equal(heading.id, expectedTitleId);
+    assert.equal(heading.textContent, expected.title);
+
+    const cardList = sectionEl.children[1];
+    assert.equal(cardList.tagName, "UL");
+    assert.equal(cardList.hasClass("card-list"), true);
+    assert.equal(cardList.getAttribute("role"), "list");
+    assert.equal(cardList.children.length, expected.cardCount);
+    for (const child of cardList.children) {
+      assert.equal(child.tagName, "LI");
+      assert.equal(child.hasClass("card"), true);
+      assert.equal(child.getAttribute("role"), null);
+    }
+  });
+
+  assert.equal(sections[0].querySelector(".section-action"), null);
+  assert.equal(sections[1].querySelector(".section-action"), null);
+
+  const clearBtn = sections[2].querySelector(".section-action");
   assert.ok(clearBtn);
   assert.equal(clearBtn.textContent, "Clear finished");
 
@@ -955,13 +1007,22 @@ test("renders grouped section headers, Clear finished action, and restores focus
   assert.deepEqual(sent.at(-1), { type: "clearFinished" });
 
   emitState({ downloads: [activeDl], items: [tabItem] });
-  const remainingHeaders = list.children.filter((el) => el.hasClass("section-header"));
+  const remainingSections = getSections(list);
   assert.deepEqual(
-    remainingHeaders.map((h) => h.querySelector(".section-title").textContent),
+    remainingSections.map((s) => s.querySelector(".section-title").textContent),
     ["Active downloads", "On this tab"],
   );
-  const tabDownloadBtn = list.children[3].querySelector("button.primary");
+  const tabDownloadBtn = getCards(list)[1].querySelector("button.primary");
   assert.equal(doc.activeElement, tabDownloadBtn);
+
+  // Clearing Recent downloads when it is the only section hides #list, so focus moves to #empty.
+  emitState({ downloads: [doneDl], items: [] });
+  const onlyClearBtn = getSections(list)[0].querySelector(".section-action");
+  onlyClearBtn.focus();
+  onlyClearBtn.click();
+  emitState({ downloads: [], items: [] });
+  assert.equal(list.hidden, true);
+  assert.equal(doc.activeElement, empty);
 });
 
 test("banner handles missing, deps, and connecting statuses exclusively without showing empty state", async () => {
@@ -1105,8 +1166,7 @@ test("long card error renders Show details toggle, expands inline, persists acro
 
   emitState({ downloads: [active, failed, shortFailed] });
 
-  const failedCard = list.children[3];
-  const shortCard = list.children[4];
+  const [, failedCard, shortCard] = getCards(list);
   const toggleBtn = failedCard.querySelector("button.error-toggle");
   const errorEl = failedCard.querySelector(".error");
   const shortToggle = shortCard.querySelector("button.error-toggle");
@@ -1134,7 +1194,7 @@ test("long card error renders Show details toggle, expands inline, persists acro
       shortFailed,
     ],
   });
-  assert.equal(list.children[3], failedCard);
+  assert.equal(getCards(list)[1], failedCard);
   assert.equal(errorEl.hasClass("expanded"), true);
   assert.equal(toggleBtn.textContent, "Hide details");
   assert.equal(doc.activeElement, toggleBtn);
@@ -1147,7 +1207,7 @@ test("long card error renders Show details toggle, expands inline, persists acro
       shortFailed,
     ],
   });
-  const rebuiltFailedCard = list.children[3];
+  const rebuiltFailedCard = getCards(list)[1];
   const rebuiltToggle = rebuiltFailedCard.querySelector("button.error-toggle");
   const rebuiltError = rebuiltFailedCard.querySelector(".error");
   assert.equal(rebuiltError.hasClass("expanded"), true);
@@ -1168,9 +1228,9 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   const done2 = makeDownload("d2", { state: "done", title: "Other Video", path: "/tmp/other.mp4" });
 
   emitState({ downloads: [done1, done2] });
-  const showBtn1 = list.children[1].querySelector("button.reveal");
+  const showBtn1 = getCards(list)[0].querySelector("button.reveal");
   assert.ok(showBtn1);
-  assert.equal(list.children[1].querySelector(".reveal-error"), null);
+  assert.equal(getCards(list)[0].querySelector(".reveal-error"), null);
 
   showBtn1.focus();
   showBtn1.click();
@@ -1179,19 +1239,19 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   // Background sends reveal_error for d1
   emitMessage({ type: "reveal_error", downloadId: "d1", message: "Could not open folder: File not found" });
 
-  const err1 = list.children[1].querySelector(".reveal-error");
+  const err1 = getCards(list)[0].querySelector(".reveal-error");
   assert.ok(err1);
   assert.equal(err1.textContent, "Could not open folder: File not found");
-  assert.equal(list.children[2].querySelector(".reveal-error"), null);
+  assert.equal(getCards(list)[1].querySelector(".reveal-error"), null);
   assert.equal(liveAssertive.textContent, "Guitar Cover 2019: Could not open folder: File not found");
 
   // Focus remains on Show in folder button after card updates
-  const updatedShowBtn1 = list.children[1].querySelector("button.reveal");
+  const updatedShowBtn1 = getCards(list)[0].querySelector("button.reveal");
   assert.equal(doc.activeElement, updatedShowBtn1);
 
   // Clicking Show in folder again clears the previous error immediately and retries reveal
   updatedShowBtn1.click();
-  assert.equal(list.children[1].querySelector(".reveal-error"), null);
+  assert.equal(getCards(list)[0].querySelector(".reveal-error"), null);
   assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
 });
 
@@ -1209,7 +1269,8 @@ test("popup.html defines header h1, single main landmark containing banner/list/
   assert.equal(mainMatches.length, 1);
   const mainBody = mainMatches[0];
   assert.match(mainBody, /id="banner"/);
-  assert.match(mainBody, /id="list"/);
+  assert.match(mainBody, /<div\b[^>]*id="list"[^>]*class="sections"[^>]*>/i);
+  assert.doesNotMatch(mainBody, /<ul\b[^>]*id="list"/i);
   assert.match(mainBody, /id="empty"/);
 
   const emptySection = mainBody.match(/<section\b[^>]*id="empty"[^>]*>([\s\S]*?)<\/section>/i);
@@ -1274,7 +1335,7 @@ test("card buttons and quality menus expose contextual accessible names unique p
   });
 
   const buttonNames = [];
-  for (const cardEl of list.children.filter((el) => el.hasClass("card"))) {
+  for (const cardEl of getCards(list)) {
     const buttons = Array.from(cardEl.querySelectorAll("button")).filter((b) => b.getAttribute("role") !== "menuitem");
     for (const btn of buttons) {
       const name = resolveAccessibleName(cardEl, btn);
@@ -1296,8 +1357,9 @@ test("card buttons and quality menus expose contextual accessible names unique p
   assert.ok(buttonNames.includes("Retry Broken Clip"));
 
   // Quality menus carry contextual aria-label including the video title.
-  const menu1 = list.children[3].querySelector(".menu");
-  const menu2 = list.children[4].querySelector(".menu");
+  const cards = getCards(list);
+  const menu1 = cards[1].querySelector(".menu");
+  const menu2 = cards[2].querySelector(".menu");
   assert.equal(menu1.getAttribute("aria-label"), "Other qualities for Jazz Quartet Live");
   assert.equal(menu2.getAttribute("aria-label"), "Other qualities for Desert Timelapse");
 
@@ -1308,8 +1370,9 @@ test("card buttons and quality menus expose contextual accessible names unique p
       makeItem("item-untitled", { title: "", url: "" }),
     ],
   });
-  assert.equal(list.children[1].querySelector(".menu").getAttribute("aria-label"), "Other qualities for Jazz Quartet Encore");
-  assert.equal(list.children[2].querySelector(".menu").getAttribute("aria-label"), "Other qualities");
+  const updatedCards = getCards(list);
+  assert.equal(updatedCards[0].querySelector(".menu").getAttribute("aria-label"), "Other qualities for Jazz Quartet Encore");
+  assert.equal(updatedCards[1].querySelector(".menu").getAttribute("aria-label"), "Other qualities");
 });
 
 test("progress ticks cause zero menu DOM writes, zero menuitem queries, and zero JSON.stringify calls", async () => {
@@ -1319,7 +1382,7 @@ test("progress ticks cause zero menu DOM writes, zero menuitem queries, and zero
   const items = [makeItem("v1"), makeItem("v2"), makeItem("v3")];
   emitState({ downloads: [d1], items });
 
-  const itemCards = list.children.filter((el) => el.hasClass("card")).slice(1);
+  const itemCards = getCards(list).slice(1);
   assert.equal(itemCards.length, 3);
 
   // Open menu on the second item so both open and closed menus are covered.
@@ -1378,7 +1441,7 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
     info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] },
   });
   emitState({ items: [baseItem] });
-  const initialCard = list.children[1];
+  const initialCard = getCards(list)[0];
   assert.deepEqual(
     Array.from(initialCard.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
     ["1080p", "720p", "480p"],
@@ -1387,7 +1450,7 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   // Equal structured-cloned info does not rebuild.
   resetCounts();
   emitState({ items: [structuredClone(baseItem)] });
-  assert.equal(list.children[1], initialCard);
+  assert.equal(getCards(list)[0], initialCard);
   assert.equal(counts.createElement, 0);
   assert.equal(counts.replaceWith, 0);
 
@@ -1397,7 +1460,7 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
       info: { duration: 95, live: false, drm: false, heights: [1080, 720, 360] },
     })],
   });
-  const rebuiltCard1 = list.children[1];
+  const rebuiltCard1 = getCards(list)[0];
   assert.notEqual(rebuiltCard1, initialCard);
   assert.deepEqual(
     Array.from(rebuiltCard1.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
@@ -1410,7 +1473,7 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
       info: { duration: 95, live: false, drm: false, heights: [1080] },
     })],
   });
-  const rebuiltCard2 = list.children[1];
+  const rebuiltCard2 = getCards(list)[0];
   assert.notEqual(rebuiltCard2, rebuiltCard1);
   assert.equal(rebuiltCard2.querySelector("button.caret"), null);
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
@@ -1433,9 +1496,9 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
   };
 
   function getControls() {
-    const cards = list.children.filter((el) => el.hasClass("card"));
+    const cards = getCards(list);
     const [activeCard, mergingCard, readyCard, failedItemCard, doneCard, errDlCard] = cards;
-    const recentHeader = list.children.filter((el) => el.hasClass("section-header"))[2];
+    const recentHeader = getSections(list)[2].querySelector(".section-header");
     return {
       cancelActive: activeCard.querySelector("button.danger"),
       cancelMerging: mergingCard.querySelector("button.danger"),
@@ -1541,25 +1604,25 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
 });
 
 test("helper disconnect closes open quality menu, disables Download and caret, and restores focus cleanly", async () => {
-  const { doc, list, emitState } = await mountPopup();
+  const { doc, list, copyCommand, emitState } = await mountPopup();
   const item = makeItem("multi-1");
 
   // 1. Only a tab item is present: open quality menu and focus a menuitem.
   emitState({ helper: { status: "ok" }, items: [item] });
-  const caret = list.children[1].querySelector("button.caret");
-  const menu = list.children[1].querySelector(".menu");
+  const caret = getCards(list)[0].querySelector("button.caret");
+  const menu = getCards(list)[0].querySelector(".menu");
   caret.click();
   assert.equal(menu.hidden, false);
   const firstMenuItem = menu.querySelectorAll('[role="menuitem"]')[0];
   firstMenuItem.focus();
   assert.equal(doc.activeElement, firstMenuItem);
 
-  // Helper disconnects -> menu closes, Download and caret disable, focus falls back to #list.
+  // Helper disconnects -> menu closes, Download and caret disable, focus falls back to the first visible banner control.
   emitState({
     helper: { status: "missing", message: "Helper disconnected.", fix: "./install.sh" },
     items: [item],
   });
-  const disabledCard = list.children[1];
+  const disabledCard = getCards(list)[0];
   const disabledDownload = disabledCard.querySelector("button.primary");
   const disabledCaret = disabledCard.querySelector("button.caret");
   const closedMenu = disabledCard.querySelector(".menu");
@@ -1567,7 +1630,7 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
   assert.equal(disabledCaret.getAttribute("disabled"), "");
   assert.equal(closedMenu.hidden, true);
   assert.equal(disabledCaret.getAttribute("aria-expanded"), "false");
-  assert.equal(doc.activeElement, list);
+  assert.equal(doc.activeElement, copyCommand);
 
   // Clicking disabled caret does not re-open menu.
   disabledCaret.click();
@@ -1576,9 +1639,9 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
   // 2. When another card has an enabled local button (e.g. Dismiss), focus moves to that valid control.
   const doneDl = makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" });
   emitState({ helper: { status: "ok" }, items: [item], downloads: [doneDl] });
-  const caret2 = list.children[1].querySelector("button.caret");
+  const caret2 = getCards(list)[0].querySelector("button.caret");
   caret2.click();
-  const menuItem2 = list.children[1].querySelectorAll('[role="menuitem"]')[0];
+  const menuItem2 = getCards(list)[0].querySelectorAll('[role="menuitem"]')[0];
   menuItem2.focus();
 
   emitState({
@@ -1586,8 +1649,8 @@ test("helper disconnect closes open quality menu, disables Download and caret, a
     items: [item],
     downloads: [doneDl],
   });
-  assert.equal(list.children[1].querySelector(".menu").hidden, true);
-  const dismissBtn = list.children[3].querySelector("button.dismiss");
+  assert.equal(getCards(list)[0].querySelector(".menu").hidden, true);
+  const dismissBtn = getCards(list)[1].querySelector("button.dismiss");
   assert.equal(doc.activeElement, dismissBtn);
 });
 
@@ -1597,7 +1660,7 @@ test("downloading to merging keeps focus on Cancel button and updates #live-poli
   emitState({
     downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "downloading", percent: 85 })],
   });
-  const downloadingCard = list.children[1];
+  const downloadingCard = getCards(list)[0];
   const cancelBefore = downloadingCard.querySelector("button.danger");
   assert.ok(cancelBefore?.id);
   cancelBefore.focus();
@@ -1606,7 +1669,7 @@ test("downloading to merging keeps focus on Cancel button and updates #live-poli
   emitState({
     downloads: [makeDownload("dl-merge", { title: "Ocean Documentary", state: "merging", percent: 100 })],
   });
-  const mergingCard = list.children[1];
+  const mergingCard = getCards(list)[0];
   assert.notEqual(mergingCard, downloadingCard);
   const cancelAfter = mergingCard.querySelector("button.danger");
   assert.ok(cancelAfter);
@@ -1614,6 +1677,126 @@ test("downloading to merging keeps focus on Cancel button and updates #live-poli
   assert.equal(cancelAfter.id, cancelBefore.id);
   assert.equal(doc.activeElement, cancelAfter);
   assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
+});
+
+test("downloading to merging transition retains focus on Cancel button and fires live announcements", async () => {
+  const { doc, list, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("d1", { title: "Ocean Documentary", state: "downloading", percent: 80 })],
+  });
+  const cancelBefore = getCards(list)[0].querySelector("button.danger");
+  cancelBefore.focus();
+  assert.equal(doc.activeElement, cancelBefore);
+
+  // NodeList mock ensures restoreFocusAfterRender does not call Array.prototype.find on querySelectorAll().
+  emitState({
+    downloads: [makeDownload("d1", { title: "Ocean Documentary", state: "merging" })],
+  });
+  const cancelAfter = getCards(list)[0].querySelector("button.danger");
+  assert.notEqual(cancelAfter, cancelBefore);
+  assert.equal(doc.activeElement, cancelAfter);
+
+  // Subsequent completion still diffs against updated prevState and announces politely.
+  emitState({
+    downloads: [makeDownload("d1", { title: "Ocean Documentary", state: "done", path: "/tmp/ocean.mp4" })],
+  });
+  const showBtn = getCards(list)[0].querySelector("button.reveal");
+  assert.equal(doc.activeElement, showBtn);
+  assert.match(livePolite.textContent, /Ocean Documentary/);
+});
+
+test("clearFinished moving list to empty state focuses #empty instead of hidden #list", async () => {
+  const { doc, list, empty, sent, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [makeDownload("d-done", { state: "done", path: "/tmp/done.mp4" })],
+  });
+  assert.equal(empty.getAttribute("tabindex"), "-1");
+  const clearBtn = list.children[0].querySelector(".section-action");
+  assert.ok(clearBtn);
+  clearBtn.focus();
+  clearBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "clearFinished" });
+
+  emitState({ downloads: [], items: [] });
+  assert.equal(list.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(doc.activeElement, empty);
+});
+
+test("banner focus stays on visible button, moves to #banner during connecting, and relocates when banner hides", async () => {
+  const { doc, list, empty, banner, reconnect, copyCommand, emitState } = await mountPopup();
+  assert.equal(banner.getAttribute("tabindex"), "-1");
+
+  // 1. Focus on #reconnect stays on #reconnect when banner remains visible with actions.
+  emitState({
+    helper: { status: "missing", message: "Helper missing", fix: "./install.sh" },
+  });
+  reconnect.focus();
+  assert.equal(doc.activeElement, reconnect);
+
+  emitState({
+    helper: { status: "deps", message: "Missing: yt-dlp", fix: "sudo dnf install yt-dlp" },
+  });
+  assert.equal(doc.activeElement, reconnect);
+
+  // 2. Transition to connecting hides .banner-actions -> focus moves to #banner.
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+  });
+  assert.equal(banner.hidden, false);
+  assert.equal(doc.activeElement, banner);
+
+  // 3. Banner hides with cards present -> focus moves to first focusable card button.
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [makeItem("v1")],
+  });
+  assert.equal(banner.hidden, true);
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.primary"));
+
+  // 4. Banner hides with no cards -> focus moves from banner button to #empty.
+  emitState({
+    helper: { status: "missing", message: "Helper missing", fix: "./install.sh" },
+    items: [],
+  });
+  copyCommand.focus();
+  assert.equal(doc.activeElement, copyCommand);
+
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [],
+  });
+  assert.equal(banner.hidden, true);
+  assert.equal(list.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(doc.activeElement, empty);
+});
+
+test("non-empty list with only non-focusable cards falls back to visible #list and background updates do not steal external focus", async () => {
+  const { doc, list, empty, emitState } = await mountPopup();
+
+  // Focus a card button, then replace list with a single DRM card (list stays visible, no buttons).
+  emitState({ items: [makeItem("ready-1")] });
+  const downloadBtn = getCards(list)[0].querySelector("button.primary");
+  downloadBtn.focus();
+  assert.equal(doc.activeElement, downloadBtn);
+
+  emitState({
+    items: [makeItem("drm-1", { info: { duration: 95, live: false, drm: true, heights: [1080] } })],
+  });
+  assert.equal(list.hidden, false);
+  assert.equal(empty.hidden, true);
+  assert.equal(doc.activeElement, list);
+
+  // External focus outside #list and #banner is preserved across background state updates.
+  const externalNode = doc.createElement("button");
+  externalNode.focus();
+  assert.equal(doc.activeElement, externalNode);
+
+  emitState({ items: [makeItem("ready-2")] });
+  assert.equal(doc.activeElement, externalNode);
 });
 
 test("download cards render inline resolution tags beside source tags across all states and rebuild when height changes", async () => {
@@ -1631,7 +1814,7 @@ test("download cards render inline resolution tags beside source tags across all
     items: [tabItem],
   });
 
-  const cards = list.children.filter((el) => el.hasClass("card"));
+  const cards = getCards(list);
   assert.equal(cards.length, 5);
 
   const checkDownloadTags = (cardEl, expectedSource, expectedQuality) => {
@@ -1656,7 +1839,7 @@ test("download cards render inline resolution tags beside source tags across all
     downloads: [{ ...dlActive, height: 480 }, dlMerging, dlDone, dlLegacyError],
     items: [tabItem],
   });
-  const activeCardAfter = list.children.filter((el) => el.hasClass("card"))[0];
+  const activeCardAfter = getCards(list)[0];
   assert.notEqual(activeCardAfter, activeCardBefore);
   checkDownloadTags(activeCardAfter, "YouTube", "480p");
 });
@@ -1668,8 +1851,7 @@ test("completed cards render Saved beside Show in folder, swap to reveal_error, 
 
   emitState({ downloads: [doneDl, errDl] });
 
-  const doneCard = list.children[1];
-  const errCard = list.children[2];
+  const [doneCard, errCard] = getCards(list);
 
   const savedEl = doneCard.querySelector(".status-saved");
   assert.ok(savedEl);
@@ -1686,18 +1868,18 @@ test("completed cards render Saved beside Show in folder, swap to reveal_error, 
 
   // reveal_error replaces Saved until Show in folder is clicked again
   emitMessage({ type: "reveal_error", downloadId: "d-done", message: "File not found" });
-  const updatedDoneCard = list.children[1];
+  const updatedDoneCard = getCards(list)[0];
   assert.equal(updatedDoneCard.querySelector(".status-saved"), null);
   assert.equal(updatedDoneCard.querySelector(".reveal-error").textContent, "File not found");
 
   updatedDoneCard.querySelector("button.reveal").click();
-  const restoredDoneCard = list.children[1];
+  const restoredDoneCard = getCards(list)[0];
   assert.equal(restoredDoneCard.querySelector(".reveal-error"), null);
   assert.equal(restoredDoneCard.querySelector(".status-saved").textContent, "Saved");
 });
 
-test("cancelling download renders disabled Cancelling… danger button, moves focus cleanly, and announces cancellation", async () => {
-  const { doc, list, livePolite, emitState, emitMessage } = await mountPopup();
+test("cancelling download renders inert Cancelling… danger button, keeps focus on it, and announces cancellation", async () => {
+  const { doc, list, sent, livePolite, emitState, emitMessage } = await mountPopup();
   const activeDl = makeDownload("d1", {
     state: "downloading",
     title: "Keynote Stream",
@@ -1708,7 +1890,7 @@ test("cancelling download renders disabled Cancelling… danger button, moves fo
 
   emitState({ downloads: [activeDl], items: [item] });
 
-  const activeCard = list.children[1];
+  const activeCard = getCards(list)[0];
   const cancelBtn = activeCard.querySelector("button.danger");
   assert.ok(cancelBtn);
   assert.equal(cancelBtn.textContent, "Cancel");
@@ -1722,18 +1904,22 @@ test("cancelling download renders disabled Cancelling… danger button, moves fo
     items: [item],
   });
 
-  const cancellingCard = list.children[1];
+  const cancellingCard = getCards(list)[0];
   const cancellingBtn = cancellingCard.querySelector("button.danger");
   assert.ok(cancellingBtn);
   assert.equal(cancellingBtn.textContent, "Cancelling…");
-  assert.equal(cancellingBtn.getAttribute("disabled"), "");
+  assert.equal(cancellingBtn.getAttribute("disabled"), null);
+  assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
   assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
   assert.equal(cancellingCard.querySelector(".speed").textContent, "3.2 MB/s");
   assert.equal(livePolite.textContent, "Keynote Stream: Cancelling…");
 
-  // Focus moved off the now-disabled Cancelling… button to the nearest enabled card control
-  const nextCardDownloadBtn = list.children[3].querySelector("button.primary");
-  assert.equal(doc.activeElement, nextCardDownloadBtn);
+  // Focus stays on the inert Cancelling… button instead of jumping to another card's control,
+  // and activating it again sends nothing.
+  assert.equal(doc.activeElement, cancellingBtn);
+  const sentBefore = sent.length;
+  cancellingBtn.click();
+  assert.equal(sent.length, sentBefore);
 
   // Late progress delta message does not mutate a cancelling card
   emitMessage({ type: "progress", downloadId: "d1", percent: 90, speed: 9_000_000 });
@@ -1751,7 +1937,7 @@ test("cancel_error renders inline on active card, announces assertively, and cle
 
   emitState({ downloads: [dl1, dl2] });
 
-  const cancelBtn1 = list.children[1].querySelector("button.danger");
+  const cancelBtn1 = getCards(list)[0].querySelector("button.danger");
   cancelBtn1.focus();
   cancelBtn1.click();
   assert.deepEqual(sent.at(-1), { type: "cancel", downloadId: "d1" });
@@ -1759,25 +1945,50 @@ test("cancel_error renders inline on active card, announces assertively, and cle
   // Background sends cancel_error after reverting d1
   emitMessage({ type: "cancel_error", downloadId: "d1", message: "Helper disconnected" });
 
-  const err1 = list.children[1].querySelector(".cancel-error");
+  const err1 = getCards(list)[0].querySelector(".cancel-error");
   assert.ok(err1);
   assert.equal(err1.textContent, "Helper disconnected");
-  assert.equal(list.children[2].querySelector(".cancel-error"), null);
+  assert.equal(getCards(list)[1].querySelector(".cancel-error"), null);
   assert.equal(liveAssertive.textContent, "Live Concert: Helper disconnected");
 
   // Focus stays on the Cancel button after card re-renders with inline error
-  const updatedCancelBtn1 = list.children[1].querySelector("button.danger");
+  const updatedCancelBtn1 = getCards(list)[0].querySelector("button.danger");
   assert.equal(doc.activeElement, updatedCancelBtn1);
 
   // Clicking Cancel again clears the inline error immediately and retries cancel
   updatedCancelBtn1.click();
-  assert.equal(list.children[1].querySelector(".cancel-error"), null);
+  assert.equal(getCards(list)[0].querySelector(".cancel-error"), null);
   assert.deepEqual(sent.at(-1), { type: "cancel", downloadId: "d1" });
 
   // Also verify cancel_error clears when a download reaches a terminal state
   emitMessage({ type: "cancel_error", downloadId: "d2", message: "Process busy" });
-  assert.equal(list.children[2].querySelector(".cancel-error").textContent, "Process busy");
+  assert.equal(getCards(list)[1].querySelector(".cancel-error").textContent, "Process busy");
   emitState({ downloads: [dl1, { ...dl2, state: "done", path: "/tmp/other.mp4" }] });
-  const doneCard = list.children[3];
+  const doneCard = getCards(list)[1];
   assert.equal(doneCard.querySelector(".cancel-error"), null);
+});
+
+test("moving a download from Active downloads to Recent downloads updates both section lists without leaking cards", async () => {
+  const { list, emitState } = await mountPopup();
+  const d1 = makeDownload("d1", { state: "downloading", percent: 90 });
+  const d2 = makeDownload("d2", { state: "downloading", percent: 40 });
+
+  emitState({ downloads: [d1, d2] });
+  assert.equal(getSections(list).length, 1);
+  assert.equal(getSections(list)[0].querySelector("ul.card-list").children.length, 2);
+
+  // d1 finishes and moves to Recent downloads while d2 stays in Active downloads.
+  emitState({
+    downloads: [
+      makeDownload("d1", { state: "done", path: "/tmp/d1.mp4" }),
+      d2,
+    ],
+  });
+  const sections = getSections(list);
+  assert.equal(sections.length, 2);
+  assert.equal(sections[0].querySelector(".section-title").textContent, "Active downloads");
+  assert.equal(sections[0].querySelector("ul.card-list").children.length, 1);
+  assert.equal(sections[1].querySelector(".section-title").textContent, "Recent downloads");
+  assert.equal(sections[1].querySelector("ul.card-list").children.length, 1);
+  assert.equal(getCards(list).length, 2);
 });

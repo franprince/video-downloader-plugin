@@ -163,3 +163,16 @@ test(".danger and .secondary hover styles are scoped with :not(:disabled)", () =
   const secondaryHover = extractBlock(css, /(?:^|\n)\s*\.secondary:not\(:disabled\):hover,\s*\n\s*\.error-toggle:not\(:disabled\):hover\s*\{/);
   assert.match(secondaryHover, /\bbackground\s*:/i);
 });
+
+test(".title omits base right padding while dismissible cards keep clearance", () => {
+  const titleBlock = extractBlock(css, /(?:^|\n)\s*\.title\s*\{/);
+  assert.doesNotMatch(titleBlock, /\bpadding-right\s*:/i);
+
+  const titleClearanceBlock = extractBlock(css, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
+  assert.ok(parsePx(titleClearanceBlock, "padding-right") >= 28);
+});
+
+test(".reveal-error spans full row width above Show in folder", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.reveal-error\s*\{/);
+  assert.match(block, /\bflex\s*:\s*1\s+1\s+100%\s*(?:;|$)/i);
+});

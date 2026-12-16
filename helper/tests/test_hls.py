@@ -586,5 +586,52 @@ class FetchTextTest(unittest.TestCase):
                 self.assertLess(elapsed, 0.2)
 
 
+class ValidatePublicUrlTest(unittest.TestCase):
+    def test_pinned_addrs_returns_public_addresses_without_dns_lookup(self):
+        cases = (
+            ("http://cdn.example/x.m3u8", ("93.184.216.34",)),
+            ("https://cdn.example:8443/x.m3u8", ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946")),
+        )
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            for url, addrs in cases:
+                with self.subTest(url=url, addrs=addrs):
+                    self.assertEqual(validate_public_url(url, pinned_addrs=addrs), addrs)
+
+    def test_pinned_addrs_rejects_invalid_empty_or_non_public_inputs(self):
+        cases = (
+            ("http://cdn.example/x.m3u8", ()),
+            ("http://cdn.example/x.m3u8", ["93.184.216.34"]),
+            ("http://cdn.example/x.m3u8", (123,)),
+            ("http://cdn.example/x.m3u8", (None,)),
+            ("http://cdn.example/x.m3u8", ("",)),
+            ("http://cdn.example/x.m3u8", ("not-an-ip",)),
+            ("http://cdn.example/x.m3u8", ("127.0.0.1",)),
+            ("http://cdn.example/x.m3u8", ("93.184.216.34", "10.0.0.1")),
+            ("http://cdn.example/x.m3u8", ("::1",)),
+            ("http://cdn.example/x.m3u8", ("::ffff:127.0.0.1",)),
+            ("file:///etc/passwd", ("93.184.216.34",)),
+            ("ftp://cdn.example/x.m3u8", ("93.184.216.34",)),
+            ("", ("93.184.216.34",)),
+            (None, ("93.184.216.34",)),
+        )
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            for url, addrs in cases:
+                with self.subTest(url=url, addrs=addrs), self.assertRaises(ValueError):
+                    validate_public_url(url, pinned_addrs=addrs)
+
+    def test_rejects_malformed_ports_and_missing_hostnames(self):
+        bad_urls = (
+            "http://cdn.example:abc/x.m3u8",
+            "http://cdn.example:99999/x.m3u8",
+            "http:///x.m3u8",
+            "https://",
+        )
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
+            for url in bad_urls:
+                for pinned_addrs in (None, ("93.184.216.34",)):
+                    with self.subTest(url=url, pinned_addrs=pinned_addrs), self.assertRaises(ValueError):
+                        validate_public_url(url, pinned_addrs=pinned_addrs)
+
+
 if __name__ == "__main__":
     unittest.main()

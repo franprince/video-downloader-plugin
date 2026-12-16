@@ -14,11 +14,12 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from .commands import build_download_cmd
+from .commands import build_download_cmd, validate_download_request
 from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
 from .probe import is_drm_error, short_error
+from .procgroup import escalate_kill, signal_process_group
 from .progress import ProgressTracker
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 
@@ -69,10 +70,10 @@ class DownloadManager:
                     download.kill_started = True
                     process = download.process
         if process is not None:
-            _signal_group(process, signal.SIGTERM)
+            signal_process_group(process, signal.SIGTERM)
             threading.Thread(
-                target=_escalate_kill,
-                args=(process,),
+                target=escalate_kill,
+                args=(process, _KILL_GRACE_SECONDS),
                 name=f"kill-{download_id}",
                 daemon=True,
             ).start()
@@ -89,7 +90,7 @@ class DownloadManager:
                         download.kill_started = True
                         to_signal.append(download.process)
         for process in to_signal:
-            _signal_group(process, signal.SIGTERM)
+            signal_process_group(process, signal.SIGTERM)
         deadline = time.monotonic() + _KILL_GRACE_SECONDS
         for process in processes:
             remaining = deadline - time.monotonic()
@@ -100,7 +101,7 @@ class DownloadManager:
                     pass
         for process in processes:
             if process.poll() is None:
-                _signal_group(process, signal.SIGKILL)
+                signal_process_group(process, signal.SIGKILL)
         for process in processes:
             process.wait()
 
@@ -146,6 +147,7 @@ class DownloadManager:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
         try:
             validate_public_url(download.req["url"])
+            validate_download_request(download.req)  # before a proxy is started for it
         except ValueError as e:
             log.warning("refusing to download %s: %s", download.req.get("url"), e)
             return False, str(e)
@@ -298,19 +300,3 @@ def sweep_stale_work_dirs(base: Path) -> None:
             shutil.rmtree(child, ignore_errors=True)
         else:
             child.unlink(missing_ok=True)
-
-
-def _signal_group(process: subprocess.Popen, sig: int) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        os.killpg(process.pid, sig)
-    except ProcessLookupError:
-        pass
-
-
-def _escalate_kill(process: subprocess.Popen) -> None:
-    try:
-        process.wait(timeout=_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        _signal_group(process, signal.SIGKILL)

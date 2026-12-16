@@ -22,6 +22,8 @@ const liveAnnouncer = createLiveAnnouncer({
   assertiveEl: document.getElementById("live-assertive"),
 });
 list.setAttribute("tabindex", "-1");
+empty.setAttribute("tabindex", "-1");
+banner.setAttribute("tabindex", "-1");
 
 let port;
 let tabId;
@@ -30,9 +32,11 @@ let currentFix = "";
 let copyResetTimer = null;
 const menuController = createMenuController({ doc: document });
 const rendered = new Map(); // row key -> {snapshot, element, refs, lastPercent, lastSpeed, overflowChecked}
+const renderedSections = new Map(); // section id -> {snapshot, element, refs: {header, cardList}}
 const expandedErrors = new Set(); // row keys with inline expanded error details
 const revealErrors = new Map(); // downloadId -> transient reveal failure message
 const cancelErrors = new Map(); // downloadId -> transient cancel failure message
+const failedThumbnails = new Set(); // thumbnail URLs that failed to load during this popup session
 
 function send(msg) {
   port.postMessage(msg);
@@ -80,12 +84,22 @@ export function safeThumbnailUrl(value) {
   }
 }
 
+function thumbnailImg(src) {
+  const img = el("img", { alt: "", referrerpolicy: "no-referrer" });
+  img.addEventListener("error", () => {
+    failedThumbnails.add(src);
+    img.remove();
+  }, { once: true });
+  img.setAttribute("src", src);
+  return img;
+}
+
 function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   return el("li", { className: "card" },
     el("div", { className: "thumb" },
-      safeThumb ? el("img", { src: safeThumb, alt: "", referrerpolicy: "no-referrer" }) : null,
+      safeThumb && !failedThumbnails.has(safeThumb) ? thumbnailImg(safeThumb) : null,
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null),
     el("div", { className: "body" },
       el("h3", { className: "title", title },
@@ -352,7 +366,9 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         null,
         `${idPrefix}-cancel`,
         titleId,
-        { disabled: true },
+        // aria-disabled, not disabled: a disabled button would drop keyboard focus onto a
+        // neighbouring card, where a second Enter would hit that card's Download or Cancel.
+        { "aria-disabled": "true" },
       );
       return {
         actions: [bar, speed, cancellingBtn],
@@ -586,35 +602,50 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
   };
 }
 
-function sectionHeaderView(section) {
-  const key = `section:${section.id}`;
+function sectionView(section) {
+  const titleId = `section-${section.id}-title`;
   return {
-    key,
-    itemKey: null,
-    matches: (snapshot) => snapshot?.kind === "section" && snapshot.id === section.id,
-    build: () => ({
-      snapshot: { kind: "section", id: section.id },
-      element: el("li", { className: "section-header", role: "presentation" },
-        el("h2", { className: "section-title" }, section.title),
+    id: section.id,
+    matches: (snapshot) => snapshot?.kind === "section" && snapshot.id === section.id && snapshot.title === section.title,
+    build: () => {
+      const header = el("div", { className: "section-header" },
+        el("h2", { id: titleId, className: "section-title" }, section.title),
         section.id === "recent"
           ? button("Clear finished", "section-action", () => send({ type: "clearFinished" }))
-          : null),
-      refs: {},
-    }),
+          : null);
+      const cardList = el("ul", { className: "card-list", role: "list" });
+      const element = el("section", { className: "card-section", "aria-labelledby": titleId },
+        header,
+        cardList);
+      return {
+        snapshot: { kind: "section", id: section.id, title: section.title },
+        element,
+        refs: { header, cardList },
+      };
+    },
   };
 }
 
 // --------------------------------------------------------------- focus helpers
 
-function isCardElement(node) {
-  return typeof node?.className === "string" && node.className.split(/\s+/).includes("card");
+function allCardElements() {
+  return Array.from(list.querySelectorAll("li.card"));
+}
+
+function isElementVisible(node) {
+  for (let cur = node; cur && cur !== document; cur = cur.parentNode) {
+    if (cur.hidden) return false;
+  }
+  return Boolean(node);
 }
 
 function isFocusableButton(btn) {
-  if (!btn || btn.hidden || btn.getAttribute("disabled") !== null) return false;
-  for (let node = btn.parentNode; node && node !== list; node = node.parentNode) {
-    if (node.hidden) return false;
-  }
+  return Boolean(btn && isElementVisible(btn) && btn.getAttribute("disabled") === null);
+}
+
+function focusIfVisible(node) {
+  if (!isElementVisible(node)) return false;
+  node.focus();
   return true;
 }
 
@@ -627,26 +658,47 @@ function findPrimaryControl(cardEl) {
   return candidates.find(isFocusableButton) || null;
 }
 
+function findFirstFocusableBannerControl() {
+  if (!isElementVisible(banner)) return null;
+  return Array.from(banner.querySelectorAll("button")).find(isFocusableButton) || null;
+}
+
 function captureFocusContext() {
   const active = document.activeElement;
-  if (!active || active === list || !list.contains(active)) return null;
+  if (!active) return null;
+  if (banner.contains(active)) {
+    return { region: "banner", active, activeId: active.id || null };
+  }
+  if (active === list || !list.contains(active)) return null;
   let cardIndex = 0;
-  for (const child of list.children) {
-    if (child.contains(active)) {
-      for (const [key, entry] of rendered) {
-        if (entry.element === child) {
-          return {
-            active,
-            activeId: active.id || null,
-            key,
-            index: cardIndex,
-            itemKey: key.startsWith("item:") ? key.slice(5) : null,
-          };
-        }
-      }
-      return { active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
+  for (const sectionEl of list.children) {
+    const cardList = sectionEl.querySelector("ul.card-list");
+    const cards = cardList ? cardList.children : [];
+    if (!sectionEl.contains(active)) {
+      cardIndex += cards.length;
+      continue;
     }
-    if (isCardElement(child)) cardIndex++;
+    if (cardList && cardList.contains(active)) {
+      for (const cardEl of cards) {
+        if (cardEl.contains(active)) {
+          for (const [key, entry] of rendered) {
+            if (entry.element === cardEl) {
+              return {
+                region: "list",
+                active,
+                activeId: active.id || null,
+                key,
+                index: cardIndex,
+                itemKey: key.startsWith("item:") ? key.slice(5) : null,
+              };
+            }
+          }
+          return { region: "list", active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
+        }
+        cardIndex++;
+      }
+    }
+    return { region: "list", active, activeId: active.id || null, key: null, index: cardIndex, itemKey: null };
   }
   return null;
 }
@@ -658,13 +710,40 @@ function focusCard(cardEl) {
   return true;
 }
 
+function focusFirstCard() {
+  if (!isElementVisible(list)) return false;
+  for (const cardEl of allCardElements()) {
+    if (focusCard(cardEl)) return true;
+  }
+  return false;
+}
+
 function focusRenderedKey(key) {
   return Boolean(key && focusCard(rendered.get(key)?.element));
 }
 
 function restoreFocusAfterRender(focusCtx, views) {
   if (!focusCtx) return;
-  if (list.contains(focusCtx.active) && document.activeElement === focusCtx.active) return;
+
+  if (focusCtx.region === "banner") {
+    if (
+      banner.contains(focusCtx.active) &&
+      isElementVisible(focusCtx.active) &&
+      (focusCtx.active === banner || isFocusableButton(focusCtx.active))
+    ) {
+      if (document.activeElement !== focusCtx.active) focusCtx.active.focus();
+      return;
+    }
+    if (focusIfVisible(banner)) return;
+    if (focusFirstCard()) return;
+    if (focusIfVisible(empty)) return;
+    focusIfVisible(list);
+    return;
+  }
+
+  if (list.contains(focusCtx.active) && document.activeElement === focusCtx.active && isElementVisible(focusCtx.active)) {
+    return;
+  }
 
   if (focusCtx.activeId && focusCtx.key) {
     const cardEl = rendered.get(focusCtx.key)?.element;
@@ -684,7 +763,7 @@ function restoreFocusAfterRender(focusCtx, views) {
     if (focusRenderedKey(matchingDownload?.key)) return;
   }
 
-  const cards = Array.from(list.children).filter(isCardElement);
+  const cards = allCardElements();
   for (let offset = 0; offset < cards.length; offset++) {
     const candidates = offset === 0
       ? [focusCtx.index]
@@ -695,7 +774,14 @@ function restoreFocusAfterRender(focusCtx, views) {
     }
   }
 
-  list.focus();
+  const bannerControl = findFirstFocusableBannerControl();
+  if (bannerControl) {
+    bannerControl.focus();
+    return;
+  }
+  if (focusIfVisible(banner)) return;
+  if (focusIfVisible(empty)) return;
+  focusIfVisible(list);
 }
 
 // --------------------------------------------------------------- render
@@ -763,20 +849,22 @@ function syncAllErrorOverflows() {
 }
 
 function render(state) {
-  const bannerVisible = renderBanner(state.helper);
   const focusCtx = captureFocusContext();
+  const bannerVisible = renderBanner(state.helper);
   const helperReady = state.helper?.status === "ok";
   const helperDisabledTitle = helperReady
     ? null
     : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable");
   if (!helperReady) menuController.close();
-  const views = buildSections(state.items, state.downloads).flatMap((section) => [
-    sectionHeaderView(section),
-    ...section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle })),
-  ]);
-  const keep = new Set(views.map((v) => v.key));
+  const sectionPlans = buildSections(state.items, state.downloads).map((section) => ({
+    section,
+    view: sectionView(section),
+    rowViews: section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle })),
+  }));
+  const allRowViews = sectionPlans.flatMap((plan) => plan.rowViews);
+  const keepRows = new Set(allRowViews.map((v) => v.key));
   for (const [key, { element }] of rendered) {
-    if (!keep.has(key)) {
+    if (!keepRows.has(key)) {
       if (key.startsWith("item:")) menuController.unregister(key.slice(5));
       if (key.startsWith("download:")) {
         const downloadId = key.slice(9);
@@ -788,27 +876,51 @@ function render(state) {
       rendered.delete(key);
     }
   }
-  for (let index = 0; index < views.length; index++) {
-    const view = views[index];
-    let entry = rendered.get(view.key);
-    if (!entry || !view.matches(entry.snapshot)) {
-      const built = view.build();
-      entry?.element.replaceWith(built.element);
-      entry = built;
-      rendered.set(view.key, entry);
-    } else {
-      view.patch?.(entry);
-    }
-    const currentAtIndex = list.children[index];
-    if (currentAtIndex !== entry.element) {
-      if (currentAtIndex) list.insertBefore(entry.element, currentAtIndex);
-      else list.append(entry.element);
+  const keepSections = new Set(sectionPlans.map((plan) => plan.section.id));
+  for (const [id, { element }] of renderedSections) {
+    if (!keepSections.has(id)) {
+      element.remove();
+      renderedSections.delete(id);
     }
   }
-  list.hidden = views.length === 0;
-  empty.hidden = views.length > 0 || bannerVisible;
+  for (let sectionIndex = 0; sectionIndex < sectionPlans.length; sectionIndex++) {
+    const { section, view: secView, rowViews } = sectionPlans[sectionIndex];
+    let sectionEntry = renderedSections.get(section.id);
+    if (!sectionEntry || !secView.matches(sectionEntry.snapshot)) {
+      const built = secView.build();
+      sectionEntry?.element.replaceWith(built.element);
+      sectionEntry = built;
+      renderedSections.set(section.id, sectionEntry);
+    }
+    const currentSectionAtIndex = list.children[sectionIndex];
+    if (currentSectionAtIndex !== sectionEntry.element) {
+      if (currentSectionAtIndex) list.insertBefore(sectionEntry.element, currentSectionAtIndex);
+      else list.append(sectionEntry.element);
+    }
+    const cardList = sectionEntry.refs.cardList;
+    for (let rowIndex = 0; rowIndex < rowViews.length; rowIndex++) {
+      const view = rowViews[rowIndex];
+      let entry = rendered.get(view.key);
+      if (!entry || !view.matches(entry.snapshot)) {
+        const built = view.build();
+        if (entry?.element.parentNode === cardList) entry.element.replaceWith(built.element);
+        else entry?.element.remove();
+        entry = built;
+        rendered.set(view.key, entry);
+      } else {
+        view.patch?.(entry);
+      }
+      const currentAtIndex = cardList.children[rowIndex];
+      if (currentAtIndex !== entry.element) {
+        if (currentAtIndex) cardList.insertBefore(entry.element, currentAtIndex);
+        else cardList.append(entry.element);
+      }
+    }
+  }
+  list.hidden = sectionPlans.length === 0;
+  empty.hidden = sectionPlans.length > 0 || bannerVisible;
   syncAllErrorOverflows();
-  restoreFocusAfterRender(focusCtx, views);
+  restoreFocusAfterRender(focusCtx, allRowViews);
   const announcements = diffAnnouncements(prevState, state);
   prevState = state;
   liveAnnouncer.announce(announcements);
