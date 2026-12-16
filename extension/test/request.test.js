@@ -77,6 +77,11 @@ test("isLocalOrPrivateUrl detects local, loopback, and private literals", () => 
     "http://2130706433/a.m3u8",
     "file:///etc/passwd",
     "not a url",
+    null,
+    undefined,
+    new URL("http://127.0.0.1/a.m3u8"),
+    new URL("http://localhost./a.m3u8"),
+    new URL("file:///etc/passwd"),
   ];
   for (const url of blocked) {
     assert.equal(isLocalOrPrivateUrl(url), true, `expected ${url} to be blocked`);
@@ -89,6 +94,8 @@ test("isLocalOrPrivateUrl detects local, loopback, and private literals", () => 
     "http://172.32.0.1/stream.m3u8",
     "https://[2606:2800:220:1:248:1893:25c8:1946]/stream.m3u8",
     "http://[::ffff:93.184.216.34]/stream.m3u8",
+    "http://localhost../a.m3u8",
+    new URL("https://www.youtube.com/watch?v=abc"),
   ];
   for (const url of allowed) {
     assert.equal(isLocalOrPrivateUrl(url), false, `expected ${url} to be allowed`);
@@ -98,9 +105,12 @@ test("isLocalOrPrivateUrl detects local, loopback, and private literals", () => 
 test("isSameSite enforces scheme, registrable site, and exact IP/localhost hosts", () => {
   assert.equal(isSameSite("https://www.bitfan.net/live/1", "https://cdn.bitfan.net/a.m3u8"), true);
   assert.equal(isSameSite("https://bitfan.net/live/1", "https://www.bitfan.net/a.m3u8"), true);
+  assert.equal(isSameSite("https://www.bitfan.net./live/1", "https://cdn.bitfan.net/a.m3u8"), true);
+  assert.equal(isSameSite("https://www.bitfan.net../live/1", "https://cdn.bitfan.net./a.m3u8"), true);
   assert.equal(isSameSite("https://www.foo.co.uk/watch", "https://media.foo.co.uk/v.m3u8"), true);
   assert.equal(isSameSite("http://127.0.0.1:8080/a", "http://127.0.0.1:9090/b"), true);
   assert.equal(isSameSite("http://localhost:3000/a", "http://localhost:4000/b"), true);
+  assert.equal(isSameSite("http://localhost./a", "http://localhost../b"), true);
   assert.equal(isSameSite("http://[::1]:8080/a", "http://[::1]:9090/b"), true);
 
   // Cross-site cases
@@ -112,6 +122,9 @@ test("isSameSite enforces scheme, registrable site, and exact IP/localhost hosts
   assert.equal(isSameSite("http://localhost/a", "http://sub.localhost/b"), false);
   assert.equal(isSameSite("about:blank", "https://bitfan.net/a"), false);
   assert.equal(isSameSite(null, "https://bitfan.net/a"), false);
+  assert.equal(isSameSite("https://bitfan.net/a", null), false);
+  assert.equal(isSameSite(new URL("https://www.bitfan.net/live/1"), "https://cdn.bitfan.net/a.m3u8"), false);
+  assert.equal(isSameSite("https://www.bitfan.net/live/1", new URL("https://cdn.bitfan.net/a.m3u8")), false);
 });
 
 test("cookieUrlsForRequest does not bundle pageUrl when targetUrl is cross-site", () => {

@@ -4,10 +4,11 @@
   --card-hover: #313338;
   --text: #e8e9ec;
   --muted: #9a9ca3;
-  --accent: #3d7bfd;
-  --accent-hover: #5a8ffd;
-  --danger: #e5484d;
-  --danger-hover: #f0646a;
+  --accent: #1e5cd8;
+  --accent-hover: #2a6be8;
+  --danger: #b82329;
+  --danger-hover: #d0343a;
+  --error-text: #ff8086;
   --track: #3a3c42;
   --tag: #45474e;
   --radius: 10px;
@@ -99,13 +100,13 @@ h2.title { margin: 0; font-size: inherit; font-weight: inherit; }
   letter-spacing: 0.03em;
   vertical-align: 1px;
 }
-.tag.live { background: var(--danger); }
+.tag.live { background: var(--danger); color: #fff; }
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; min-height: 28px; }
 .quality { margin-left: auto; color: var(--muted); font-weight: 600; }
 .muted { color: var(--muted); }
 .error {
-  color: var(--danger-hover);
+  color: var(--error-text);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -130,6 +131,10 @@ button {
   white-space: nowrap;
 }
 button:disabled { opacity: 0.45; cursor: default; }
+button:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
 .primary { background: var(--accent); }
 .primary:not(:disabled):hover { background: var(--accent-hover); }
 .danger { background: var(--danger); }
@@ -141,6 +146,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .quality + .split { margin-left: 0; }
 .split .primary:first-child { border-radius: 6px 0 0 6px; }
 .split .caret { border-radius: 0 6px 6px 0; padding: 5px 7px; border-left: 1px solid rgb(0 0 0 / 0.25); }
+.split button:focus-visible { position: relative; z-index: 1; }
 
 /* Quality choices wrap onto their own line inside the card, so the popup can't clip them. */
 .menu { flex-basis: 100%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
@@ -174,10 +180,20 @@ button:disabled { opacity: 0.45; cursor: default; }
   animation: slide 1.2s ease-in-out infinite;
 }
 @keyframes slide { from { left: -35%; } to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) {
+  .fill { transition: none; }
+  .bar.indeterminate .fill {
+    animation: none;
+    left: 0;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
 .pct {
   position: relative;
   display: block;
   text-align: center;
+  color: #fff;
   font-size: 11px;
   font-weight: 700;
   line-height: 20px;

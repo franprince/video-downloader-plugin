@@ -1,10 +1,18 @@
+import errno
 import http.server
 import socket
 import threading
 import unittest
+import urllib.request
 from unittest import mock
 
-from bvd.hls import fetch_text, hls_summary
+from bvd.hls import (
+    _PinnedHTTPConnection,
+    _PinnedHTTPSConnection,
+    _pinned_addrs_for,
+    fetch_text,
+    hls_summary,
+)
 from bvd.netguard import validate_public_url
 
 MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n#EXTINF:6.0,\nc.ts\n#EXTINF:4.5,\nd.ts\n"
@@ -192,6 +200,159 @@ class FetchTextTest(unittest.TestCase):
         self.assertEqual(getaddrinfo_calls, ["cdn.example"])
         self.assertEqual(connected_addrs, [("93.184.216.34", port)])
         self.assertEqual(seen_hosts, [f"cdn.example:{port}"])
+
+    def test_https_pins_validated_ip_and_wraps_with_server_hostname(self):
+        seen_hosts = []
+
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_hosts.append(self.headers.get("Host"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.end_headers()
+                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_create_connection = socket.create_connection
+        real_getaddrinfo = socket.getaddrinfo
+        connected_addrs = []
+        wrapped_hostnames = []
+
+        class FakeSSLContext:
+            post_handshake_auth = None
+
+            def set_alpn_protocols(self, protocols):
+                pass
+
+            def wrap_socket(self, sock, *, server_hostname=None):
+                wrapped_hostnames.append(server_hostname)
+                return sock
+
+        def fake_create_connection(address, *args, **kwargs):
+            connected_addrs.append(address)
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        getaddrinfo_calls = []
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "cdn.example":
+                getaddrinfo_calls.append(host)
+                ip = "93.184.216.34" if len(getaddrinfo_calls) == 1 else "127.0.0.1"
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection), \
+             mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()):
+            body = fetch_text(f"https://cdn.example:{port}/media.m3u8", {}, None)
+
+        self.assertEqual(body, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(getaddrinfo_calls, ["cdn.example"])
+        self.assertEqual(connected_addrs, [("93.184.216.34", port)])
+        self.assertEqual(wrapped_hostnames, ["cdn.example"])
+        self.assertEqual(seen_hosts, [f"cdn.example:{port}"])
+
+    def test_https_connection_audits_and_wraps_pinned_socket(self):
+        events = []
+        raw_sock = mock.Mock()
+        wrapped_sock = mock.Mock()
+
+        def record_setsockopt(level, optname, value):
+            events.append(("setsockopt", level, optname, value))
+
+        raw_sock.setsockopt.side_effect = record_setsockopt
+
+        context = mock.Mock()
+
+        def record_wrap(sock, *, server_hostname=None):
+            events.append(("wrap_socket", sock, server_hostname))
+            return wrapped_sock
+
+        context.wrap_socket.side_effect = record_wrap
+
+        def record_audit(event, *args):
+            events.append(("audit", event, args))
+
+        def record_connect(addrs, port, timeout, source_address):
+            events.append(("connect_pinned", addrs, port))
+            return raw_sock
+
+        conn = _PinnedHTTPSConnection("cdn.example", 443, context=context, pinned_addrs=("93.184.216.34",))
+        with mock.patch("bvd.hls.sys.audit", side_effect=record_audit), \
+             mock.patch("bvd.hls._connect_pinned", side_effect=record_connect):
+            conn.connect()
+
+        self.assertIs(conn.sock, wrapped_sock)
+        self.assertEqual(events, [
+            ("audit", "http.client.connect", (conn, "cdn.example", 443)),
+            ("connect_pinned", ("93.184.216.34",), 443),
+            ("setsockopt", socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+            ("wrap_socket", raw_sock, "cdn.example"),
+        ])
+
+    def test_tcp_nodelay_ignores_enoprotoopt_and_reraises_other_oserror(self):
+        for scheme, conn_cls in (("http", _PinnedHTTPConnection), ("https", _PinnedHTTPSConnection)):
+            with self.subTest(scheme=scheme, case="enoprotoopt"):
+                raw_sock = mock.Mock()
+                raw_sock.setsockopt.side_effect = OSError(errno.ENOPROTOOPT, "Protocol not available")
+                wrapped_sock = mock.Mock()
+                context = mock.Mock()
+                context.wrap_socket.return_value = wrapped_sock
+                kwargs = {"context": context} if scheme == "https" else {}
+                conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
+                                pinned_addrs=("93.184.216.34",), **kwargs)
+                with mock.patch("bvd.hls._connect_pinned", return_value=raw_sock):
+                    conn.connect()
+                if scheme == "https":
+                    context.wrap_socket.assert_called_once_with(raw_sock, server_hostname="cdn.example")
+                    self.assertIs(conn.sock, wrapped_sock)
+                else:
+                    self.assertIs(conn.sock, raw_sock)
+
+            with self.subTest(scheme=scheme, case="other_oserror"):
+                raw_sock = mock.Mock()
+                raw_sock.setsockopt.side_effect = OSError(errno.EINVAL, "Invalid argument")
+                context = mock.Mock()
+                kwargs = {"context": context} if scheme == "https" else {}
+                conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
+                                pinned_addrs=("93.184.216.34",), **kwargs)
+                with mock.patch("bvd.hls._connect_pinned", return_value=raw_sock):
+                    with self.assertRaises(OSError) as cm:
+                        conn.connect()
+                self.assertEqual(cm.exception.errno, errno.EINVAL)
+                if scheme == "https":
+                    context.wrap_socket.assert_not_called()
+
+    def test_pinned_addrs_for_uses_attached_addrs_or_validates_url(self):
+        req = urllib.request.Request("https://cdn.example/playlist.m3u8")
+        req._bvd_pinned_addrs = ("93.184.216.34",)
+        with mock.patch("bvd.hls.validate_public_url") as validate_mock:
+            self.assertEqual(_pinned_addrs_for(req), ("93.184.216.34",))
+        validate_mock.assert_not_called()
+
+        for case, attached in (("missing", None), ("none", None), ("empty", ())):
+            with self.subTest(case=case):
+                fallback_req = urllib.request.Request("https://cdn.example/playlist.m3u8")
+                if case != "missing":
+                    fallback_req._bvd_pinned_addrs = attached
+                with mock.patch("bvd.hls.validate_public_url", return_value=("93.184.216.34",)) as validate_mock:
+                    self.assertEqual(_pinned_addrs_for(fallback_req), ("93.184.216.34",))
+                validate_mock.assert_called_once_with("https://cdn.example/playlist.m3u8")
+
+        private_req = urllib.request.Request("https://127.0.0.1/playlist.m3u8")
+        with self.assertRaises(ValueError):
+            _pinned_addrs_for(private_req)
 
 
 if __name__ == "__main__":
