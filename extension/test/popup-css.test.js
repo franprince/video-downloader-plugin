@@ -318,8 +318,20 @@ test(".split wraps within container width to avoid horizontal overflow", () => {
   assert.match(block, /\bmax-width\s*:\s*100%\s*(?:;|$)/i);
 });
 
-test("narrow viewport media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
-  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)\s*\{/);
+test("ready-item .actions unifies right alignment for .quality and wrapped .split controls", () => {
+  const actionsQualityBlock = extractBlock(css, /\.actions:has\(\s*>\s*\.quality\s*\)\s*\{/);
+  assert.match(actionsQualityBlock, /\bjustify-content\s*:\s*flex-end\b/i);
+
+  const qualityBlock = extractBlock(css, /(?:^|\n)\s*\.quality\s*\{/);
+  assert.doesNotMatch(qualityBlock, /\bmargin-left\s*:\s*auto\b/i);
+
+  const qualitySplitBlock = extractBlock(css, /\.quality\s*\+\s*\.split\s*\{/);
+  assert.match(qualitySplitBlock, /\bmargin-left\s*:\s*0(?:px)?\s*(?:;|$)/i);
+});
+
+test("font-relative 22.5em media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
+  assert.doesNotMatch(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)/i);
+  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*22\.5em\s*\)\s*\{/);
 
   const cardBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.card\s*\{/);
   assert.match(cardBlock, /\bflex-direction\s*:\s*column\b/i);

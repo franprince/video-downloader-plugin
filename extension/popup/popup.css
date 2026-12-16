@@ -198,13 +198,14 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
 }
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; min-height: 28px; }
+.actions:has(> .quality) { justify-content: flex-end; }
 .actions .reveal { margin-left: auto; flex-shrink: 0; }
 .status-saved {
   color: var(--success-text);
   font-size: 0.75rem;
   font-weight: 600;
 }
-.quality { margin-left: auto; color: var(--muted); font-weight: 600; }
+.quality { color: var(--muted); font-weight: 600; }
 .muted { color: var(--muted); }
 .error {
   color: var(--error-text);
@@ -470,7 +471,7 @@ button:focus-visible {
   }
 }
 
-@media (max-width: 360px) {
+@media (max-width: 22.5em) {
   .card {
     flex-direction: column;
   }
