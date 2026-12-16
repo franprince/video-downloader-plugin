@@ -22,6 +22,7 @@ export function qualityLabel(height) {
 const SITE_TAGS = [
   [/^Youtube/, "YouTube"],
   [/^Vimeo/, "Vimeo"],
+  [/^bilibili/i, "Bilibili"],
 ];
 
 export function typeTag({ source, kind, extractor, url }) {

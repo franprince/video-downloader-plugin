@@ -27,7 +27,13 @@ test("typeTag", () => {
   assert.equal(typeTag({ source: "site", extractor: "Youtube" }), "YouTube");
   assert.equal(typeTag({ source: "site", extractor: "YoutubeTab" }), "YouTube");
   assert.equal(typeTag({ source: "site", extractor: "Vimeo" }), "Vimeo");
+  assert.equal(typeTag({ source: "site", extractor: "BiliBili" }), "Bilibili");
+  assert.equal(typeTag({ source: "site", extractor: "BiliBiliBangumi" }), "Bilibili");
+  assert.equal(typeTag({ source: "site", extractor: "BilibiliSpaceVideo" }), "Bilibili");
+  assert.equal(typeTag({ source: "site", extractor: "bilibili" }), "Bilibili");
   assert.equal(typeTag({ source: "site", extractor: "Dailymotion" }), "Dailymotion");
+  assert.equal(typeTag({ source: "site", extractor: "" }), "Video");
+  assert.equal(typeTag({ source: "site" }), "Video");
   assert.equal(typeTag({ source: "stream", kind: "hls", url: "https://x/a.m3u8" }), "HLS");
   assert.equal(typeTag({ source: "stream", kind: "dash", url: "https://x/a.mpd" }), "DASH");
   assert.equal(typeTag({ source: "stream", kind: "file", url: "https://x/a.webm?x=1" }), "WEBM");
