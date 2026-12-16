@@ -12,9 +12,6 @@ from unittest import mock
 from bvd import netguard, proxy as proxy_mod
 from bvd.proxy import (
     SSRFGuardProxy,
-    _connect_pinned,
-    _order_connect_candidates,
-    clear_failed_addr_cache,
     proxy_env,
     redact_proxy_credentials,
 )
@@ -43,9 +40,9 @@ def _raw_proxy_request(host: str, port: int, request_bytes: bytes) -> bytes:
 class SSRFGuardProxyTest(unittest.TestCase):
     def setUp(self):
         netguard.clear_dns_cache()
-        clear_failed_addr_cache()
+        netguard.clear_failed_addr_cache()
         self.addCleanup(netguard.clear_dns_cache)
-        self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(netguard.clear_failed_addr_cache)
         self.proxy = SSRFGuardProxy()
         self.addCleanup(self.proxy.close)
 
@@ -63,7 +60,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
 
     def test_requires_proxy_authorization_for_http_and_connect(self):
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")), \
-             mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("unexpected connect")):
+             mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("unexpected connect")):
             for req in (
                 b"GET http://example.com/video.m3u8 HTTP/1.1\r\nHost: example.com\r\n\r\n",
                 b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
@@ -93,7 +90,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             "file:///etc/passwd",
             "ftp://example.com/video.mp4",
         )
-        with mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("must not connect")):
+        with mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("must not connect")):
             for url in targets:
                 with self.subTest(url=url):
                     req = f"GET {url} HTTP/1.1\r\nHost: target\r\nProxy-Authorization: {auth}\r\n\r\n".encode("ascii")
@@ -116,7 +113,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             "[fc00::1]:443",
             "[fe80::1]:443",
         )
-        with mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("must not connect")):
+        with mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("must not connect")):
             for authority in authorities:
                 with self.subTest(authority=authority):
                     req = (
@@ -134,7 +131,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
         ]
         with mock.patch("bvd.netguard.socket.getaddrinfo", return_value=mixed), \
-             mock.patch("bvd.proxy._connect_pinned", side_effect=AssertionError("must not connect")):
+             mock.patch("bvd.netguard.connect_pinned_with_addr", side_effect=AssertionError("must not connect")):
             http_req = (
                 f"GET http://rebind.example/stream.m3u8 HTTP/1.1\r\n"
                 f"Host: rebind.example\r\n"
@@ -805,9 +802,9 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
 
     def setUp(self):
         netguard.clear_dns_cache()
-        clear_failed_addr_cache()
+        netguard.clear_failed_addr_cache()
         self.addCleanup(netguard.clear_dns_cache)
-        self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(netguard.clear_failed_addr_cache)
         self.proxy = SSRFGuardProxy()
         self.addCleanup(self.proxy.close)
         self.auth = _auth_header(self.proxy.url)
@@ -1263,16 +1260,58 @@ class NetguardDnsCacheTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 netguard.validate_public_url("http://portcheck.example:99999/a")
 
+    def test_dns_cache_sweeps_expired_evicts_lru_and_updates_in_place_at_capacity(self):
+        now = [1000.0]
+        ips = {
+            "a.example": "93.184.216.1",
+            "b.example": "93.184.216.2",
+            "c.example": "93.184.216.3",
+            "d.example": "93.184.216.4",
+        }
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ips[host], port))]
+
+        with mock.patch("bvd.netguard._DNS_CACHE_MAX_ENTRIES", 2), \
+             mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            netguard.validate_public_url("https://a.example/1")
+            now[0] = 1005.0
+            netguard.validate_public_url("https://b.example/1")
+            # Hit on a.example refreshes its LRU position ahead of b.example.
+            now[0] = 1006.0
+            self.assertEqual(netguard.validate_public_url("https://a.example/2"), ("93.184.216.1",))
+            # Inserting c.example at capacity evicts least-recently-used b.example.
+            now[0] = 1007.0
+            netguard.validate_public_url("https://c.example/1")
+            self.assertEqual(list(netguard._DNS_CACHE), ["a.example", "c.example"])
+
+            # Updating an existing key at capacity refreshes it without evicting c.example.
+            now[0] = 1008.0
+            netguard._store_dns_cache("a.example", ("93.184.216.99",), netguard._DNS_CACHE_GENERATION)
+            self.assertEqual(list(netguard._DNS_CACHE), ["c.example", "a.example"])
+
+            # Once c.example expires, inserting d.example sweeps c.example and keeps a.example.
+            now[0] = 1007.0 + netguard._DNS_CACHE_TTL
+            netguard.validate_public_url("https://d.example/1")
+            self.assertEqual(list(netguard._DNS_CACHE), ["a.example", "d.example"])
+
+    def test_store_dns_cache_skips_write_after_generation_change(self):
+        generation = netguard._DNS_CACHE_GENERATION
+        netguard.clear_dns_cache()
+        netguard._store_dns_cache("stale.example", ("93.184.216.34",), generation)
+        self.assertEqual(len(netguard._DNS_CACHE), 0)
+
 
 class ConnectPinnedRacingTest(unittest.TestCase):
     def setUp(self):
-        clear_failed_addr_cache()
-        self.addCleanup(clear_failed_addr_cache)
+        netguard.clear_failed_addr_cache()
+        self.addCleanup(netguard.clear_failed_addr_cache)
 
     def test_interleaves_ipv6_and_ipv4_and_demotes_recently_failed(self):
         addrs = ("93.184.216.34", "93.184.216.35", "2606:2800:220:1::1", "2606:2800:220:1::2")
         self.assertEqual(
-            _order_connect_candidates(addrs, 443),
+            netguard._order_connect_candidates(addrs, 443),
             ["2606:2800:220:1::1", "93.184.216.34", "2606:2800:220:1::2", "93.184.216.35"],
         )
 
@@ -1291,10 +1330,10 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 return good_sock
             raise AssertionError(f"unexpected address {address}")
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             started = time.monotonic()
-            sock = _connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
+            sock = netguard.connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
 
         self.assertIs(sock, good_sock)
@@ -1322,16 +1361,16 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 raise TimeoutError("blackhole")
             return mock.MagicMock(spec=socket.socket)
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             # First request hits dead IP first, then falls back after stagger delay.
-            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            netguard.connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
             self.assertEqual(attempts, [("198.51.100.10", 443), ("198.51.100.11", 443)])
 
             # Second request tries the healthy IP immediately without stalling on the dead IP.
             attempts.clear()
             started = time.monotonic()
-            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            netguard.connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
 
         self.assertLess(elapsed, 0.05)
@@ -1345,19 +1384,65 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 raise ConnectionRefusedError("refused")
             return good_sock
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 1.0), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=refuse_first):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 1.0), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=refuse_first):
             started = time.monotonic()
-            sock = _connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
+            sock = netguard.connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
 
         self.assertIs(sock, good_sock)
         self.assertLess(elapsed, 0.2)
 
-        with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.05), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
+        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.05), \
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
             with self.assertRaises(ConnectionRefusedError):
-                _connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
+                netguard.connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
+
+    def test_failed_addr_cache_sweeps_expired_evicts_lru_and_updates_in_place_at_capacity(self):
+        now = [2000.0]
+        with mock.patch("bvd.netguard._FAILED_ADDR_MAX_ENTRIES", 2), \
+             mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]):
+            netguard._record_connect_failure("198.51.100.1", 443)
+            now[0] = 2005.0
+            netguard._record_connect_failure("198.51.100.2", 443)
+
+            # Updating an existing key at capacity refreshes recency without evicting other entries.
+            now[0] = 2006.0
+            netguard._record_connect_failure("198.51.100.1", 443)
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.2", 443), ("198.51.100.1", 443)])
+
+            # Inserting a new key at capacity with no expired entries evicts the oldest entry.
+            now[0] = 2007.0
+            netguard._record_connect_failure("198.51.100.3", 443)
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.1", 443), ("198.51.100.3", 443)])
+
+            # Once .1 expires, inserting .4 sweeps .1 and retains unexpired .3.
+            now[0] = 2006.0 + netguard._FAILED_ADDR_TTL
+            netguard._record_connect_failure("198.51.100.4", 443)
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.3", 443), ("198.51.100.4", 443)])
+
+    def test_order_connect_candidates_expires_stale_entries_without_reordering_failed_cache(self):
+        now = [3000.0]
+        with mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]):
+            netguard._record_connect_failure("198.51.100.1", 443)
+            now[0] = 3010.0
+            netguard._record_connect_failure("198.51.100.2", 443)
+
+            # Reading an active failed entry demotes it without touching its LRU position.
+            now[0] = 3020.0
+            self.assertEqual(
+                netguard._order_connect_candidates(("198.51.100.1", "198.51.100.3"), 443),
+                ["198.51.100.3", "198.51.100.1"],
+            )
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.1", 443), ("198.51.100.2", 443)])
+
+            # Reading an expired entry treats it as healthy and deletes it from the cache.
+            now[0] = 3000.0 + netguard._FAILED_ADDR_TTL
+            self.assertEqual(
+                netguard._order_connect_candidates(("198.51.100.1", "198.51.100.2"), 443),
+                ["198.51.100.1", "198.51.100.2"],
+            )
+            self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.2", 443)])
 
 
 if __name__ == "__main__":

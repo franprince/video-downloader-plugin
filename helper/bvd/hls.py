@@ -1,6 +1,5 @@
 """Small HLS playlist reader: live or finished, total duration, DRM."""
 
-import errno
 import http.client
 import http.cookiejar
 import re
@@ -11,7 +10,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from .netguard import ConnectCancelled, connect_pinned, connect_pinned_with_addr, validate_public_url
+from .netguard import ConnectCancelled, abort_socket, connect_pinned_with_addr, validate_public_url
 
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
@@ -24,17 +23,6 @@ _KEYFORMAT = re.compile(r'KEYFORMAT="([^"]*)"')
 
 class FetchCancelled(Exception):
     """Raised when an in-flight HLS playlist fetch is cancelled."""
-
-
-def _abort_socket(sock: socket.socket) -> None:
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
 
 
 class _FetchCancelState:
@@ -62,7 +50,7 @@ class _FetchCancelState:
             else:
                 self._sock = sock
         if close_now:
-            _abort_socket(sock)
+            abort_socket(sock)
             if self.is_cancelled():
                 raise FetchCancelled("HLS fetch cancelled")
 
@@ -72,7 +60,7 @@ class _FetchCancelState:
             sock = self._sock
             self._sock = None
         if sock is not None:
-            _abort_socket(sock)
+            abort_socket(sock)
 
     def mark_closed(self) -> None:
         with self._lock:
@@ -113,41 +101,6 @@ def hls_summary(text: str) -> dict:
             "drm": drm}
 
 
-def _connect_pinned_with_addr(
-    addrs: tuple[str, ...],
-    port: int,
-    timeout,
-    source_address,
-    cancel_event: threading.Event | None = None,
-) -> tuple[socket.socket, str]:
-    return connect_pinned_with_addr(
-        addrs,
-        port,
-        timeout=timeout,
-        source_address=source_address,
-        cancel_event=cancel_event,
-    )
-
-
-def _connect_pinned(
-    addrs: tuple[str, ...],
-    port: int,
-    timeout,
-    source_address,
-    cancel_event: threading.Event | None = None,
-):
-    return connect_pinned(
-        addrs,
-        port,
-        timeout=timeout,
-        source_address=source_address,
-        cancel_event=cancel_event,
-    )
-
-
-_DEFAULT_CONNECT_PINNED = _connect_pinned
-
-
 class _PinnedConnectionMixin:
     def __init__(self, host, *args, pinned_addrs: tuple[str, ...],
                  cancel_state: _FetchCancelState | None = None, **kwargs):
@@ -161,48 +114,17 @@ class _PinnedConnectionMixin:
             self._cancel_state.check()
         sys.audit("http.client.connect", self, self.host, self.port)
         try:
-            if _connect_pinned is _DEFAULT_CONNECT_PINNED:
-                if self._cancel_state is not None:
-                    self.sock, self.connected_addr = _connect_pinned_with_addr(
-                        self._pinned_addrs,
-                        self.port,
-                        self.timeout,
-                        self.source_address,
-                        cancel_event=self._cancel_state.event,
-                    )
-                else:
-                    self.sock, self.connected_addr = _connect_pinned_with_addr(
-                        self._pinned_addrs,
-                        self.port,
-                        self.timeout,
-                        self.source_address,
-                    )
-            else:
-                if self._cancel_state is not None:
-                    self.sock = _connect_pinned(
-                        self._pinned_addrs,
-                        self.port,
-                        self.timeout,
-                        self.source_address,
-                        cancel_event=self._cancel_state.event,
-                    )
-                else:
-                    self.sock = _connect_pinned(
-                        self._pinned_addrs,
-                        self.port,
-                        self.timeout,
-                        self.source_address,
-                    )
-                self.connected_addr = self._pinned_addrs[0] if self._pinned_addrs else None
+            self.sock, self.connected_addr = connect_pinned_with_addr(
+                self._pinned_addrs,
+                self.port,
+                timeout=self.timeout,
+                source_address=self.source_address,
+                cancel_event=self._cancel_state.event if self._cancel_state is not None else None,
+            )
         except ConnectCancelled as e:
             raise FetchCancelled("HLS fetch cancelled") from e
         if self._cancel_state is not None:
             self._cancel_state.register_socket(self.sock)
-        try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError as e:
-            if e.errno != errno.ENOPROTOOPT:
-                raise
 
 
 class _PinnedHTTPConnection(_PinnedConnectionMixin, http.client.HTTPConnection):

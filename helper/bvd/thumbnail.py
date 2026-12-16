@@ -50,19 +50,30 @@ def _user_agent() -> str:
         return "Mozilla/5.0"
 
 
-_USER_AGENT = _user_agent()
+_REQUEST_HEADERS: tuple[tuple[str, str], ...] | None = None
+_REQUEST_HEADERS_LOCK = threading.Lock()
 
 
 def _request_headers() -> tuple[tuple[str, str], ...]:
     # Image CDNs (e.g. Wikimedia) refuse the default "Python-urllib" agent; use yt-dlp's browser UA.
     return (
-        ("User-Agent", _USER_AGENT),
+        ("User-Agent", _user_agent()),
         ("Accept", _ACCEPT_HEADER),
         ("Connection", "keep-alive"),
     )
 
 
-_DEFAULT_REQUEST_HEADERS = _request_headers()
+def _get_request_headers() -> tuple[tuple[str, str], ...]:
+    global _REQUEST_HEADERS
+    headers = _REQUEST_HEADERS
+    if headers is not None:
+        return headers
+    with _REQUEST_HEADERS_LOCK:
+        headers = _REQUEST_HEADERS
+        if headers is None:
+            headers = _request_headers()
+            _REQUEST_HEADERS = headers
+        return headers
 
 
 def _close_connection(conn: _PinnedConn | None) -> None:
@@ -316,7 +327,7 @@ def fetch_thumbnail(
     addrs = validate_public_url(url, pinned_addrs=pinned_addrs)
     current_url = url
     hops = 0
-    headers = _DEFAULT_REQUEST_HEADERS
+    headers = _get_request_headers()
 
     while True:
         parsed = urllib.parse.urlsplit(current_url)
