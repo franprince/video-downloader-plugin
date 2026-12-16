@@ -75,3 +75,19 @@ test("buildSections orders Active downloads, On this tab, Recent downloads and o
     { id: "recent", title: "Recent downloads", rows: [{ rowKind: "download", download: dDone }] },
   ]);
 });
+
+test("cancelling download stays in active downloads and hides its tab item", () => {
+  const dCancelling = { downloadId: "1", itemKey: "a", state: "cancelling" };
+  assert.deepEqual(buildSections([a, b], [dCancelling]), [
+    {
+      id: "active",
+      title: "Active downloads",
+      rows: [{ rowKind: "download", download: dCancelling }],
+    },
+    {
+      id: "tab",
+      title: "On this tab",
+      rows: [{ rowKind: "item", item: b }],
+    },
+  ]);
+});
