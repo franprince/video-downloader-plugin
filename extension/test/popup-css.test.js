@@ -176,3 +176,40 @@ test(".reveal-error spans full row width above Show in folder", () => {
   const block = extractBlock(css, /(?:^|\n)\s*\.reveal-error\s*\{/);
   assert.match(block, /\bflex\s*:\s*1\s+1\s+100%\s*(?:;|$)/i);
 });
+
+test("typography rules use rem units instead of hardcoded px font sizes", () => {
+  const uncommented = css.replace(/\/\*[\s\S]*?\*\//g, "");
+
+  const fontSizeDecls = uncommented.match(/\bfont-size\s*:\s*[^;{}]+/gi) ?? [];
+  assert.ok(fontSizeDecls.length > 0, "Expected font-size declarations in popup.css");
+  for (const decl of fontSizeDecls) {
+    assert.doesNotMatch(decl, /\b\d+(?:\.\d+)?px\b/i, `Unexpected px unit in ${decl}`);
+  }
+
+  const fontShorthandDecls = uncommented.match(/(?:^|[;{\s])font\s*:\s*[^;{}]+/gi) ?? [];
+  assert.ok(fontShorthandDecls.length > 0, "Expected font shorthand declarations in popup.css");
+  for (const decl of fontShorthandDecls) {
+    assert.doesNotMatch(decl, /\b\d+(?:\.\d+)?px\b/i, `Unexpected px unit in ${decl}`);
+  }
+
+  const bodyBlock = extractBlock(css, /(?:^|\n)\s*body\s*\{/);
+  assert.match(bodyBlock, /\bfont\s*:\s*0\.8125rem\//i);
+
+  const dismissBlock = extractBlock(css, /(?:^|\n)\s*\.dismiss\s*\{/);
+  assert.match(dismissBlock, /\bfont-size\s*:\s*1rem\b/i);
+});
+
+test(".bar uses flexible min-height and .pct uses unitless line-height", () => {
+  const barBlock = extractBlock(css, /(?:^|\n)\s*\.bar\s*\{/);
+  assert.doesNotMatch(barBlock, /(?:^|[;\s])height\s*:/i);
+  assert.match(barBlock, /\bmin-height\s*:\s*\d+(?:\.\d+)?rem\b/i);
+
+  const pctBlock = extractBlock(css, /(?:^|\n)\s*\.pct\s*\{/);
+  assert.doesNotMatch(pctBlock, /\bline-height\s*:\s*\d+(?:\.\d+)?px\b/i);
+  assert.match(pctBlock, /\bline-height\s*:\s*\d+(?:\.\d+)?\s*(?:;|$)/i);
+});
+
+test("button allows text wrapping at enlarged font sizes", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*button\s*\{/);
+  assert.doesNotMatch(block, /\bwhite-space\s*:\s*nowrap\b/i);
+});
