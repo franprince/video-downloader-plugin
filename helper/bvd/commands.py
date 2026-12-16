@@ -1,5 +1,6 @@
 """yt-dlp command lines for probing and downloading."""
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -22,6 +23,25 @@ PROBE_PLAYLIST_PRINT = (
     "playlist:BVD-PROBE-PLAYLIST "
     "%(.{_type,title,thumbnail,duration,extractor_key,extractor,is_live,live_status})j"
 )
+
+_JSON_DECODER = json.JSONDecoder()
+
+
+def decode_json_value(text: str) -> tuple[object, int]:
+    """Decode one JSON value from the start of text, returning (value, end_index)."""
+    return _JSON_DECODER.raw_decode(text)
+
+
+def parse_json_values(text: str) -> list:
+    """Parse whitespace-separated JSON values, e.g. '\"133\" {\"status\": ...}'."""
+    values, pos = [], 0
+    while True:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            return values
+        value, pos = _JSON_DECODER.raw_decode(text, pos)
+        values.append(value)
 
 # Highest resolution first; at equal resolution prefer H.264 + AAC.
 _SORT_TAIL = "fps,vcodec:h264,acodec:aac"

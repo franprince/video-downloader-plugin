@@ -1,20 +1,6 @@
 """Turn yt-dlp's BVD-* output lines (see commands.py) into progress events."""
 
-import json
-
-_decoder = json.JSONDecoder()
-
-
-def _json_values(text: str) -> list:
-    """Parse whitespace-separated JSON values, e.g. '"133" {"status": ...}'."""
-    values, pos = [], 0
-    while True:
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if pos >= len(text):
-            return values
-        value, pos = _decoder.raw_decode(text, pos)
-        values.append(value)
+from .commands import parse_json_values
 
 
 class ProgressTracker:
@@ -28,7 +14,7 @@ class ProgressTracker:
         line = line.strip()
         tag, _, rest = line.partition(" ")
         try:
-            values = _json_values(rest)
+            values = parse_json_values(rest)
         except ValueError:
             return None
         if tag == "BVD-PARTS" and len(values) == 2:

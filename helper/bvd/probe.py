@@ -1,7 +1,6 @@
 """Probe a URL with yt-dlp --print templates and summarize it for the popup."""
 
 import ipaddress
-import json
 import logging
 import re
 import socket
@@ -12,7 +11,7 @@ import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 
-from .commands import build_probe_cmd, validate_headers
+from .commands import build_probe_cmd, decode_json_value, parse_json_values, validate_headers
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary, probe_hls
 from .netguard import is_public_ip, validate_public_url
@@ -213,20 +212,6 @@ class _Cancelled(Exception):
 _CANCEL_POLL_SECONDS = 0.1
 _KILL_GRACE_SECONDS = 1.0
 
-_decoder = json.JSONDecoder()
-
-
-def _json_values(text: str) -> list:
-    """Parse whitespace-separated JSON values using JSONDecoder.raw_decode."""
-    values, pos = [], 0
-    while True:
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if pos >= len(text):
-            return values
-        value, pos = _decoder.raw_decode(text, pos)
-        values.append(value)
-
 
 def _parse_probe_stdout(stdout: str) -> dict | None:
     """Parse BVD-PROBE / BVD-PROBE-PLAYLIST lines from yt-dlp stdout."""
@@ -236,7 +221,7 @@ def _parse_probe_stdout(stdout: str) -> dict | None:
         line = raw_line.strip()
         if line.startswith("BVD-PROBE-PLAYLIST "):
             try:
-                values = _json_values(line[len("BVD-PROBE-PLAYLIST "):])
+                values = parse_json_values(line[len("BVD-PROBE-PLAYLIST "):])
             except ValueError:
                 continue
             if len(values) == 1 and isinstance(values[0], dict):
@@ -244,11 +229,11 @@ def _parse_probe_stdout(stdout: str) -> dict | None:
         elif line.startswith("BVD-PROBE "):
             payload = line[len("BVD-PROBE "):]
             try:
-                meta, end = _decoder.raw_decode(payload)
+                meta, end = decode_json_value(payload)
             except ValueError:
                 continue
             try:
-                values = [meta, *_json_values(payload[end:])]
+                values = [meta, *parse_json_values(payload[end:])]
             except ValueError:
                 # yt-dlp prints a bare NA for a missing field; that means no formats.
                 values = [meta]
