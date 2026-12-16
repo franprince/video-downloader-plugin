@@ -56,6 +56,8 @@ function formatProbeTransition(item) {
 function formatDownloadTransition(download) {
   const title = downloadTitle(download);
   switch (download.state) {
+    case "cancelling":
+      return { politeness: "polite", text: `${title}: Cancelling…` };
     case "merging":
       return { politeness: "polite", text: `${title}: Merging…` };
     case "done":
@@ -114,9 +116,10 @@ export function diffAnnouncements(prevState, nextState) {
     }
   }
 
-  // 3. Download transitions: merging, done, error (downloading progress ticks stay silent).
+  // 3. Download transitions: cancelling, merging, done, error, and cancelled removals (downloading progress ticks stay silent).
   const prevDownloads = new Map((prevState.downloads || []).map((d) => [d.downloadId, d]));
   const nextDownloads = nextState.downloads || [];
+  const nextDownloadIds = new Set(nextDownloads.map((d) => d.downloadId));
   for (const download of nextDownloads) {
     const prevDownload = prevDownloads.get(download.downloadId);
     const stateChanged = prevDownload?.state !== download.state;
@@ -124,6 +127,11 @@ export function diffAnnouncements(prevState, nextState) {
     if (stateChanged || errorChanged) {
       const event = formatDownloadTransition(download);
       if (event) events.push(event);
+    }
+  }
+  for (const prevDownload of prevState.downloads || []) {
+    if (prevDownload.state === "cancelling" && !nextDownloadIds.has(prevDownload.downloadId)) {
+      events.push({ politeness: "polite", text: `${downloadTitle(prevDownload)}: Download cancelled` });
     }
   }
 

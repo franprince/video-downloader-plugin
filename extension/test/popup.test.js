@@ -1479,6 +1479,40 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
 });
 
+test("mutating item.info.heights in place still triggers a card rebuild", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const item = makeItem("v1", {
+    info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] },
+  });
+  emitState({ items: [item] });
+  const initialCard = getCards(list)[0];
+  assert.deepEqual(
+    Array.from(initialCard.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "480p"],
+  );
+
+  // Mutate heights in place without replacing item or item.info references.
+  item.info.heights[2] = 360;
+  emitState({ items: [item] });
+  const rebuiltCard1 = getCards(list)[0];
+  assert.notEqual(rebuiltCard1, initialCard);
+  assert.deepEqual(
+    Array.from(rebuiltCard1.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "360p"],
+  );
+
+  // Mutate heights length in place (push a new quality).
+  item.info.heights.push(240);
+  emitState({ items: [item] });
+  const rebuiltCard2 = getCards(list)[0];
+  assert.notEqual(rebuiltCard2, rebuiltCard1);
+  assert.deepEqual(
+    Array.from(rebuiltCard2.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "360p", "240p"],
+  );
+});
+
 test("helper connecting, missing, deps, and recovery disable/re-enable helper-dependent actions while keeping local controls active", async () => {
   const { list, sent, copyCommand, reconnect, livePolite, liveAssertive, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
@@ -1876,6 +1910,96 @@ test("completed cards render Saved beside Show in folder, swap to reveal_error, 
   const restoredDoneCard = getCards(list)[0];
   assert.equal(restoredDoneCard.querySelector(".reveal-error"), null);
   assert.equal(restoredDoneCard.querySelector(".status-saved").textContent, "Saved");
+});
+
+test("cancelling download renders inert Cancelling… danger button, keeps focus on it, and announces cancellation", async () => {
+  const { doc, list, sent, livePolite, emitState, emitMessage } = await mountPopup();
+  const activeDl = makeDownload("d1", {
+    state: "downloading",
+    title: "Keynote Stream",
+    percent: 52,
+    speed: 3_200_000,
+  });
+  const item = makeItem("https://example.com/other", { title: "Second Video" });
+
+  emitState({ downloads: [activeDl], items: [item] });
+
+  const activeCard = getCards(list)[0];
+  const cancelBtn = activeCard.querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(cancelBtn.textContent, "Cancel");
+  assert.equal(cancelBtn.getAttribute("disabled"), null);
+  cancelBtn.focus();
+  assert.equal(doc.activeElement, cancelBtn);
+
+  // Transition to cancelling state
+  emitState({
+    downloads: [{ ...activeDl, state: "cancelling" }],
+    items: [item],
+  });
+
+  const cancellingCard = getCards(list)[0];
+  const cancellingBtn = cancellingCard.querySelector("button.danger");
+  assert.ok(cancellingBtn);
+  assert.equal(cancellingBtn.textContent, "Cancelling…");
+  assert.equal(cancellingBtn.getAttribute("disabled"), null);
+  assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
+  assert.equal(cancellingCard.querySelector(".speed").textContent, "3.2 MB/s");
+  assert.equal(livePolite.textContent, "Keynote Stream: Cancelling…");
+
+  // Focus stays on the inert Cancelling… button instead of jumping to another card's control,
+  // and activating it again sends nothing.
+  assert.equal(doc.activeElement, cancellingBtn);
+  const sentBefore = sent.length;
+  cancellingBtn.click();
+  assert.equal(sent.length, sentBefore);
+
+  // Late progress delta message does not mutate a cancelling card
+  emitMessage({ type: "progress", downloadId: "d1", percent: 90, speed: 9_000_000 });
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
+
+  // Removing the cancelling download announces Download cancelled politely
+  emitState({ downloads: [], items: [item] });
+  assert.equal(livePolite.textContent, "Keynote Stream: Download cancelled");
+});
+
+test("cancel_error renders inline on active card, announces assertively, and clears on retry or terminal state", async () => {
+  const { doc, list, sent, liveAssertive, emitState, emitMessage } = await mountPopup();
+  const dl1 = makeDownload("d1", { state: "downloading", title: "Live Concert", percent: 40, speed: 2_000_000 });
+  const dl2 = makeDownload("d2", { state: "merging", title: "Other Clip", percent: 100 });
+
+  emitState({ downloads: [dl1, dl2] });
+
+  const cancelBtn1 = getCards(list)[0].querySelector("button.danger");
+  cancelBtn1.focus();
+  cancelBtn1.click();
+  assert.deepEqual(sent.at(-1), { type: "cancel", downloadId: "d1" });
+
+  // Background sends cancel_error after reverting d1
+  emitMessage({ type: "cancel_error", downloadId: "d1", message: "Helper disconnected" });
+
+  const err1 = getCards(list)[0].querySelector(".cancel-error");
+  assert.ok(err1);
+  assert.equal(err1.textContent, "Helper disconnected");
+  assert.equal(getCards(list)[1].querySelector(".cancel-error"), null);
+  assert.equal(liveAssertive.textContent, "Live Concert: Helper disconnected");
+
+  // Focus stays on the Cancel button after card re-renders with inline error
+  const updatedCancelBtn1 = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, updatedCancelBtn1);
+
+  // Clicking Cancel again clears the inline error immediately and retries cancel
+  updatedCancelBtn1.click();
+  assert.equal(getCards(list)[0].querySelector(".cancel-error"), null);
+  assert.deepEqual(sent.at(-1), { type: "cancel", downloadId: "d1" });
+
+  // Also verify cancel_error clears when a download reaches a terminal state
+  emitMessage({ type: "cancel_error", downloadId: "d2", message: "Process busy" });
+  assert.equal(getCards(list)[1].querySelector(".cancel-error").textContent, "Process busy");
+  emitState({ downloads: [dl1, { ...dl2, state: "done", path: "/tmp/other.mp4" }] });
+  const doneCard = getCards(list)[1];
+  assert.equal(doneCard.querySelector(".cancel-error"), null);
 });
 
 test("moving a download from Active downloads to Recent downloads updates both section lists without leaking cards", async () => {

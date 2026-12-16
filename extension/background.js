@@ -5,7 +5,13 @@ import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { createTabThumbnailCache, readPageMeta } from "./lib/pagemeta.js";
-import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest } from "./lib/popup-state.js";
+import {
+  broadcastProgress,
+  broadcastState,
+  buildPopupState,
+  handleCancelRequest,
+  handleRevealRequest,
+} from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
@@ -271,7 +277,7 @@ function handlePopup(port, msg) {
       startDownload(msg.tabId, msg.key, msg.height);
       break;
     case "cancel":
-      helper.request("cancel", { downloadId: msg.downloadId }).catch(() => {});
+      handleCancelRequest({ downloads, helper, popups, port, msg });
       break;
     case "retry":
       retry(msg.downloadId);

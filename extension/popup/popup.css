@@ -207,6 +207,7 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
   margin-left: auto;
   flex-shrink: 0;
 }
+.cancel-error,
 .reveal-error {
   display: block;
   -webkit-line-clamp: unset;
@@ -231,7 +232,8 @@ button {
   cursor: pointer;
   white-space: nowrap;
 }
-button:disabled { opacity: 0.45; cursor: default; }
+button:disabled,
+button[aria-disabled="true"] { opacity: 0.45; cursor: default; }
 button:focus-visible {
   outline: 2px solid #ffffff;
   outline-offset: 2px;
@@ -240,6 +242,7 @@ button:focus-visible {
 .primary:not(:disabled):hover { background: var(--accent-hover); }
 .danger { background: var(--danger); }
 .danger:not(:disabled):hover { background: var(--danger-hover); }
+.danger[aria-disabled="true"]:hover { background: var(--danger); }
 .secondary,
 .error-toggle { background: var(--tag); }
 .secondary:not(:disabled):hover,
