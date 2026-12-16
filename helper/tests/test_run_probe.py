@@ -218,6 +218,71 @@ class RunProbeTest(unittest.TestCase):
         self.assertIn("non-public", reply["error"])
         self.assertFalse(self.log.exists())
 
+    def test_rejects_disallowed_headers_and_control_chars_without_spawning_ytdlp(self):
+        cases = (
+            req(headers={"X-Injected": "val\r\nX-Extra: 1"}),
+            req(referer="https://vimeo.com/page\r\nX-Ref: 1"),
+            req(headers={"Origin": "https://vimeo.com\x00"}),
+        )
+        for bad_req in cases:
+            with self.subTest(bad_req=bad_req):
+                reply = self.run_probe("probe-ok", bad_req)
+                self.assertFalse(reply["ok"])
+                self.assertFalse(reply["drm"])
+        self.assertFalse(self.log.exists())
+
+    def test_hls_details_validates_and_canonicalizes_headers(self):
+        from bvd.probe import _add_hls_details
+
+        info = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                             "url": "https://cdn.bitfan.net/720.m3u8"}]}
+        summary = {"childUrls": ["https://cdn.bitfan.net/720.m3u8"], "live": False, "duration": None, "drm": False}
+
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary,
+                info,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "headers": {"origin": "https://bitfan.net", "user-agent": "UA"},
+                    "referer": "https://www.bitfan.net/live/1",
+                },
+                None,
+            )
+        self.assertEqual(
+            fetch.call_args.args[1],
+            {"Origin": "https://bitfan.net", "User-Agent": "UA", "Referer": "https://www.bitfan.net/live/1"},
+        )
+
+        with mock.patch("bvd.probe.fetch_text") as fetch:
+            _add_hls_details(
+                summary,
+                info,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "headers": {"X-Injected": "1"},
+                    "referer": "https://www.bitfan.net/live/1",
+                },
+                None,
+            )
+        fetch.assert_not_called()
+
+        with mock.patch("bvd.probe.fetch_text") as fetch:
+            _add_hls_details(
+                summary,
+                info,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "headers": {},
+                    "referer": "https://www.bitfan.net/live/1\r\nX-Ref: 1",
+                },
+                None,
+            )
+        fetch.assert_not_called()
+
     def test_hls_details_skips_non_public_format_url(self):
         with mock.patch("bvd.probe.fetch_text") as fetch, \
              mock.patch("bvd.netguard.socket.getaddrinfo",

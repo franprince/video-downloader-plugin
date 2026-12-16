@@ -144,10 +144,10 @@ class DownloadManager:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
         try:
             validate_public_url(download.req["url"])
+            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
         except ValueError as e:
             log.warning("refusing to download %s: %s", download.req.get("url"), e)
             return False, str(e)
-        cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
         tracker = ProgressTracker()
         other_lines: deque[str] = deque(maxlen=50)
         done_path = None

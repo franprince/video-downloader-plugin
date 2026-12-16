@@ -217,6 +217,26 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertIn("non-public", err["message"])
         self.assertFalse(self.log.exists())
 
+    def test_rejects_invalid_headers_referer_and_height_without_spawning_ytdlp(self):
+        os.environ["FAKE_YTDLP_MODE"] = "dl-ok"
+        cases = (
+            ("d-bad-hdr", {"headers": {"X-Injected": "val\r\nX-Extra: 1"}}),
+            ("d-bad-ref", {"referer": "https://vimeo.com/page\r\nX-Ref: 1"}),
+            ("d-bad-height-str", {"height": "1080,ext:webm"}),
+            ("d-bad-height-bool", {"height": True}),
+            ("d-bad-height-zero", {"height": 0}),
+        )
+        for download_id, overrides in cases:
+            with self.subTest(download_id=download_id):
+                req = {"downloadId": download_id, "url": "https://vimeo.com/1", "kind": "stream",
+                       "streamKind": None, "extractor": None, "referer": None, "headers": {},
+                       "cookies": [], "useCookies": False, "title": "Bad", "height": None, **overrides}
+                self.manager.start(req)
+                err = wait_for(self.events, "error")[-1]
+                self.assertEqual(err["downloadId"], download_id)
+                self.assertNotIn("Helper error", err["message"])
+        self.assertFalse(self.log.exists())
+
     def test_rejects_done_path_outside_temp_dir(self):
         canary = Path(self._tmp.name) / "canary.txt"
         canary.write_text("keep-me")
