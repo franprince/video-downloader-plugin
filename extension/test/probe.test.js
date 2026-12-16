@@ -95,6 +95,39 @@ test("onStreamFound ignores local or private stream URLs", async () => {
   assert.equal(probeCalls.length, 0);
 });
 
+test("onStreamFound skips duplicate URL check only when urlValidated is true", async () => {
+  const { tabs, controller, probeCalls } = makeHarness({ tabUrl: OTHER_PAGE, tabTitle: "Live" });
+
+  const OriginalURL = globalThis.URL;
+  let parses = 0;
+  globalThis.URL = new Proxy(OriginalURL, {
+    construct(target, args, newTarget) {
+      parses++;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  try {
+    await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {}, { urlValidated: true });
+    assert.equal(parses, 0);
+    assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+
+    await controller.onStreamFound(
+      1,
+      { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null },
+      {},
+      { urlValidated: false },
+    );
+    assert.equal(parses, 1);
+    assert.equal(tabs.allItems().length, 1);
+
+    await controller.onStreamFound(1, { kind: "hls", url: "http://localhost/live.m3u8", size: null }, {});
+    assert.equal(parses, 2);
+    assert.equal(tabs.allItems().length, 1);
+  } finally {
+    globalThis.URL = OriginalURL;
+  }
+});
+
 test("reprobeAll skips hidden streams on site-matched tabs and reprobes only visible non-ready items", async () => {
   const { tabs, controller, probeCalls } = makeHarness();
   tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });

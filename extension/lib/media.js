@@ -24,12 +24,12 @@ function fileSize(statusCode, responseHeaders) {
   return length && /^\d+$/.test(length) ? Number(length) : null;
 }
 
-export function classifyRequest({ url, method, statusCode, requestHeaders, responseHeaders }) {
+export function classifyRequest({ url, parsedUrl, method, statusCode, requestHeaders, responseHeaders }) {
   if (method !== "GET" || (statusCode !== 200 && statusCode !== 206)) return null;
 
   let path;
   try {
-    path = new URL(url).pathname.toLowerCase();
+    path = (parsedUrl || new URL(url)).pathname.toLowerCase();
   } catch {
     return null;
   }

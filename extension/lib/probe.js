@@ -65,8 +65,8 @@ export function createProbeController({
     scheduler.cancelTab(tabId);
   }
 
-  async function onStreamFound(tabId, media, headers) {
-    if (isLocalOrPrivateUrl(media.url)) return;
+  async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
+    if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
     const tab = await getTab(tabId).catch(() => null);
     if (!tab) return;
     const item = tabs.addStream(tabId, {

@@ -6,6 +6,7 @@ import {
   filterCookiesForRequest,
   isLocalOrPrivateUrl,
   isSameSite,
+  parseHttpUrl,
   pickReplayHeaders,
   wireCookies,
 } from "../lib/request.js";
@@ -200,4 +201,34 @@ test("wireCookies applies SameSite filtering when request context is provided", 
     }),
     [{ name: "session", value: "canary", domain: "127.0.0.1", path: "/", secure: false, httpOnly: true, hostOnly: true }],
   );
+});
+
+test("parseHttpUrl and isLocalOrPrivateUrl reuse URL instances without extra parses", () => {
+  const publicUrl = new URL("https://cdn.example.com/live/master.m3u8");
+  const localUrl = new URL("http://127.0.0.1/a.m3u8");
+  const fileUrl = new URL("file:///etc/passwd");
+
+  const OriginalURL = globalThis.URL;
+  let parses = 0;
+  globalThis.URL = new Proxy(OriginalURL, {
+    construct(target, args, newTarget) {
+      parses++;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  try {
+    assert.equal(parseHttpUrl(publicUrl, { requireString: false }), publicUrl);
+    assert.equal(parseHttpUrl(fileUrl, { requireString: false }), null);
+    assert.equal(parseHttpUrl(publicUrl), null);
+    assert.equal(isLocalOrPrivateUrl(publicUrl), false);
+    assert.equal(isLocalOrPrivateUrl(localUrl), true);
+    assert.equal(isLocalOrPrivateUrl(fileUrl), true);
+    assert.equal(parses, 0);
+
+    const parsed = parseHttpUrl("https://cdn.example.com/live/master.m3u8");
+    assert.ok(parsed instanceof OriginalURL);
+    assert.equal(parses, 1);
+  } finally {
+    globalThis.URL = OriginalURL;
+  }
 });
