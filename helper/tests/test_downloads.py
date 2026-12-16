@@ -169,6 +169,9 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertIn(signal.SIGKILL, signals_sent)
 
     def test_cancel_all_terminates_downloads_in_parallel(self):
+        # Each fake download takes 1.5 s to exit on SIGTERM: serial would take >= 3 s.
+        # setUp's patch.dict on os.environ restores this in tearDown, like FAKE_YTDLP_MODE in start().
+        os.environ["FAKE_YTDLP_SIGTERM_DELAY"] = "1.5"
         self.start("dl-slow-sigterm", "d1")
         self.start("dl-slow-sigterm", "d2")
         seen_progress = set()
@@ -182,9 +185,8 @@ class DownloadManagerTest(unittest.TestCase):
         t0 = time.monotonic()
         self.manager.cancel_all()
         elapsed = time.monotonic() - t0
-        self.assertGreaterEqual(elapsed, 0.4)
-        # Two ~0.5 s shutdowns: serial would take >= 1.0 s, so 0.95 s still proves they ran in parallel.
-        self.assertLess(elapsed, 0.95, f"cancel_all took {elapsed:.3f}s; expected parallel shutdown")
+        self.assertGreaterEqual(elapsed, 1.4)
+        self.assertLess(elapsed, 2.5, f"cancel_all took {elapsed:.3f}s; expected parallel shutdown")
 
         cancelled = set()
         deadline = time.monotonic() + 5

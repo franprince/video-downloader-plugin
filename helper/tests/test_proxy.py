@@ -1100,6 +1100,13 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
             r.read()
             client.close()
 
+        # The handler pools the upstream after it has written the response, so wait for it.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with proxy._server._sockets_lock:
+                if proxy._server._upstream_pool:
+                    break
+            time.sleep(0.01)
         with proxy._server._sockets_lock:
             pooled = [e.conn.sock for b in proxy._server._upstream_pool.values() for e in b]
             self.assertEqual(len(pooled), 1)
