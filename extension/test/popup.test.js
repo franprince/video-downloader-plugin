@@ -33,6 +33,7 @@ function createFakeDom() {
     replaceWith: 0,
     listAppend: 0,
     listInsertBefore: 0,
+    menuitemQueries: 0,
   };
 
   class FakeElement {
@@ -174,6 +175,7 @@ function createFakeDom() {
     }
 
     querySelectorAll(selector) {
+      if (selector === '[role="menuitem"]') counts.menuitemQueries++;
       const results = [];
       const walk = (node) => {
         for (const child of node.children) {
@@ -252,6 +254,7 @@ function createFakeDom() {
     counts.replaceWith = 0;
     counts.listAppend = 0;
     counts.listInsertBefore = 0;
+    counts.menuitemQueries = 0;
   }
 
   return { doc, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
@@ -1235,4 +1238,108 @@ test("card buttons and quality menus expose contextual accessible names unique p
   });
   assert.equal(list.children[1].querySelector(".menu").getAttribute("aria-label"), "Other qualities for Jazz Quartet Encore");
   assert.equal(list.children[2].querySelector(".menu").getAttribute("aria-label"), "Other qualities");
+});
+
+test("progress ticks cause zero menu DOM writes, zero menuitem queries, and zero JSON.stringify calls", async () => {
+  const { list, counts, resetCounts, emitState } = await mountPopup();
+
+  const d1 = makeDownload("d1", { percent: 10, speed: 1_500_000 });
+  const items = [makeItem("v1"), makeItem("v2"), makeItem("v3")];
+  emitState({ downloads: [d1], items });
+
+  const itemCards = list.children.filter((el) => el.hasClass("card")).slice(1);
+  assert.equal(itemCards.length, 3);
+
+  // Open menu on the second item so both open and closed menus are covered.
+  const openCaret = itemCards[1].querySelector("button.caret");
+  openCaret.click();
+  assert.equal(itemCards[1].querySelector(".menu").hidden, false);
+
+  const menuSnapshots = itemCards.map((cardEl) => {
+    const caret = cardEl.querySelector("button.caret");
+    const menu = cardEl.querySelector(".menu");
+    const menuitems = menu.querySelectorAll('[role="menuitem"]');
+    return {
+      caret,
+      caretWrites: caret.writeCounts.setAttribute,
+      menuitems,
+      itemWrites: menuitems.map((m) => m.writeCounts.setAttribute),
+    };
+  });
+
+  resetCounts();
+  let stringifyCalls = 0;
+  const origStringify = JSON.stringify;
+  JSON.stringify = (...args) => {
+    stringifyCalls++;
+    return origStringify(...args);
+  };
+
+  try {
+    for (let tick = 1; tick <= 10; tick++) {
+      // structuredClone mirrors Chrome port.onMessage creating fresh object references each tick.
+      const cloned = structuredClone({
+        downloads: [{ ...d1, percent: 10 + tick * 5, speed: 1_500_000 + tick * 100_000 }],
+        items,
+      });
+      emitState(cloned);
+    }
+  } finally {
+    JSON.stringify = origStringify;
+  }
+
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
+  assert.equal(counts.menuitemQueries, 0);
+  assert.equal(stringifyCalls, 0);
+  for (const snap of menuSnapshots) {
+    assert.equal(snap.caret.writeCounts.setAttribute, snap.caretWrites);
+    assert.deepEqual(snap.menuitems.map((m) => m.writeCounts.setAttribute), snap.itemWrites);
+  }
+  assert.equal(itemCards[1].querySelector(".menu").hidden, false);
+});
+
+test("item card rebuilds when item.info.heights changes and skips rebuild for equal cloned info", async () => {
+  const { list, counts, resetCounts, emitState } = await mountPopup();
+
+  const baseItem = makeItem("v1", {
+    info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] },
+  });
+  emitState({ items: [baseItem] });
+  const initialCard = list.children[1];
+  assert.deepEqual(
+    initialCard.querySelectorAll('[role="menuitem"]').map((m) => m.textContent),
+    ["1080p", "720p", "480p"],
+  );
+
+  // Equal structured-cloned info does not rebuild.
+  resetCounts();
+  emitState({ items: [structuredClone(baseItem)] });
+  assert.equal(list.children[1], initialCard);
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
+
+  // Changing an element in item.info.heights rebuilds the card and updates menu items.
+  emitState({
+    items: [makeItem("v1", {
+      info: { duration: 95, live: false, drm: false, heights: [1080, 720, 360] },
+    })],
+  });
+  const rebuiltCard1 = list.children[1];
+  assert.notEqual(rebuiltCard1, initialCard);
+  assert.deepEqual(
+    rebuiltCard1.querySelectorAll('[role="menuitem"]').map((m) => m.textContent),
+    ["1080p", "720p", "360p"],
+  );
+
+  // Shrinking heights to a single quality rebuilds and removes the quality menu caret.
+  emitState({
+    items: [makeItem("v1", {
+      info: { duration: 95, live: false, drm: false, heights: [1080] },
+    })],
+  });
+  const rebuiltCard2 = list.children[1];
+  assert.notEqual(rebuiltCard2, rebuiltCard1);
+  assert.equal(rebuiltCard2.querySelector("button.caret"), null);
+  assert.equal(rebuiltCard2.querySelector(".menu"), null);
 });

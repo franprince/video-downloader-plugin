@@ -27,7 +27,7 @@ let prevState = null;
 let currentFix = "";
 let copyResetTimer = null;
 const menuController = createMenuController({ doc: document });
-const rendered = new Map(); // row key -> {signature, element, refs, lastPercent, lastSpeed, overflowChecked}
+const rendered = new Map(); // row key -> {snapshot, element, refs, lastPercent, lastSpeed, overflowChecked}
 const expandedErrors = new Set(); // row keys with inline expanded error details
 const revealErrors = new Map(); // downloadId -> transient reveal failure message
 
@@ -349,21 +349,100 @@ function patchDownloadProgress(entry, percent, speed) {
   }
 }
 
+function sameHeights(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameItemInfo(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  return (
+    a.duration === b.duration &&
+    a.live === b.live &&
+    a.drm === b.drm &&
+    sameHeights(a.heights, b.heights)
+  );
+}
+
+function snapshotDownload(d, revealError) {
+  return {
+    kind: "download",
+    state: d.state,
+    error: d.error,
+    path: d.path,
+    title: d.title,
+    thumbnail: d.thumbnail,
+    requestUrl: d.request?.url,
+    revealError,
+  };
+}
+
+function matchesDownloadSnapshot(snapshot, d, revealError) {
+  return (
+    snapshot?.kind === "download" &&
+    snapshot.state === d.state &&
+    snapshot.error === d.error &&
+    snapshot.path === d.path &&
+    snapshot.title === d.title &&
+    snapshot.thumbnail === d.thumbnail &&
+    snapshot.requestUrl === d.request?.url &&
+    snapshot.revealError === revealError
+  );
+}
+
+function snapshotItem(item) {
+  const info = item.info;
+  return {
+    kind: "item",
+    status: item.status,
+    title: item.title,
+    thumbnail: item.thumbnail,
+    error: item.error,
+    drm: item.drm,
+    info: info
+      ? {
+          duration: info.duration,
+          live: info.live,
+          drm: info.drm,
+          heights: Array.isArray(info.heights) ? info.heights.slice() : info.heights,
+        }
+      : null,
+  };
+}
+
+function matchesItemSnapshot(snapshot, item) {
+  return (
+    snapshot?.kind === "item" &&
+    snapshot.status === item.status &&
+    snapshot.title === item.title &&
+    snapshot.thumbnail === item.thumbnail &&
+    snapshot.error === item.error &&
+    snapshot.drm === item.drm &&
+    sameItemInfo(snapshot.info, item.info)
+  );
+}
+
 function rowView(row) {
   if (row.rowKind === "download") {
     const d = row.download;
     const key = `download:${d.downloadId}`;
-    const idPrefix = rowIdPrefix(key);
-    const titleId = `${idPrefix}-title`;
-    const title = d.title || "";
-    const finished = d.state === "done" || d.state === "error";
     if (d.state !== "done") revealErrors.delete(d.downloadId);
     if (d.state !== "error") expandedErrors.delete(key);
+    const revealError = revealErrors.get(d.downloadId) || null;
     return {
       key,
       itemKey: d.itemKey ?? null,
-      signature: JSON.stringify([d.state, d.error, d.path, d.title, d.thumbnail, d.request?.url, revealErrors.get(d.downloadId) || null]),
+      matches: (snapshot) => matchesDownloadSnapshot(snapshot, d, revealError),
       build: () => {
+        const idPrefix = rowIdPrefix(key);
+        const titleId = `${idPrefix}-title`;
+        const title = d.title || "";
+        const finished = d.state === "done" || d.state === "error";
         const { actions, actionsClass, refs } = downloadActions(d, { key, idPrefix, titleId });
         const element = card({
           titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
@@ -373,6 +452,7 @@ function rowView(row) {
         });
         if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
         return {
+          snapshot: snapshotDownload(d, revealError),
           element,
           refs,
           overflowChecked: false,
@@ -388,25 +468,22 @@ function rowView(row) {
   }
   const item = row.item;
   const key = `item:${item.key}`;
-  const idPrefix = rowIdPrefix(key);
-  const titleId = `${idPrefix}-title`;
-  const title = item.title || item.url;
   if (item.status !== "failed" || item.drm) expandedErrors.delete(key);
   return {
     key,
     itemKey: item.key,
-    signature: JSON.stringify([item.status, item.title, item.thumbnail, item.error, item.drm, item.info]),
+    matches: (snapshot) => matchesItemSnapshot(snapshot, item),
     build: () => {
+      const idPrefix = rowIdPrefix(key);
+      const titleId = `${idPrefix}-title`;
+      const title = item.title || item.url;
       const { actions, actionsClass, refs } = itemActions(item, { key, title, idPrefix, titleId });
       const element = card({
         titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
         title, actions, actionsClass,
       });
       if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
-      return { element, refs, overflowChecked: false };
-    },
-    patch: () => {
-      menuController.sync(item.key);
+      return { snapshot: snapshotItem(item), element, refs, overflowChecked: false };
     },
   };
 }
@@ -416,8 +493,9 @@ function sectionHeaderView(section) {
   return {
     key,
     itemKey: null,
-    signature: section.id,
+    matches: (snapshot) => snapshot?.kind === "section" && snapshot.id === section.id,
     build: () => ({
+      snapshot: { kind: "section", id: section.id },
       element: el("li", { className: "section-header", role: "presentation" },
         el("h2", { className: "section-title" }, section.title),
         section.id === "recent"
@@ -602,10 +680,10 @@ function render(state) {
   for (let index = 0; index < views.length; index++) {
     const view = views[index];
     let entry = rendered.get(view.key);
-    if (!entry || entry.signature !== view.signature) {
+    if (!entry || !view.matches(entry.snapshot)) {
       const built = view.build();
       entry?.element.replaceWith(built.element);
-      entry = { signature: view.signature, ...built };
+      entry = built;
       rendered.set(view.key, entry);
     } else {
       view.patch?.(entry);
