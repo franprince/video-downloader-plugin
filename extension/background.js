@@ -86,14 +86,15 @@ chrome.webRequest.onHeadersReceived.addListener(
 const thumbnailCache = createTabThumbnailCache({
   fetchThumbnail: async (tabId) => {
     const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
-    return frame?.result?.thumbnail ?? null;
+    const thumbnail = frame?.result?.thumbnail ?? null;
+    return thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null;
   },
 });
 
 async function addThumbnail(tabId, key) {
   try {
     const thumbnail = await thumbnailCache.get(tabId);
-    tabs.setItemMeta(tabId, key, { thumbnail });
+    tabs.setItemMeta(tabId, key, { thumbnail: thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null });
   } catch {
     // Some pages can't be scripted; the popup shows a placeholder instead.
   }

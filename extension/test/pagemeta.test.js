@@ -83,6 +83,50 @@ test("readPageMeta falls back to safe og:image when video poster has unsafe sche
   assert.equal(res.thumbnail, "https://cdn.example.com/safe.jpg");
 });
 
+test("readPageMeta rejects localhost, loopback, link-local, and private network URLs", () => {
+  const privateUrls = [
+    "http://127.0.0.1:8080/thumb-canary.png",
+    "http://localhost:8080/thumb-canary.png",
+    "http://sub.localhost/thumb-canary.png",
+    "http://169.254.169.254/thumb-canary.png",
+    "http://192.168.1.1/thumb-canary.png",
+    "http://10.0.0.1/thumb-canary.png",
+    "http://172.16.0.1/thumb-canary.png",
+    "http://[::1]:8080/thumb-canary.png",
+    "http://[fe80::1]/thumb-canary.png",
+    "http://[::ffff:127.0.0.1]/thumb-canary.png",
+  ];
+
+  for (const url of privateUrls) {
+    const fromPoster = withFakeDocument({ posters: [url] }, () => readPageMeta());
+    assert.equal(fromPoster.thumbnail, null, `poster should reject ${url}`);
+
+    const fromMeta = withFakeDocument({ metaImage: url }, () => readPageMeta());
+    assert.equal(fromMeta.thumbnail, null, `meta should reject ${url}`);
+  }
+
+  const relativeOnLoopback = withFakeDocument(
+    { baseURI: "http://127.0.0.1:8080/page.html", posters: ["thumb-canary.png"] },
+    () => readPageMeta(),
+  );
+  assert.equal(relativeOnLoopback.thumbnail, null);
+
+  const fallback = withFakeDocument(
+    { posters: ["http://127.0.0.1:8080/thumb-canary.png"], metaImage: "https://cdn.example.com/public.jpg" },
+    () => readPageMeta(),
+  );
+  assert.equal(fallback.thumbnail, "https://cdn.example.com/public.jpg");
+});
+
+test("readPageMeta remains self-contained when serialized for executeScript", () => {
+  const standalone = new Function(`return (${readPageMeta.toString()});`)();
+  const rejected = withFakeDocument({ posters: ["http://127.0.0.1:8080/thumb-canary.png"] }, () => standalone());
+  assert.equal(rejected.thumbnail, null);
+
+  const accepted = withFakeDocument({ posters: ["https://cdn.example.com/poster.jpg"] }, () => standalone());
+  assert.equal(accepted.thumbnail, "https://cdn.example.com/poster.jpg");
+});
+
 test("createTabThumbnailCache coalesces concurrent lookups per tab", async () => {
   let calls = 0;
   let resolveFetch;
