@@ -203,7 +203,7 @@ test("state transitions from downloading to merging, done, error, and cancelled 
   showBtn.click();
   dismissBtn.click();
   assert.deepEqual(sent.slice(-2), [
-    { type: "reveal", downloadId: "d1", path: "/tmp/video.mp4" },
+    { type: "reveal", downloadId: "d1" },
     { type: "dismiss", downloadId: "d1" },
   ]);
 
@@ -998,7 +998,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
 
   showBtn1.focus();
   showBtn1.click();
-  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1" });
 
   // Background sends reveal_error for d1
   emitMessage({ type: "reveal_error", downloadId: "d1", message: "Could not open folder: File not found" });
@@ -1016,7 +1016,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   // Clicking Show in folder again clears the previous error immediately and retries reveal
   updatedShowBtn1.click();
   assert.equal(getCards(list)[0].querySelector(".reveal-error"), null);
-  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1" });
 });
 
 test("popup.html defines header h1, single main landmark containing banner/list/empty, non-live region banner, and live regions", () => {
@@ -1398,7 +1398,7 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
   assert.equal(c.showBtn.getAttribute("title"), "/tmp/done.mp4");
 
   c.showBtn.click();
-  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d-done", path: "/tmp/done.mp4" });
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d-done" });
   c.downloadBtn.click();
   assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "item-ready", height: null });
 });

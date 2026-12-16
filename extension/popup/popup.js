@@ -543,7 +543,7 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         helperReady
           ? () => {
               if (revealErrors.delete(d.downloadId) && prevState) render(prevState);
-              send({ type: "reveal", downloadId: d.downloadId, path: d.path });
+              send({ type: "reveal", downloadId: d.downloadId });
             }
           : null,
         `${idPrefix}-reveal`,
@@ -706,7 +706,6 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
             downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle }),
           cardProps: {
             thumbnail: d.thumbnail,
-            helperReady,
             duration: d.duration,
             tag: downloadTag(d),
             qualityTag: qualityLabel(d.height),
@@ -742,7 +741,6 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
           itemActions(item, { key, title, idPrefix, titleId, helperReady, helperDisabledTitle }),
         cardProps: {
           thumbnail: item.thumbnail,
-          helperReady,
           duration: item.info?.duration,
           tag: typeTag(item),
           live: item.info?.live,

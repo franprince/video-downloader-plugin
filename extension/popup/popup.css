@@ -97,7 +97,6 @@ main {
   flex-direction: column;
   gap: 8px;
 }
-.card-list[hidden] { display: none; }
 #empty:focus-visible,
 #banner:focus-visible,
 #list:focus-visible {
