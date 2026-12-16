@@ -1,7 +1,7 @@
 // Service worker: finds videos (path A: yt-dlp extractor match, path B: stream sniffing),
 // keeps the badge up to date, and relays between the popup and the native helper.
 
-import { DownloadStore } from "./lib/downloads.js";
+import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { createTabThumbnailCache, readPageMeta } from "./lib/pagemeta.js";
@@ -215,7 +215,8 @@ function startDownload(tabId, key, height) {
     height: height ?? null,
     useCookies: !!item.info.useCookies,
   };
-  downloads.create({ item, tabId, height: request.height, request });
+  const displayHeight = resolveDownloadHeight(item, height);
+  downloads.create({ item, tabId, height: displayHeight, request });
   launch(request, tabId);
 }
 

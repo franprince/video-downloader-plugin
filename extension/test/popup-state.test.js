@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest, projectDownload, projectItem } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
-import { typeTag } from "../lib/format.js";
+import { qualityLabel, typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
 import { TabStore } from "../lib/tabs.js";
 
@@ -157,6 +157,64 @@ test("projectDownload falls back to null when height is null or missing", () => 
   const legacy = fullDownload();
   delete legacy.height;
   assert.equal(projectDownload(legacy).height, null);
+});
+
+test("default download projects top probed height while keeping request.height null", () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  const probedItem = fullItem({
+    info: { ...fullItem().info, heights: [2160, 1080, 720] },
+  });
+  const emptyHeightsItem = fullItem({
+    key: "https://cdn.example.com/direct/video.mp4",
+    url: "https://cdn.example.com/direct/video.mp4",
+    info: { ...fullItem().info, heights: [] },
+  });
+
+  const defaultDl = downloads.create({
+    item: probedItem,
+    tabId: 1,
+    height: null,
+    request: {
+      downloadId: "dl-probed-default",
+      kind: "site",
+      streamKind: null,
+      extractor: "Youtube",
+      url: "https://www.youtube.com/watch?v=4k",
+      height: null,
+    },
+  });
+  const fallbackDl = downloads.create({
+    item: emptyHeightsItem,
+    tabId: 1,
+    height: null,
+    request: {
+      downloadId: "dl-empty-heights",
+      kind: "stream",
+      streamKind: "file",
+      extractor: null,
+      url: emptyHeightsItem.url,
+      height: null,
+    },
+  });
+
+  assert.equal(defaultDl.height, 2160);
+  assert.equal(defaultDl.request.height, null);
+  assert.equal(fallbackDl.height, null);
+  assert.equal(fallbackDl.request.height, null);
+
+  const state = buildPopupState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [probedItem, emptyHeightsItem],
+    downloads: downloads.list(),
+  });
+  const projectedDefault = state.downloads.find((d) => d.downloadId === "dl-probed-default");
+  const projectedFallback = state.downloads.find((d) => d.downloadId === "dl-empty-heights");
+
+  assert.equal(projectedDefault.height, 2160);
+  assert.equal(qualityLabel(projectedDefault.height), "2160p");
+  assert.equal(projectedFallback.height, null);
+  assert.equal(qualityLabel(projectedFallback.height), "Best");
 });
 
 test("projectDownload handles missing request safely", () => {

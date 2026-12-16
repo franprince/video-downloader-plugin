@@ -5,6 +5,10 @@ const STORAGE_KEY = "downloads";
 const KEEP_FINISHED = 20;
 const FINISHED = new Set(["done", "error"]);
 
+export function resolveDownloadHeight(item, height) {
+  return height ?? item?.info?.heights?.[0] ?? null;
+}
+
 export class DownloadStore {
   constructor({ storage, now = Date.now }) {
     this._storage = storage;
@@ -33,7 +37,7 @@ export class DownloadStore {
       title: info.title || item.title,
       thumbnail: info.thumbnail || item.thumbnail || null,
       duration: info.duration ?? null,
-      height,
+      height: resolveDownloadHeight(item, height),
       state: "downloading",
       percent: 0,
       speed: null,
