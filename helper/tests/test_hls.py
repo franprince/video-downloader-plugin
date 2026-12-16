@@ -5,7 +5,9 @@ import socket
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+from pathlib import Path
 from unittest import mock
 
 import bvd.hls as hls_mod
@@ -19,7 +21,10 @@ from bvd.hls import (
     _get_default_https_context,
     _pinned_addrs_for,
     fetch_text,
+    fetch_text_with_url,
     hls_summary,
+    parse_master_playlist,
+    probe_hls,
 )
 from bvd.netguard import _FAILED_ADDRS, clear_dns_cache, clear_failed_addr_cache, validate_public_url
 
@@ -952,6 +957,281 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
         self.assertEqual(create_ctx.call_count, 1)
         self.assertEqual(len(created), 1)
         self.assertTrue(all(ctx is created[0] for ctx in results))
+
+
+class ParseMasterPlaylistTest(unittest.TestCase):
+    def test_extracts_unique_descending_heights_resolved_urls_and_best_variant(self):
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,NAME="RESOLUTION=9999x9999"\n'
+            "360/index.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            "1080/index.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n"
+            "/abs/720.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n"
+            "https://other.example/1080-alt.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=128000\n"
+            "audio.m3u8\n"
+        )
+        parsed = parse_master_playlist(master, "https://cdn.example/v2/master.m3u8")
+        self.assertEqual(parsed["heights"], [1080, 720, 360])
+        self.assertEqual(
+            parsed["childUrls"],
+            [
+                "https://cdn.example/v2/360/index.m3u8",
+                "https://cdn.example/v2/1080/index.m3u8",
+                "https://cdn.example/abs/720.m3u8",
+                "https://other.example/1080-alt.m3u8",
+                "https://cdn.example/v2/audio.m3u8",
+            ],
+        )
+        self.assertEqual(parsed["bestUrl"], "https://cdn.example/v2/1080/index.m3u8")
+        self.assertFalse(parsed["drm"])
+
+    def test_heightless_master_selects_first_child(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=128000\n"
+            "first.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=256000\n"
+            "second.m3u8\n"
+        )
+        parsed = parse_master_playlist(master, "https://cdn.example/live/master.m3u8")
+        self.assertEqual(parsed["heights"], [])
+        self.assertEqual(
+            parsed["childUrls"],
+            ["https://cdn.example/live/first.m3u8", "https://cdn.example/live/second.m3u8"],
+        )
+        self.assertEqual(parsed["bestUrl"], "https://cdn.example/live/first.m3u8")
+
+    def test_session_key_drm_detection(self):
+        fairplay = (
+            "#EXTM3U\n"
+            '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://drm",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+        )
+        self.assertTrue(parse_master_playlist(fairplay, "https://cdn.example/m.m3u8")["drm"])
+
+        aes128 = (
+            "#EXTM3U\n"
+            '#EXT-X-SESSION-KEY:METHOD=AES-128,URI="https://cdn.example/key.bin"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+        )
+        self.assertFalse(parse_master_playlist(aes128, "https://cdn.example/m.m3u8")["drm"])
+
+    def test_master_without_variant_uri_returns_none_best_url(self):
+        master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+        parsed = parse_master_playlist(master, "https://cdn.example/m.m3u8")
+        self.assertIsNone(parsed["bestUrl"])
+        self.assertEqual(parsed["childUrls"], [])
+
+
+class ProbeHlsTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        clear_failed_addr_cache()
+        self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
+
+    def _start_server(self, routes: dict[str, tuple[int, dict[str, str], bytes]]):
+        hits: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                status, headers, body = routes.get(self.path, (404, {}, b"not found"))
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return port, hits
+
+    def _patch_loopback_connect(self, port: int):
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address in (("93.184.216.34", port), ("93.184.216.35", port)):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        return mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection)
+
+    def test_fetch_text_with_url_returns_final_post_redirect_url(self):
+        routes: dict[str, tuple[int, dict[str, str], bytes]] = {
+            "/v2/master.m3u8": (200, {}, b"#EXTM3U\n#EXT-X-ENDLIST\n"),
+        }
+        port, hits = self._start_server(routes)
+        routes["/start.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
+
+        with self._patch_loopback_connect(port):
+            text, final_url = fetch_text_with_url(
+                f"http://93.184.216.34:{port}/start.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+        self.assertEqual(text, "#EXTM3U\n#EXT-X-ENDLIST\n")
+        self.assertEqual(final_url, f"http://93.184.216.35:{port}/v2/master.m3u8")
+        self.assertEqual(hits, ["/start.m3u8", "/v2/master.m3u8"])
+
+    def test_direct_media_playlist_single_request(self):
+        routes = {"/media.m3u8": (200, {}, (MEDIA + "#EXT-X-ENDLIST\n").encode())}
+        port, hits = self._start_server(routes)
+        url = f"http://93.184.216.34:{port}/media.m3u8"
+        with self._patch_loopback_connect(port):
+            res = probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",))
+        self.assertEqual(res, {
+            "live": False,
+            "duration": 22.5,
+            "drm": False,
+            "heights": [],
+            "childUrls": [url],
+        })
+        self.assertEqual(hits, ["/media.m3u8"])
+
+    def test_master_playlist_resolves_after_redirect_and_fetches_highest_variant(self):
+        master_body = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=3000,RESOLUTION=1920x1080\n"
+            "1080.m3u8\n"
+        ).encode()
+        routes = {}
+        port, hits = self._start_server(routes)
+        routes["/redir.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
+        routes["/v2/master.m3u8"] = (200, {}, master_body)
+        routes["/v2/1080.m3u8"] = (200, {}, MEDIA.encode())
+
+        url = f"http://93.184.216.34:{port}/redir.m3u8"
+        with self._patch_loopback_connect(port):
+            res = probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",))
+        self.assertEqual(res, {
+            "live": True,
+            "duration": 22.5,
+            "drm": False,
+            "heights": [1080, 720],
+            "childUrls": [
+                f"http://93.184.216.35:{port}/v2/720.m3u8",
+                f"http://93.184.216.35:{port}/v2/1080.m3u8",
+            ],
+        })
+        self.assertEqual(hits, ["/redir.m3u8", "/v2/master.m3u8", "/v2/1080.m3u8"])
+
+    def test_fallback_on_non_m3u8_http_403_and_nested_master(self):
+        nested_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\ninner.m3u8\n".encode()
+        routes = {
+            "/html.m3u8": (200, {}, b"<html>not a playlist</html>"),
+            "/forbidden.m3u8": (403, {}, b"forbidden"),
+            "/outer.m3u8": (200, {}, nested_master),
+            "/inner.m3u8": (200, {}, nested_master),
+        }
+        port, _hits = self._start_server(routes)
+        with self._patch_loopback_connect(port):
+            for path in ("/html.m3u8", "/forbidden.m3u8", "/outer.m3u8"):
+                with self.subTest(path=path):
+                    res = probe_hls(
+                        f"http://93.184.216.34:{port}{path}",
+                        {},
+                        None,
+                        pinned_addrs=("93.184.216.34",),
+                    )
+                    self.assertIsNone(res)
+
+    def test_ssrf_value_error_on_variant_propagates_without_fallback(self):
+        evil_master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "http://127.0.0.1:8080/internal.m3u8\n"
+        ).encode()
+        routes = {"/evil.m3u8": (200, {}, evil_master)}
+        port, _hits = self._start_server(routes)
+        with self._patch_loopback_connect(port):
+            with self.assertRaises(ValueError):
+                probe_hls(
+                    f"http://93.184.216.34:{port}/evil.m3u8",
+                    {},
+                    None,
+                    pinned_addrs=("93.184.216.34",),
+                )
+
+    def test_cookie_isolation_with_same_site_callback(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://93.184.216.35/720.m3u8\n"
+        )
+        seen_cookies = []
+
+        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            seen_cookies.append((url, cookie_path))
+            if url.endswith("master.m3u8"):
+                return master, url
+            return MEDIA + "#EXT-X-ENDLIST\n", url
+
+        cookie_file = Path("/tmp/fake-cookies.txt")
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=fake_fetch):
+            res = probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                cookie_file,
+                pinned_addrs=("93.184.216.34",),
+                same_site=lambda a, b: False,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(seen_cookies, [
+            ("https://93.184.216.34/master.m3u8", cookie_file),
+            ("https://93.184.216.35/720.m3u8", None),
+        ])
+
+    def test_timeout_budget_enforced_across_both_fetches(self):
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "https://93.184.216.34/720.m3u8\n"
+        )
+        timeouts_seen = []
+
+        def slow_first_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            timeouts_seen.append(timeout)
+            time.sleep(0.08)
+            return master, url
+
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=slow_first_fetch):
+            with self.assertRaises(TimeoutError):
+                probe_hls(
+                    "https://93.184.216.34/master.m3u8",
+                    {},
+                    None,
+                    timeout=0.05,
+                    pinned_addrs=("93.184.216.34",),
+                )
+        self.assertEqual(len(timeouts_seen), 1)
+
+        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=urllib.error.URLError(TimeoutError("timed out"))):
+            with self.assertRaises(TimeoutError):
+                probe_hls(
+                    "https://93.184.216.34/master.m3u8",
+                    {},
+                    None,
+                    timeout=5.0,
+                    pinned_addrs=("93.184.216.34",),
+                )
 
 
 if __name__ == "__main__":

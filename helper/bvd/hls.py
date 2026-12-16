@@ -3,15 +3,22 @@
 import errno
 import http.client
 import http.cookiejar
+import logging
 import re
 import socket
 import ssl
 import sys
 import threading
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from .netguard import ConnectCancelled, connect_pinned, validate_public_url
+
+log = logging.getLogger(__name__)
 
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
@@ -20,6 +27,8 @@ _CANCEL_POLL_SECONDS = 0.05
 _KEY = re.compile(r"^#EXT-X-(?:SESSION-)?KEY:(.*)$", re.MULTILINE)
 _METHOD = re.compile(r"METHOD=([A-Z0-9-]+)")
 _KEYFORMAT = re.compile(r'KEYFORMAT="([^"]*)"')
+_QUOTED = re.compile(r'"[^"]*"')
+_RESOLUTION = re.compile(r"(?:^|,)RESOLUTION=(\d+)[xX](\d+)(?:,|$)")
 
 
 class FetchCancelled(Exception):
@@ -111,6 +120,62 @@ def hls_summary(text: str) -> dict:
     finished = "#EXT-X-ENDLIST" in text or "#EXT-X-PLAYLIST-TYPE:VOD" in text
     return {"master": False, "live": not finished, "duration": round(sum(durations), 3) if durations else None,
             "drm": drm}
+
+
+def _is_m3u8(text: str) -> bool:
+    stripped = text.lstrip("\ufeff")
+    if not stripped:
+        return False
+    return stripped.splitlines()[0].strip() == "#EXTM3U"
+
+
+def _resolution_height(attributes: str) -> int | None:
+    unquoted = _QUOTED.sub("", attributes)
+    match = _RESOLUTION.search(unquoted)
+    if not match:
+        return None
+    height = int(match.group(2))
+    return height if height > 0 else None
+
+
+def parse_master_playlist(text: str, base_url: str) -> dict:
+    """Parse an #EXTM3U master playlist and resolve variant URLs against base_url."""
+    variants: list[tuple[str, int | None]] = []
+    pending_height: int | None = None
+    expecting_uri = False
+
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            pending_height = _resolution_height(line[len("#EXT-X-STREAM-INF:"):])
+            expecting_uri = True
+            continue
+        if line.startswith("#"):
+            continue
+        if expecting_uri:
+            resolved = urllib.parse.urljoin(base_url, line)
+            variants.append((resolved, pending_height))
+            pending_height = None
+            expecting_uri = False
+
+    heights = sorted({h for _, h in variants if h is not None}, reverse=True)
+    child_urls = list(dict.fromkeys(u for u, _ in variants))
+    video_variants = [(u, h) for u, h in variants if h is not None]
+    if video_variants:
+        best_url: str | None = max(video_variants, key=lambda item: item[1])[0]
+    elif child_urls:
+        best_url = child_urls[0]
+    else:
+        best_url = None
+    drm = any(_is_drm_key(attributes) for attributes in _KEY.findall(text))
+    return {
+        "heights": heights,
+        "childUrls": child_urls,
+        "bestUrl": best_url,
+        "drm": drm,
+    }
 
 
 def _connect_pinned(
@@ -267,7 +332,7 @@ def _build_opener(cookie_jar: http.cookiejar.CookieJar | None = None) -> urllib.
 _COOKIELESS_OPENER = _build_opener()
 
 
-def fetch_text(
+def fetch_text_with_url(
     url: str,
     headers: dict,
     cookie_path: Path | None,
@@ -275,7 +340,7 @@ def fetch_text(
     *,
     pinned_addrs: tuple[str, ...] | None = None,
     cancel_event: threading.Event | None = None,
-) -> str:
+) -> tuple[str, str]:
     if cancel_event is not None and cancel_event.is_set():
         raise FetchCancelled("HLS fetch cancelled")
     # The URL can come from a remote playlist, so only public web fetches are allowed:
@@ -314,7 +379,8 @@ def fetch_text(
                 remaining -= len(chunk)
             if cancel_state is not None:
                 cancel_state.check()
-            return b"".join(chunks).decode("utf-8", "replace")
+            final_url = response.geturl() or url
+            return b"".join(chunks).decode("utf-8", "replace"), final_url
     except FetchCancelled:
         raise
     except Exception as e:
@@ -324,3 +390,134 @@ def fetch_text(
     finally:
         if cancel_state is not None:
             cancel_state.mark_closed()
+
+
+def fetch_text(
+    url: str,
+    headers: dict,
+    cookie_path: Path | None,
+    timeout: float = 15,
+    *,
+    pinned_addrs: tuple[str, ...] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    text, _ = fetch_text_with_url(
+        url,
+        headers,
+        cookie_path,
+        timeout,
+        pinned_addrs=pinned_addrs,
+        cancel_event=cancel_event,
+    )
+    return text
+
+
+def _is_timeout_error(exc: Exception, deadline: float) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+        return True
+    return time.monotonic() >= deadline
+
+
+def probe_hls(
+    url: str,
+    headers: dict,
+    cookie_path: Path | None,
+    *,
+    timeout: float = 15,
+    pinned_addrs: tuple[str, ...] | None = None,
+    cancel_event: threading.Event | None = None,
+    same_site: Callable[[str, str], bool] | None = None,
+) -> dict | None:
+    """Probe an HLS stream URL in process, returning None to trigger yt-dlp fallback."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise FetchCancelled("HLS fetch cancelled")
+    deadline = time.monotonic() + timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HLS probe timed out")
+
+    try:
+        text, final_url = fetch_text_with_url(
+            url,
+            headers,
+            cookie_path,
+            timeout=remaining,
+            pinned_addrs=pinned_addrs,
+            cancel_event=cancel_event,
+        )
+    except (FetchCancelled, ValueError):
+        raise
+    except Exception as e:
+        if cancel_event is not None and cancel_event.is_set():
+            raise FetchCancelled("HLS fetch cancelled") from e
+        if _is_timeout_error(e, deadline):
+            raise TimeoutError("HLS probe timed out") from e
+        log.debug("in-process HLS probe fetch failed for %s: %s", url, e)
+        return None
+
+    if not _is_m3u8(text):
+        return None
+
+    initial = hls_summary(text)
+    if not initial["master"]:
+        return {
+            "live": initial["live"],
+            "duration": initial["duration"],
+            "drm": initial["drm"],
+            "heights": [],
+            "childUrls": [url],
+        }
+
+    master = parse_master_playlist(text, final_url)
+    best_url = master["bestUrl"]
+    if not best_url:
+        return None
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise FetchCancelled("HLS fetch cancelled")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HLS probe timed out")
+
+    variant_addrs = pinned_addrs if (pinned_addrs is not None and best_url == url) else validate_public_url(best_url)
+    variant_cookies = (
+        cookie_path
+        if (cookie_path is not None and same_site is not None and same_site(url, best_url))
+        else None
+    )
+
+    try:
+        variant_text, _ = fetch_text_with_url(
+            best_url,
+            headers,
+            variant_cookies,
+            timeout=remaining,
+            pinned_addrs=variant_addrs,
+            cancel_event=cancel_event,
+        )
+    except (FetchCancelled, ValueError):
+        raise
+    except Exception as e:
+        if cancel_event is not None and cancel_event.is_set():
+            raise FetchCancelled("HLS fetch cancelled") from e
+        if _is_timeout_error(e, deadline):
+            raise TimeoutError("HLS probe timed out") from e
+        log.debug("in-process HLS variant fetch failed for %s: %s", best_url, e)
+        return None
+
+    if not _is_m3u8(variant_text):
+        return None
+
+    variant = hls_summary(variant_text)
+    if variant["master"]:
+        return None
+
+    return {
+        "live": variant["live"],
+        "duration": variant["duration"],
+        "drm": master["drm"] or variant["drm"],
+        "heights": master["heights"],
+        "childUrls": master["childUrls"],
+    }
