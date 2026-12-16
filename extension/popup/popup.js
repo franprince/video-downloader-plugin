@@ -89,6 +89,43 @@ function card({ titleId, thumbnail, duration, tag, live, title, actions, onDismi
 
 const errorText = (message) => el("span", { className: "error", title: message }, message);
 
+function clampPercent(value) {
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+function progressLabelTarget(download) {
+  const title = typeof download.title === "string" ? download.title.trim() : "";
+  if (title) return title;
+  return typeof download.request?.url === "string" ? download.request.url.trim() : "";
+}
+
+function progressBar({ label, percent, indeterminate = false }) {
+  if (indeterminate) {
+    const fill = el("div", { className: "fill", "aria-hidden": "true" });
+    const pct = el("span", { className: "pct" }, "Merging…");
+    const bar = el("div", {
+      className: "bar indeterminate",
+      role: "progressbar",
+      "aria-label": label,
+      "aria-valuetext": "Merging",
+    }, fill, pct);
+    return { bar, fill, pct };
+  }
+  const fillPercent = clampPercent(percent);
+  const pctValue = Math.floor(fillPercent);
+  const fill = el("div", { className: "fill", "aria-hidden": "true", style: `width: ${fillPercent}%` });
+  const pct = el("span", { className: "pct" }, `${pctValue}%`);
+  const bar = el("div", {
+    className: "bar",
+    role: "progressbar",
+    "aria-label": label,
+    "aria-valuemin": "0",
+    "aria-valuemax": "100",
+    "aria-valuenow": String(pctValue),
+  }, fill, pct);
+  return { bar, fill, pct };
+}
+
 // --------------------------------------------------------------- rows
 
 function itemActions(item, { title, idPrefix, titleId }) {
@@ -155,23 +192,25 @@ function itemActions(item, { title, idPrefix, titleId }) {
 
 function downloadActions(d, { idPrefix, titleId }) {
   const cancel = scopedButton("Cancel", "danger", () => send({ type: "cancel", downloadId: d.downloadId }), `${idPrefix}-cancel`, titleId);
+  const labelTarget = progressLabelTarget(d);
   switch (d.state) {
     case "downloading": {
-      const pctValue = Math.floor(d.percent);
-      const fill = el("div", { className: "fill", style: `width: ${d.percent}%` });
-      const pct = el("span", { className: "pct" }, `${pctValue}%`);
-      const bar = el("div", { className: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pctValue) }, fill, pct);
+      const label = labelTarget ? `Download progress for ${labelTarget}` : "Download progress";
+      const { bar, fill, pct } = progressBar({ label, percent: d.percent });
       const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
       return {
         actions: [bar, speed, cancel],
         refs: { bar, fill, pct, speed },
       };
     }
-    case "merging":
+    case "merging": {
+      const label = labelTarget ? `Merging ${labelTarget}` : "Merging download";
+      const { bar } = progressBar({ label, indeterminate: true });
       return {
-        actions: [el("div", { className: "bar indeterminate" }, el("div", { className: "fill" }), el("span", { className: "pct" }, "Merging…")), cancel],
+        actions: [bar, cancel],
         refs: {},
       };
+    }
     case "done":
       return {
         actions: [scopedButton("Show in folder", "primary", () => send({ type: "reveal", path: d.path }), `${idPrefix}-reveal`, titleId, { title: d.path })],
@@ -201,7 +240,7 @@ function rowView(row) {
     return {
       key,
       itemKey: d.itemKey ?? null,
-      signature: JSON.stringify([d.state, d.error, d.path, d.title, d.thumbnail]),
+      signature: JSON.stringify([d.state, d.error, d.path, d.title, d.thumbnail, d.request?.url]),
       build: () => {
         const { actions, refs } = downloadActions(d, { idPrefix, titleId });
         const element = card({
@@ -212,20 +251,21 @@ function rowView(row) {
         return {
           element,
           refs,
-          lastPercent: d.state === "downloading" ? d.percent : undefined,
+          lastPercent: d.state === "downloading" ? clampPercent(d.percent) : undefined,
           lastSpeed: d.state === "downloading" ? d.speed : undefined,
         };
       },
       patch: (entry) => {
         const { refs } = entry;
         if (d.state !== "downloading" || !refs.bar) return;
-        if (entry.lastPercent === d.percent && entry.lastSpeed === d.speed) return;
-        if (entry.lastPercent !== d.percent) {
-          const pctValue = Math.floor(d.percent);
+        const fillPercent = clampPercent(d.percent);
+        if (entry.lastPercent === fillPercent && entry.lastSpeed === d.speed) return;
+        if (entry.lastPercent !== fillPercent) {
+          const pctValue = Math.floor(fillPercent);
           refs.bar.setAttribute("aria-valuenow", String(pctValue));
-          refs.fill.setAttribute("style", `width: ${d.percent}%`);
+          refs.fill.setAttribute("style", `width: ${fillPercent}%`);
           refs.pct.textContent = `${pctValue}%`;
-          entry.lastPercent = d.percent;
+          entry.lastPercent = fillPercent;
         }
         if (entry.lastSpeed !== d.speed) {
           refs.speed.textContent = formatSpeed(d.speed);
