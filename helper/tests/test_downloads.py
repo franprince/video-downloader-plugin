@@ -148,6 +148,72 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertIn("non-public", err["message"])
         self.assertFalse(self.log.exists())
 
+    def test_rejects_done_path_outside_temp_dir(self):
+        canary = Path(self._tmp.name) / "canary.txt"
+        canary.write_text("keep-me")
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_TARGET": str(canary)}):
+            self.start("dl-done-external", title="Canary")
+            err = wait_for(self.events, "error")[-1]
+        self.assertEqual(err["downloadId"], "d1")
+        self.assertIn("outside", err["message"])
+        self.assertTrue(canary.exists())
+        self.assertEqual(canary.read_text(), "keep-me")
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_rejects_symlink_inside_temp_dir_pointing_outside(self):
+        canary = Path(self._tmp.name) / "secret.txt"
+        canary.write_text("secret-data")
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_TARGET": str(canary)}):
+            self.start("dl-done-symlink", title="SymlinkProbe")
+            err = wait_for(self.events, "error")[-1]
+        self.assertEqual(err["downloadId"], "d1")
+        self.assertIn("symlink", err["message"])
+        self.assertTrue(canary.exists())
+        self.assertEqual(canary.read_text(), "secret-data")
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_ignores_done_line_written_to_stderr(self):
+        self.start("dl-done-stderr", title="StderrProbe")
+        err = wait_for(self.events, "error")[-1]
+        self.assertEqual(err["downloadId"], "d1")
+        self.assertEqual(err["message"], "yt-dlp finished without producing a file")
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_ignores_external_done_line_written_to_stderr_and_preserves_file(self):
+        canary = Path(self._tmp.name) / "stderr_canary.txt"
+        canary.write_text("untouched")
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_TARGET": str(canary)}):
+            self.start("dl-done-stderr", title="StderrExternal")
+            err = wait_for(self.events, "error")[-1]
+        self.assertEqual(err["downloadId"], "d1")
+        self.assertTrue(canary.exists())
+        self.assertEqual(canary.read_text(), "untouched")
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_large_stderr_output_reports_error_without_deadlock(self):
+        self.start("dl-stderr-fail", title="LargeStderr")
+        err = wait_for(self.events, "error")[-1]
+        self.assertEqual(err["downloadId"], "d1")
+        self.assertEqual(err["message"], "[vimeo] 999: Stream failed on stderr")
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_succeeds_when_work_dir_parent_is_symlink(self):
+        real_work = Path(self._tmp.name) / "real_work"
+        real_work.mkdir()
+        link_work = Path(self._tmp.name) / "link_work"
+        os.symlink(real_work, link_work)
+        manager = DownloadManager(self.events.put, self.dl, link_work, FAKE)
+        try:
+            os.environ["FAKE_YTDLP_MODE"] = "dl-ok"
+            manager.start({"downloadId": "d-link", "url": "https://vimeo.com/1", "kind": "site",
+                           "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                           "cookies": [], "useCookies": False, "title": "SymlinkParent", "height": None})
+            done = wait_for(self.events, "done")[-1]
+            self.assertEqual(done["path"], str(self.dl / "SymlinkParent.mp4"))
+            self.assertTrue((self.dl / "SymlinkParent.mp4").exists())
+        finally:
+            manager.cancel_all()
+
 
 class SweepTest(unittest.TestCase):
     def test_sweep_keeps_only_live_helpers_dirs(self):
