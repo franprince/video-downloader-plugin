@@ -48,9 +48,20 @@ def read_message(stream: BinaryIO) -> dict | None:
     return json.loads(body.decode("utf-8"))
 
 
-def write_message(stream: BinaryIO, obj: dict) -> None:
+def encode_message(obj: dict) -> bytes:
     body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(body) > MAX_OUTGOING:
         raise MessageTooLarge(f"message is {len(body)} bytes, limit is {MAX_OUTGOING}")
-    stream.write(_HEADER.pack(len(body)) + body)
+    return body
+
+
+def write_encoded_message(stream: BinaryIO, body: bytes) -> None:
+    if len(body) > MAX_OUTGOING:
+        raise MessageTooLarge(f"message is {len(body)} bytes, limit is {MAX_OUTGOING}")
+    stream.write(_HEADER.pack(len(body)))
+    stream.write(body)
     stream.flush()
+
+
+def write_message(stream: BinaryIO, obj: dict) -> None:
+    write_encoded_message(stream, encode_message(obj))
