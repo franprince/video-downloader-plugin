@@ -28,7 +28,9 @@ _UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is estab
 _TUNNEL_IDLE_TIMEOUT = 300.0
 _RELAY_CHUNK_BYTES = 64 * 1024
 _SERVER_POLL_INTERVAL = 0.05
-_MAX_CONCURRENT_CONNECTIONS = 64
+# Every probe and download shares this proxy, and each download opens up to 8 connections
+# (-N 8), so 64 refused fragments once ~8 downloads ran at once. 256 leaves room for ~30.
+_MAX_CONCURRENT_CONNECTIONS = 256
 _MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 _MAX_CHUNK_LINE_BYTES = 64 * 1024
 

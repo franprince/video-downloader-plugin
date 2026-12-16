@@ -419,6 +419,11 @@ class SSRFGuardProxyTest(unittest.TestCase):
             socket.create_connection(("127.0.0.1", port), timeout=1)
 
     def test_bounds_concurrent_idle_connections_and_recovers_after_close(self):
+        # Saturate a 64-connection proxy with 100 idle sockets (the production cap is larger).
+        with mock.patch("bvd.proxy._MAX_CONCURRENT_CONNECTIONS", 64):
+            self.proxy = SSRFGuardProxy()
+        self.addCleanup(self.proxy.close)
+        cap = 64
         baseline_threads = threading.active_count()
         sockets: list[socket.socket] = []
         try:
@@ -431,12 +436,12 @@ class SSRFGuardProxyTest(unittest.TestCase):
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 with self.proxy._server._sockets_lock:
-                    if len(self.proxy._server._active_sockets) >= proxy_mod._MAX_CONCURRENT_CONNECTIONS:
+                    if len(self.proxy._server._active_sockets) >= cap:
                         break
                 time.sleep(0.01)
 
             spawned = threading.active_count() - baseline_threads
-            self.assertLessEqual(spawned, proxy_mod._MAX_CONCURRENT_CONNECTIONS + 2)
+            self.assertLessEqual(spawned, cap + 2)
             self.assertLess(spawned, 100)
 
             # An additional connection while saturated should receive 503 immediately without spawning a thread.
@@ -787,6 +792,12 @@ class PlainHttpRelayTest(unittest.TestCase):
             ok_resp = _raw_proxy_request(self.proxy.host, self.proxy.port, cumulative_ok_req)
             self.assertTrue(ok_resp.startswith(b"HTTP/1.1 200 "), ok_resp[:120])
             self.assertEqual(len(upstream.requests), 1)
+
+
+class ProxyConnectionCapTest(unittest.TestCase):
+    def test_cap_leaves_room_for_many_parallel_downloads(self):
+        # Probes and downloads share one proxy; each download uses up to 8 connections (-N 8).
+        self.assertGreaterEqual(proxy_mod._MAX_CONCURRENT_CONNECTIONS, 8 * 24)
 
 
 class ProxyHelpersTest(unittest.TestCase):
