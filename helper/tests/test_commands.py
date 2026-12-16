@@ -30,8 +30,10 @@ class ProbeCmdTest(unittest.TestCase):
         cmd = build_probe_cmd(site(), None)
         self.assertEqual(cmd[:4], ["yt-dlp", "--ignore-config", "--js-runtimes", "node"])
         self.assertNotIn("-J", cmd)
-        for flag in ("--skip-download", "--quiet", "--ignore-no-formats-error", "--flat-playlist", "--no-playlist"):
+        for flag in ("--skip-download", "--quiet", "--flat-playlist", "--no-playlist"):
             self.assertIn(flag, cmd)
+        # DRM and sign-in failures must stay errors (non-zero exit), not warnings.
+        self.assertNotIn("--ignore-no-formats-error", cmd)
         self.assertTrue(adjacent(cmd, "--playlist-end", "1"))
         self.assertTrue(adjacent(cmd, "--print", PROBE_PRINT))
         self.assertTrue(adjacent(cmd, "--print", PROBE_PLAYLIST_PRINT))

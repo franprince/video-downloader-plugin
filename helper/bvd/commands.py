@@ -48,7 +48,9 @@ def _base_args(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str]) ->
 def build_probe_cmd(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str] = ("yt-dlp",)) -> list[str]:
     return [
         *_base_args(req, cookie_path, ytdlp_cmd),
-        "--skip-download", "--quiet", "--ignore-no-formats-error",
+        # No --ignore-no-formats-error: it would turn yt-dlp's DRM and sign-in errors into
+        # warnings, and run_probe relies on those errors (DRM flag, YouTube cookie retry).
+        "--skip-download", "--quiet",
         "--flat-playlist", "--playlist-end", "1",
         "--print", PROBE_PRINT, "--print", PROBE_PLAYLIST_PRINT,
         "--", req["url"],

@@ -258,10 +258,16 @@ def _parse_probe_stdout(stdout: str) -> dict | None:
             if len(values) == 1 and isinstance(values[0], dict):
                 playlist_info = {**values[0], "_type": "playlist"}
         elif line.startswith("BVD-PROBE "):
+            payload = line[len("BVD-PROBE "):]
             try:
-                values = _json_values(line[len("BVD-PROBE "):])
+                meta, end = _decoder.raw_decode(payload)
             except ValueError:
                 continue
+            try:
+                values = [meta, *_json_values(payload[end:])]
+            except ValueError:
+                # yt-dlp prints a bare NA for a missing field; that means no formats.
+                values = [meta]
             if len(values) in (1, 2) and isinstance(values[0], dict):
                 info = dict(values[0])
                 raw_formats = values[1] if len(values) == 2 else None

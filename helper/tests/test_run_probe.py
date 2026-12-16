@@ -403,6 +403,8 @@ class ParseProbeStdoutTest(unittest.TestCase):
     def test_coerces_null_or_missing_formats_to_empty_list(self):
         self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "A"} null\n'), {"title": "A", "formats": []})
         self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "B"}\n'), {"title": "B", "formats": []})
+        # yt-dlp's placeholder for a missing field is not JSON.
+        self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "C"} NA\n'), {"title": "C", "formats": []})
 
     def test_playlist_line_sets_type_and_overrides_video_line(self):
         stdout = 'BVD-PROBE {"title": "Entry 1"} []\nBVD-PROBE-PLAYLIST {"title": "List"}\n'
