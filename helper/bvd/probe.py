@@ -17,6 +17,7 @@ from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary
 from .netguard import validate_public_url
+from .psl_data import PSL_RULES
 
 log = logging.getLogger(__name__)
 
@@ -24,17 +25,41 @@ _LOGIN = re.compile(r"Sign in|Private video|members-only|This video is private",
 _DRM = re.compile(r"\bDRM\b")
 _MAX_ERROR = 300
 _VIMEO_PAGE = re.compile(r"^https?://(?:www\.)?vimeo\.com/(?:channels/[\w-]+/)?(\d+)(?:/([\da-f]+))?/?(?:[?#].*)?$")
-_MULTI_PART_SUFFIXES = frozenset({
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
-    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au",
-    "co.nz", "net.nz", "org.nz",
-    "com.br", "net.br", "org.br",
-    "com.cn", "net.cn", "org.cn",
-    "com.tw", "com.hk", "com.sg", "com.mx",
-    "co.kr", "co.in", "co.za", "co.id", "co.il",
-    "com.ar", "com.tr", "com.ua",
-})
+
+# Lazily indexed Public Suffix List rules (ICANN + PRIVATE), grouped by TLD.
+_psl_raw_by_tld: dict[str, str] | None = None
+_psl_rules_by_tld: dict[str, frozenset[str] | None] = {}
+
+
+def _get_tld_rules(tld: str) -> frozenset[str] | None:
+    global _psl_raw_by_tld
+    if _psl_raw_by_tld is None:
+        raw_map: dict[str, str] = {}
+        for line in PSL_RULES.splitlines():
+            sep = line.find(":")
+            if sep > 0:
+                raw_map[line[:sep]] = line[sep + 1:]
+        _psl_raw_by_tld = raw_map
+    if tld in _psl_rules_by_tld:
+        return _psl_rules_by_tld[tld]
+    raw = _psl_raw_by_tld.get(tld)
+    rules = frozenset(raw.split(",")) if raw else None
+    _psl_rules_by_tld[tld] = rules
+    return rules
+
+
+def _normalize_host(host: str | None) -> str:
+    if not host:
+        return ""
+    stripped = host.rstrip(".")
+    if not stripped:
+        return ""
+    if stripped.isascii():
+        return stripped.lower()
+    try:
+        return stripped.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return ""
 
 
 def _is_ip_host(host: str) -> bool:
@@ -45,26 +70,43 @@ def _is_ip_host(host: str) -> bool:
         return False
 
 
-def _site_key(host: str) -> str:
+def _site_key(host: str) -> str | None:
     labels = host.split(".")
-    if len(labels) <= 2:
-        return host
-    last_two = ".".join(labels[-2:])
-    if last_two in _MULTI_PART_SUFFIXES and len(labels) >= 3:
-        return ".".join(labels[-3:])
-    return last_two
+    n = len(labels)
+    if n < 2 or any(not label for label in labels):
+        return None
+    tld_rules = _get_tld_rules(labels[-1])
+    suffix_len = 1
+    if tld_rules:
+        for m in range(n, 1, -1):
+            prefix = ".".join(labels[n - m:n - 1])
+            if f"!{prefix}" in tld_rules:
+                return ".".join(labels[n - m:])
+            if suffix_len == 1:
+                if prefix in tld_rules:
+                    suffix_len = m
+                else:
+                    wild = "*" if m == 2 else "*." + ".".join(labels[n - m + 1:n - 1])
+                    if wild in tld_rules:
+                        suffix_len = m
+    if n <= suffix_len:
+        return None
+    return ".".join(labels[n - suffix_len - 1:])
 
 
 def is_same_site(url_a: str | None, url_b: str | None) -> bool:
     """Schemefully same-site check: matching http/https scheme and registrable site or exact IP/localhost host."""
     if not isinstance(url_a, str) or not isinstance(url_b, str):
         return False
-    a = urllib.parse.urlsplit(url_a)
-    b = urllib.parse.urlsplit(url_b)
+    try:
+        a = urllib.parse.urlsplit(url_a)
+        b = urllib.parse.urlsplit(url_b)
+    except ValueError:
+        return False
     if a.scheme not in ("http", "https") or a.scheme != b.scheme:
         return False
-    host_a = (a.hostname or "").lower().rstrip(".")
-    host_b = (b.hostname or "").lower().rstrip(".")
+    host_a = _normalize_host(a.hostname)
+    host_b = _normalize_host(b.hostname)
     if not host_a or not host_b:
         return False
     if host_a == host_b:
@@ -73,7 +115,9 @@ def is_same_site(url_a: str | None, url_b: str | None) -> bool:
         return False
     if "." not in host_a or "." not in host_b:
         return False
-    return _site_key(host_a) == _site_key(host_b)
+    site_a = _site_key(host_a)
+    site_b = _site_key(host_b)
+    return site_a is not None and site_a == site_b
 
 
 def _safe_thumbnail_url(value: object) -> str | None:

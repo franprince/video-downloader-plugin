@@ -3,6 +3,7 @@
   "version": "0.1.2",
   "type": "module",
   "scripts": {
-    "test": "node --test 'extension/test/*.test.js'"
+    "test": "node --test 'extension/test/*.test.js'",
+    "update-psl": "python3 scripts/update_psl.py"
   }
 }
