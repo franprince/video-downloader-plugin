@@ -93,7 +93,7 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
-            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://x/1",
+            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://93.184.216.34/1",
                                        "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
                                        "title": "Clip", "height": None})
             while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":
@@ -131,13 +131,13 @@ class HostTest(unittest.TestCase):
             for i in range(12):
                 write_message(proc.stdin, {
                     "id": 100 + i, "type": "probe",
-                    "url": f"https://untrusted.example/slow-probe-{i}.m3u8",
+                    "url": f"https://93.184.216.34/slow-probe-{i}.m3u8",
                     "kind": "stream", "streamKind": "file",
                 })
             time.sleep(0.1)
             write_message(proc.stdin, {
                 "id": 999, "type": "probe",
-                "url": "https://legit.example/legit-probe.mp4",
+                "url": "https://93.184.216.34/legit-probe.mp4",
                 "kind": "stream", "streamKind": "file",
             })
             replies = {}
@@ -171,9 +171,9 @@ class HostTest(unittest.TestCase):
             "FAKE_YTDLP_LOG": str(call_log),
         })
         frames = self.converse([
-            {"id": 1, "type": "probe", "url": "https://example.com/slow-probe-same.m3u8",
+            {"id": 1, "type": "probe", "url": "https://93.184.216.34/slow-probe-same.m3u8",
              "kind": "stream", "streamKind": "file"},
-            {"id": 2, "type": "probe", "url": "https://example.com/slow-probe-same.m3u8",
+            {"id": 2, "type": "probe", "url": "https://93.184.216.34/slow-probe-same.m3u8",
              "kind": "stream", "streamKind": "file"},
         ])
         self.assertTrue(self.reply(frames, 1)["ok"])
@@ -197,7 +197,7 @@ class HostTest(unittest.TestCase):
             for i in range(6):
                 write_message(proc.stdin, {
                     "id": 200 + i, "type": "probe",
-                    "url": f"https://untrusted.example/slow-probe-{i}.m3u8",
+                    "url": f"https://93.184.216.34/slow-probe-{i}.m3u8",
                     "kind": "stream", "streamKind": "file",
                 })
             time.sleep(0.1)
@@ -226,7 +226,7 @@ class HostTest(unittest.TestCase):
                                 stderr=self.stderr, env=self.env)
         try:
             write_message(proc.stdin, {
-                "id": 10, "type": "probe", "url": "https://example.com/hung.m3u8",
+                "id": 10, "type": "probe", "url": "https://93.184.216.34/hung.m3u8",
                 "kind": "stream", "streamKind": "file",
             })
             deadline = time.monotonic() + 5
@@ -286,7 +286,7 @@ class HostTest(unittest.TestCase):
             thread.start()
             try:
                 for i in range(1, 7):
-                    write_message(c2h_out, {"id": i, "type": "probe", "url": f"https://example.com/{i}",
+                    write_message(c2h_out, {"id": i, "type": "probe", "url": f"https://93.184.216.34/{i}",
                                             "kind": "site", "headers": {}, "cookies": []})
                 reveal_path = self.dl / "Clip.mp4"
                 reveal_sent = time.monotonic()

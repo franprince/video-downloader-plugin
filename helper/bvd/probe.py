@@ -1,5 +1,6 @@
 """Probe a URL with yt-dlp -J and summarize it for the popup."""
 
+import ipaddress
 import json
 import logging
 import os
@@ -8,12 +9,14 @@ import signal
 import subprocess
 import threading
 import time
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 
 from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
 from .hls import fetch_text, hls_summary
+from .netguard import validate_public_url
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +24,56 @@ _LOGIN = re.compile(r"Sign in|Private video|members-only|This video is private",
 _DRM = re.compile(r"\bDRM\b")
 _MAX_ERROR = 300
 _VIMEO_PAGE = re.compile(r"^https?://(?:www\.)?vimeo\.com/(?:channels/[\w-]+/)?(\d+)(?:/([\da-f]+))?/?(?:[?#].*)?$")
+_MULTI_PART_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.nz", "net.nz", "org.nz",
+    "com.br", "net.br", "org.br",
+    "com.cn", "net.cn", "org.cn",
+    "com.tw", "com.hk", "com.sg", "com.mx",
+    "co.kr", "co.in", "co.za", "co.id", "co.il",
+    "com.ar", "com.tr", "com.ua",
+})
+
+
+def _is_ip_host(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _site_key(host: str) -> str:
+    labels = host.split(".")
+    if len(labels) <= 2:
+        return host
+    last_two = ".".join(labels[-2:])
+    if last_two in _MULTI_PART_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return last_two
+
+
+def is_same_site(url_a: str | None, url_b: str | None) -> bool:
+    """Schemefully same-site check: matching http/https scheme and registrable site or exact IP/localhost host."""
+    if not isinstance(url_a, str) or not isinstance(url_b, str):
+        return False
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    if a.scheme not in ("http", "https") or a.scheme != b.scheme:
+        return False
+    host_a = (a.hostname or "").lower().rstrip(".")
+    host_b = (b.hostname or "").lower().rstrip(".")
+    if not host_a or not host_b:
+        return False
+    if host_a == host_b:
+        return True
+    if host_a == "localhost" or host_b == "localhost" or _is_ip_host(host_a) or _is_ip_host(host_b):
+        return False
+    if "." not in host_a or "." not in host_b:
+        return False
+    return _site_key(host_a) == _site_key(host_b)
 
 
 def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dict:
@@ -152,6 +205,11 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
               cancel_event: threading.Event | None = None) -> dict:
     if cancel_event and cancel_event.is_set():
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
+    try:
+        validate_public_url(req["url"])
+    except ValueError as e:
+        log.warning("refusing to probe %s: %s", req.get("url"), e)
+        return {"ok": False, "error": str(e), "drm": False}
     work_dir.mkdir(parents=True, exist_ok=True)
     cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
     try:
@@ -166,6 +224,12 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout, cancel_event)
         used = req
         player_url = vimeo_player_url(req["url"]) if info is None else None
+        if player_url:
+            try:
+                validate_public_url(player_url)
+            except ValueError as e:
+                log.warning("refusing to probe Vimeo fallback %s: %s", player_url, e)
+                player_url = None
         if player_url:
             # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
             # but public videos still work through the embed player.
@@ -205,8 +269,10 @@ def _add_hls_details(summary: dict, info: dict, req: dict, cookie_path: Path | N
     headers = dict(req.get("headers") or {})
     if req.get("referer") and not any(k.lower() == "referer" for k in headers):
         headers["Referer"] = req["referer"]
+    hls_cookies = cookie_path if is_same_site(req["url"], url) else None
     try:
-        hls = hls_summary(fetch_text(url, headers, cookie_path))
+        validate_public_url(url)
+        hls = hls_summary(fetch_text(url, headers, hls_cookies))
     except Exception as e:  # The probe result is still useful without these details.
         log.warning("could not read HLS playlist %s: %s", url, e)
         return

@@ -31,7 +31,7 @@ export class ProbeScheduler {
     const tab = this._tab(tabId);
     const existingActive = tab.active.get(item.key);
     if (existingActive) {
-      if (!priority) return;
+      if (!priority) return existingActive.promise;
       existingActive.cancelled = true;
       tab.active.delete(item.key);
       if (existingActive.requestId !== null) {
@@ -41,21 +41,25 @@ export class ProbeScheduler {
 
     const queuedIdx = tab.queue.findIndex((entry) => entry.item.key === item.key);
     if (queuedIdx !== -1) {
-      if (!priority) return;
-      tab.queue.splice(queuedIdx, 1);
+      if (!priority) return tab.queue[queuedIdx].promise;
+      const [removed] = tab.queue.splice(queuedIdx, 1);
+      removed.resolve();
     }
 
     if (priority || tab.active.size < this._maxConcurrentPerTab) {
-      this._start(tabId, tab, item, priority);
-    } else {
-      tab.queue.push({ item, priority });
+      return this._start(tabId, tab, item, priority);
     }
+    let resolve;
+    const promise = new Promise((res) => { resolve = res; });
+    tab.queue.push({ item, priority, promise, resolve });
+    return promise;
   }
 
   cancelTab(tabId) {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
-    tab.queue.length = 0;
+    const dropped = tab.queue.splice(0, tab.queue.length);
+    for (const queued of dropped) queued.resolve();
     const requestIds = [];
     for (const entry of tab.active.values()) {
       entry.cancelled = true;
@@ -76,31 +80,39 @@ export class ProbeScheduler {
     return this._tabs.get(tabId)?.queue.length ?? 0;
   }
 
-  async _start(tabId, tab, item, priority) {
-    const entry = { requestId: null, cancelled: false };
+  _start(tabId, tab, item, priority) {
+    const entry = { requestId: null, cancelled: false, promise: null };
     tab.active.set(item.key, entry);
-    try {
-      const reply = await this._runProbe(tabId, item, {
-        priority,
-        isCancelled: () => entry.cancelled,
-        onRequestId: (id) => {
-          entry.requestId = id;
-          if (entry.cancelled) this._cancelRequests([id]);
-        },
-      });
-      if (!entry.cancelled && reply) {
-        this._onResult(tabId, item.key, { ok: true, info: reply.info });
+    const promise = (async () => {
+      let result = null;
+      try {
+        const reply = await this._runProbe(tabId, item, {
+          priority,
+          isCancelled: () => entry.cancelled,
+          onRequestId: (id) => {
+            entry.requestId = id;
+            if (entry.cancelled) this._cancelRequests([id]);
+          },
+        });
+        if (!entry.cancelled && reply) {
+          result = { ok: true, info: reply.info };
+        }
+      } catch (err) {
+        if (!entry.cancelled) {
+          result = { ok: false, error: err.message, drm: !!err.reply?.drm };
+        }
+      } finally {
+        if (tab.active.get(item.key) === entry) {
+          tab.active.delete(item.key);
+        }
+        this._drain(tabId);
       }
-    } catch (err) {
-      if (!entry.cancelled) {
-        this._onResult(tabId, item.key, { ok: false, error: err.message, drm: !!err.reply?.drm });
+      if (result) {
+        await this._onResult(tabId, item.key, result);
       }
-    } finally {
-      if (tab.active.get(item.key) === entry) {
-        tab.active.delete(item.key);
-      }
-      this._drain(tabId);
-    }
+    })();
+    entry.promise = promise;
+    return promise;
   }
 
   _drain(tabId) {
@@ -108,7 +120,7 @@ export class ProbeScheduler {
     if (!tab) return;
     while (tab.active.size < this._maxConcurrentPerTab && tab.queue.length > 0) {
       const next = tab.queue.shift();
-      this._start(tabId, tab, next.item, next.priority);
+      this._start(tabId, tab, next.item, next.priority).finally(next.resolve);
     }
     this._cleanupTab(tabId);
   }

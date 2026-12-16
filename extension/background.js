@@ -6,8 +6,8 @@ import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
 import { broadcastState, buildPopupState } from "./lib/popup-state.js";
-import { ProbeScheduler } from "./lib/probes.js";
-import { cookieUrls, pickReplayHeaders, wireCookies } from "./lib/request.js";
+import { createProbeController, requestFields } from "./lib/probe.js";
+import { cookieUrlsForRequest, isLocalOrPrivateUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
@@ -61,29 +61,16 @@ chrome.webRequest.onErrorOccurred.addListener(forgetRequest, ALL_URLS);
 
 chrome.webRequest.onHeadersReceived.addListener(
   (d) => {
-    if (d.tabId < 0) return;
+    if (d.tabId < 0 || isLocalOrPrivateUrl(d.url)) return;
     const sent = requestHeaders.get(d.requestId);
     const media = classifyRequest({
       url: d.url, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
-    if (media) onStreamFound(d.tabId, media, sent);
+    if (media) probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent));
   },
   ALL_URLS,
   ["responseHeaders", "extraHeaders"],
 );
-
-async function onStreamFound(tabId, media, sent) {
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab) return;
-  const item = tabs.addStream(tabId, {
-    kind: media.kind, url: media.url, size: media.size, headers: pickReplayHeaders(sent), pageUrl: tab.url,
-    title: tab.title,
-  });
-  if (!item) return;
-  await addThumbnail(tabId, item.key);
-  if (!tabs.get(tabId, item.key)) return;
-  probe(tabId, item);
-}
 
 async function addThumbnail(tabId, key) {
   try {
@@ -107,7 +94,7 @@ async function matchUrl(url) {
 }
 
 async function checkSite(tabId, frameId, url) {
-  if (!/^https?:/.test(url)) return;
+  if (!/^https?:/.test(url) || isLocalOrPrivateUrl(url)) return;
   let extractor;
   try {
     extractor = await matchUrl(url);
@@ -130,7 +117,7 @@ async function checkOpenTabs() {
 
 chrome.webNavigation.onCommitted.addListener((d) => {
   if (d.frameId === 0) {
-    probes.cancelTab(d.tabId);
+    probeController.cancelTab(d.tabId);
     tabs.reset(d.tabId);
   }
   checkSite(d.tabId, d.frameId, d.url);
@@ -138,62 +125,47 @@ chrome.webNavigation.onCommitted.addListener((d) => {
 
 // Same-document navigations (YouTube moving between videos without a page load).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
-  if (d.frameId === 0) tabs.resetSite(d.tabId);
-  checkSite(d.tabId, d.frameId, d.url);
+  probeController.onHistoryStateUpdated(d);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  probes.cancelTab(tabId);
+  probeController.cancelTab(tabId);
   tabs.removeTab(tabId);
 });
 
 // ---------------------------------------------------------------- probing
 
-function requestFields(item) {
-  return {
-    url: item.url,
-    kind: item.source,
-    streamKind: item.source === "stream" ? item.kind : null,
-    extractor: item.extractor,
-    referer: item.referer,
-    headers: item.headers,
-  };
+async function cookieStoreId(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return null;
+  const stores = await chrome.cookies.getAllCookieStores().catch(() => []);
+  return stores.find((s) => s.tabIds?.includes(tabId))?.id ?? null;
 }
 
-async function collectCookies(urls) {
-  const lists = await Promise.all(cookieUrls(urls).map((url) => chrome.cookies.getAll({ url }).catch(() => [])));
-  return wireCookies(lists.flat());
+async function collectCookies({ targetUrl, pageUrl, tabId }) {
+  const urls = cookieUrlsForRequest({ targetUrl, pageUrl });
+  if (!urls.length) return [];
+  const storeId = await cookieStoreId(tabId);
+  const lists = await Promise.all(
+    urls.map((url) => chrome.cookies.getAll(storeId != null ? { url, storeId } : { url }).catch(() => [])),
+  );
+  return wireCookies(lists.flat(), { targetUrl, pageUrl });
 }
 
-const probes = new ProbeScheduler({
-  runProbe: async (_tabId, item, { priority, isCancelled, onRequestId }) => {
-    const cookies = await collectCookies([item.pageUrl, item.url]);
-    if (isCancelled()) return null;
-    return helper.request(
-      "probe",
-      { ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null, priority },
-      { onId: onRequestId },
-    );
-  },
-  cancelRequests: (requestIds) => {
-    helper.request("cancel_probe", { requestIds }).catch(() => {});
-  },
-  onResult: (tabId, key, result) => {
-    tabs.setProbe(tabId, key, result);
-  },
+const probeController = createProbeController({
+  tabs,
+  getTab: (tabId) => chrome.tabs.get(tabId),
+  addThumbnail,
+  collectCookies,
+  helper,
+  checkSite,
 });
 
 function probe(tabId, item, options) {
-  probes.enqueue(tabId, item, options);
+  return probeController.probe(tabId, item, options);
 }
 
 function reprobeAll() {
-  for (const [tabId, item] of tabs.allItems()) {
-    if (item.status === "ready") continue;
-    tabs.setProbing(tabId, item.key);
-    probe(tabId, item);
-  }
+  return probeController.reprobeAll();
 }
 
 // ---------------------------------------------------------------- badge
@@ -220,15 +192,16 @@ function startDownload(tabId, key, height) {
     title: item.info.title || item.title,
     height: height ?? null,
     useCookies: !!item.info.useCookies,
-    pageUrl: item.pageUrl,
   };
   downloads.create({ item, tabId, height: request.height, request });
-  launch(request);
+  launch(request, tabId);
 }
 
-async function launch(request) {
+async function launch(request, tabId) {
   try {
-    const cookies = request.useCookies ? await collectCookies([request.pageUrl, request.url]) : [];
+    const cookies = request.useCookies
+      ? await collectCookies({ targetUrl: request.url, pageUrl: request.pageUrl, tabId })
+      : [];
     await helper.request("download", { ...request, cookies });
   } catch (err) {
     downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
@@ -245,7 +218,7 @@ function retry(downloadId) {
     info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
   };
   downloads.create({ item, tabId: old.tabId, height: old.height, request });
-  launch(request);
+  launch(request, old.tabId);
 }
 
 downloads.onChange(() => broadcast());
