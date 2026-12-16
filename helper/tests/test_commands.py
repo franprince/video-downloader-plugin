@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 
 from bvd.commands import DONE_PRINT, PARTS_PRINT, PROGRESS_TEMPLATE, build_download_cmd, build_probe_cmd
+from bvd.ytdlp_plugins import PLUGIN_DIR
 
 URL = "https://vimeo.com/76979871"
 
@@ -47,6 +48,12 @@ class ProbeCmdTest(unittest.TestCase):
         self.assertEqual(build_probe_cmd(site(), None, ["python3", "fake.py"])[:3],
                          ["python3", "fake.py", "--ignore-config"])
 
+    def test_probe_and_download_load_the_same_compatibility_plugins(self):
+        probe = build_probe_cmd(site(), None)
+        download = build_download_cmd(site(), None, Path("/tmp/x"), False)
+        for command in (probe, download):
+            self.assertTrue(adjacent(command, "--plugin-dirs", str(PLUGIN_DIR)))
+
 
 class DownloadCmdTest(unittest.TestCase):
     def cmd(self, req=None, subs=True):
@@ -87,11 +94,23 @@ class DownloadCmdTest(unittest.TestCase):
     def test_download_subs_toggle(self):
         on = self.cmd(subs=True)
         self.assertIn("--embed-subs", on)
-        self.assertTrue(adjacent(on, "--sub-langs", "all,-live_chat"))
+        self.assertTrue(adjacent(on, "--sub-langs", "all,-live_chat,-danmaku"))
         self.assertNotIn("--write-auto-subs", on)
         off = self.cmd(subs=False)
         self.assertNotIn("--embed-subs", off)
         self.assertNotIn("--sub-langs", off)
+
+    def test_bilibili_comments_are_not_embedded_as_subtitles(self):
+        from yt_dlp import YoutubeDL, parse_options
+
+        options = parse_options(self.cmd(subs=True)[1:]).ydl_opts
+        subtitles = {
+            "en": [{"ext": "srt", "url": "https://example.com/captions.srt"}],
+            "danmaku": [{"ext": "xml", "url": "https://example.com/comments.xml"}],
+        }
+        with YoutubeDL(options) as ydl:
+            selected = ydl.process_subtitles("bilibili", subtitles, {})
+        self.assertEqual(set(selected), {"en"})
 
 
 if __name__ == "__main__":

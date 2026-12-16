@@ -36,6 +36,7 @@ extension/   MV3 extension, plain JS, no build step
 helper/      Python native messaging host, standard library only
   bvd_host.py     entry point Brave starts
   bvd/            framing, probing, downloads, matching, …
+  plugins/        repository-local yt-dlp compatibility fixes
 install.sh   registers the helper with Brave
 docs/        design, plan, manual checklist
 ```
@@ -46,3 +47,12 @@ docs/        design, plan, manual checklist
 python3 -m unittest discover -s helper/tests -t helper -v
 node --test 'extension/test/*.test.js'
 ```
+
+## Bilibili
+
+The helper includes a local backport of the [pending yt-dlp Bilibili extractor fix](https://github.com/yt-dlp/yt-dlp/pull/17898).
+It supports language-prefixed URLs such as `/en/video/` and reads video details from Bilibili's API when the page no longer includes them.
+Matching, probing and downloading all use the same plugin; the system yt-dlp installation is unchanged.
+Real captions can be embedded, while Bilibili's scrolling-comment XML (`danmaku`) is excluded because ffmpeg cannot embed it as subtitles.
+Bilibili's direct video and audio transfers use 16 parallel byte-range requests. Before downloading a selected stream, the plugin samples the provided mirrors away from the often-cached file prefix and chooses the fastest valid response. It verifies the length of every range and the complete file, so missing data cannot silently produce a finished download. No additional downloader is required.
+This takes effect on new downloads automatically; cancel and retry an already running transfer to use an updated plugin.
