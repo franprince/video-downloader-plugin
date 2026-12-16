@@ -33,6 +33,12 @@ test(".split button:focus-visible lifts focused split buttons above siblings", (
   assert.match(block, /\bz-index\s*:\s*1\b/i);
 });
 
+test("#list:focus-visible defines a high-contrast outline and offset", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*#list:focus-visible\s*\{/);
+  assert.match(block, /\boutline\s*:\s*2px\s+solid\s+#(?:ffffff|fff)\b/i);
+  assert.match(block, /\boutline-offset\s*:\s*2px\b/i);
+});
+
 test("prefers-reduced-motion disables .fill transitions and indeterminate slide animation", () => {
   const mediaBlock = extractBlock(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/);
 
