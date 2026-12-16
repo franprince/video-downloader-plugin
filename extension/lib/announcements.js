@@ -6,6 +6,7 @@ import { qualityLabel } from "./format.js";
 export const DRM_MESSAGE = "DRM-protected — can't be downloaded";
 export const LIVE_MESSAGE = "Live now — download once the archive is up";
 export const EMPTY_MESSAGE = "Waiting for media…";
+export const CONNECTING_MESSAGE = "Connecting to helper…";
 
 const HELPER_ERROR_STATUSES = new Set(["missing", "deps"]);
 
@@ -86,10 +87,14 @@ export function diffAnnouncements(prevState, nextState) {
   if (!nextState) return [];
   const events = [];
 
-  // 1. Helper errors (missing / deps): announce on initial open and on transitions.
+  // 1. Helper status: announce connecting politely, missing / deps assertively on initial open and transitions.
   const prevHelper = prevState?.helper ?? null;
   const nextHelper = nextState.helper ?? null;
-  if (nextHelper && HELPER_ERROR_STATUSES.has(nextHelper.status)) {
+  if (nextHelper?.status === "connecting") {
+    if (!prevState || prevHelper?.status !== "connecting") {
+      events.push({ politeness: "polite", text: CONNECTING_MESSAGE });
+    }
+  } else if (nextHelper && HELPER_ERROR_STATUSES.has(nextHelper.status)) {
     if (!prevState || !sameHelperError(prevHelper, nextHelper)) {
       events.push({ politeness: "assertive", text: formatHelperAnnouncement(nextHelper) });
     }

@@ -165,6 +165,31 @@ class RunProbeTest(unittest.TestCase):
         self.assertEqual(fetch.call_args.args[0], "https://cdn.bitfan.net/720.m3u8")
         self.assertEqual(fetch.call_args.args[2], cookie_file)
 
+    def test_hls_child_url_psl_cross_site_omits_cookies_and_same_site_keeps_them(self):
+        from bvd.probe import _add_hls_details
+        cookie_file = self.work / "cookies-test.txt"
+
+        for req_url, child_url in (
+            ("https://attacker.github.io/master.m3u8", "https://victim.github.io/720.m3u8"),
+            ("https://evil.com.pl/master.m3u8", "https://bank.com.pl/720.m3u8"),
+            ("https://attacker.pages.dev/master.m3u8", "https://victim.pages.dev/720.m3u8"),
+        ):
+            with self.subTest(req_url=req_url, child_url=child_url):
+                with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+                    info = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native", "url": child_url}]}
+                    summary = {"childUrls": [child_url], "live": False, "duration": None, "drm": False}
+                    _add_hls_details(summary, info, {"url": req_url, "kind": "stream"}, cookie_file)
+                self.assertEqual(fetch.call_args.args[0], child_url)
+                self.assertIsNone(fetch.call_args.args[2])
+
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            child_url = "https://cdn.example.com.pl/720.m3u8"
+            info = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native", "url": child_url}]}
+            summary = {"childUrls": [child_url], "live": False, "duration": None, "drm": False}
+            _add_hls_details(summary, info, {"url": "https://www.example.com.pl/watch", "kind": "stream"}, cookie_file)
+        self.assertEqual(fetch.call_args.args[0], child_url)
+        self.assertEqual(fetch.call_args.args[2], cookie_file)
+
     def test_rejects_non_public_urls_without_spawning_ytdlp(self):
         cases = (
             "http://127.0.0.1/video.m3u8",
@@ -372,6 +397,44 @@ class IsSameSiteTest(unittest.TestCase):
         self.assertFalse(is_same_site("https://attacker.example/", "http://127.0.0.1:8080/protected.m3u8"))
         self.assertFalse(is_same_site(None, "https://bitfan.net/a"))
         self.assertFalse(is_same_site("file:///etc/passwd", "file:///etc/hosts"))
+
+    def test_psl_private_icann_wildcards_exceptions_bare_and_idn(self):
+        # Private hosting suffixes
+        self.assertFalse(is_same_site("https://attacker.github.io/master.m3u8", "https://victim.github.io/720.m3u8"))
+        self.assertTrue(is_same_site("https://a.victim.github.io/master.m3u8", "https://b.victim.github.io/720.m3u8"))
+        self.assertFalse(is_same_site("https://attacker.pages.dev/a", "https://victim.pages.dev/b"))
+        self.assertTrue(is_same_site("https://www.victim.pages.dev/a", "https://cdn.victim.pages.dev/b"))
+        self.assertFalse(is_same_site("https://attacker.netlify.app/a", "https://victim.netlify.app/b"))
+        self.assertFalse(is_same_site("https://attacker.herokuapp.com/a", "https://victim.herokuapp.com/b"))
+
+        # Unlisted ICANN ccSLDs
+        self.assertFalse(is_same_site("https://evil.com.pl/master.m3u8", "https://bank.com.pl/720.m3u8"))
+        self.assertTrue(is_same_site("https://www.example.com.pl/watch", "https://cdn.example.com.pl/720.m3u8"))
+        self.assertFalse(is_same_site("https://evil.co.th/a", "https://bank.co.th/b"))
+        self.assertTrue(is_same_site("https://www.example.co.th/a", "https://cdn.example.co.th/b"))
+
+        # Wildcard (*.ck, *.kawasaki.jp) and exception (!www.ck, !city.kawasaki.jp) rules
+        self.assertFalse(is_same_site("https://a.foo.ck/x", "https://b.foo.ck/y"))
+        self.assertTrue(is_same_site("https://sub1.a.foo.ck/x", "https://sub2.a.foo.ck/y"))
+        self.assertTrue(is_same_site("https://www.ck/x", "https://sub.www.ck/y"))
+        self.assertTrue(is_same_site("https://a.www.ck/x", "https://b.www.ck/y"))
+        self.assertFalse(is_same_site("https://www.ck/x", "https://other.ck/y"))
+        self.assertFalse(is_same_site("https://a.other.kawasaki.jp/x", "https://b.other.kawasaki.jp/y"))
+        self.assertTrue(is_same_site("https://city.kawasaki.jp/x", "https://cdn.city.kawasaki.jp/y"))
+
+        # Bare public suffixes never match any other host
+        self.assertFalse(is_same_site("https://github.io/a", "https://attacker.github.io/b"))
+        self.assertFalse(is_same_site("https://co.uk/a", "https://foo.co.uk/b"))
+        self.assertFalse(is_same_site("https://github.io/a", "https://co.uk/b"))
+        self.assertFalse(is_same_site("https://foo.ck/a", "https://a.foo.ck/b"))
+        self.assertFalse(is_same_site("https://foo.ck/a", "https://bar.ck/b"))
+        self.assertTrue(is_same_site("https://github.io/a", "https://github.io/b"))
+
+        # IDN / punycode normalization and trailing dots
+        self.assertTrue(is_same_site("https://a.食狮.公司.cn/x", "https://b.食狮.公司.cn/y"))
+        self.assertTrue(is_same_site("https://a.食狮.公司.cn/x", "https://b.xn--85x722f.xn--55qx5d.cn./y"))
+        self.assertFalse(is_same_site("https://evil.公司.cn/x", "https://bank.公司.cn/y"))
+        self.assertFalse(is_same_site("https://ATTACKER.GITHUB.IO./page", "https://victim.github.io/video.m3u8"))
 
 
 class VimeoPlayerUrlTest(unittest.TestCase):
