@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createTabThumbnailCache, readPageMeta } from "../lib/pagemeta.js";
+import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "../lib/pagemeta.js";
 
 function withFakeDocument({ baseURI = "https://example.com/videos/1", title = "Sample", posters = [], metaImage = null }, fn) {
   const prev = globalThis.document;
@@ -28,12 +28,24 @@ function withFakeDocument({ baseURI = "https://example.com/videos/1", title = "S
   }
 }
 
-test("readPageMeta allows http and https poster and og:image URLs", () => {
+test("readPageMeta extracts http and https poster and og:image candidates in priority order", () => {
   const httpsRes = withFakeDocument({ posters: ["https://cdn.example.com/poster.jpg"] }, () => readPageMeta());
-  assert.deepEqual(httpsRes, { title: "Sample", thumbnail: "https://cdn.example.com/poster.jpg" });
+  assert.deepEqual(httpsRes, { title: "Sample", thumbnails: ["https://cdn.example.com/poster.jpg"] });
+  assert.equal(pickThumbnail(httpsRes), "https://cdn.example.com/poster.jpg");
 
   const httpRes = withFakeDocument({ metaImage: "http://cdn.example.com/og.jpg" }, () => readPageMeta());
-  assert.deepEqual(httpRes, { title: "Sample", thumbnail: "http://cdn.example.com/og.jpg" });
+  assert.deepEqual(httpRes, { title: "Sample", thumbnails: ["http://cdn.example.com/og.jpg"] });
+  assert.equal(pickThumbnail(httpRes), "http://cdn.example.com/og.jpg");
+
+  const bothRes = withFakeDocument(
+    { posters: ["https://cdn.example.com/poster.jpg"], metaImage: "https://cdn.example.com/og.jpg" },
+    () => readPageMeta(),
+  );
+  assert.deepEqual(bothRes, {
+    title: "Sample",
+    thumbnails: ["https://cdn.example.com/poster.jpg", "https://cdn.example.com/og.jpg"],
+  });
+  assert.equal(pickThumbnail(bothRes), "https://cdn.example.com/poster.jpg");
 });
 
 test("readPageMeta resolves relative URLs against http/https baseURI and rejects non-http baseURI", () => {
@@ -41,19 +53,22 @@ test("readPageMeta resolves relative URLs against http/https baseURI and rejects
     { baseURI: "https://example.com/watch/1", posters: ["../thumbs/1.jpg"] },
     () => readPageMeta(),
   );
-  assert.equal(relativeOnHttps.thumbnail, "https://example.com/thumbs/1.jpg");
+  assert.deepEqual(relativeOnHttps.thumbnails, ["https://example.com/thumbs/1.jpg"]);
+  assert.equal(pickThumbnail(relativeOnHttps), "https://example.com/thumbs/1.jpg");
 
   const relativeOnHttp = withFakeDocument(
     { baseURI: "http://example.com/watch/1", metaImage: "/og.png" },
     () => readPageMeta(),
   );
-  assert.equal(relativeOnHttp.thumbnail, "http://example.com/og.png");
+  assert.deepEqual(relativeOnHttp.thumbnails, ["http://example.com/og.png"]);
+  assert.equal(pickThumbnail(relativeOnHttp), "http://example.com/og.png");
 
   const relativeOnFile = withFakeDocument(
     { baseURI: "file:///tmp/page.html", posters: ["canary-thumb.png"] },
     () => readPageMeta(),
   );
-  assert.equal(relativeOnFile.thumbnail, null);
+  assert.deepEqual(relativeOnFile.thumbnails, []);
+  assert.equal(pickThumbnail(relativeOnFile), null);
 });
 
 test("readPageMeta rejects unsafe schemes in poster and og:image", () => {
@@ -68,10 +83,10 @@ test("readPageMeta rejects unsafe schemes in poster and og:image", () => {
 
   for (const url of unsafeUrls) {
     const fromPoster = withFakeDocument({ posters: [url] }, () => readPageMeta());
-    assert.equal(fromPoster.thumbnail, null, `poster should reject ${url}`);
+    assert.deepEqual(fromPoster.thumbnails, [], `poster should reject ${url}`);
 
     const fromMeta = withFakeDocument({ metaImage: url }, () => readPageMeta());
-    assert.equal(fromMeta.thumbnail, null, `meta should reject ${url}`);
+    assert.deepEqual(fromMeta.thumbnails, [], `meta should reject ${url}`);
   }
 });
 
@@ -80,10 +95,11 @@ test("readPageMeta falls back to safe og:image when video poster has unsafe sche
     { posters: ["file:///tmp/canary-thumb.png"], metaImage: "https://cdn.example.com/safe.jpg" },
     () => readPageMeta(),
   );
-  assert.equal(res.thumbnail, "https://cdn.example.com/safe.jpg");
+  assert.deepEqual(res.thumbnails, ["https://cdn.example.com/safe.jpg"]);
+  assert.equal(pickThumbnail(res), "https://cdn.example.com/safe.jpg");
 });
 
-test("readPageMeta rejects localhost, loopback, link-local, and private network URLs", () => {
+test("pickThumbnail rejects localhost, loopback, link-local, and private network URLs and falls back to public og:image", () => {
   const privateUrls = [
     "http://127.0.0.1:8080/thumb-canary.png",
     "http://localhost:8080/thumb-canary.png",
@@ -106,32 +122,54 @@ test("readPageMeta rejects localhost, loopback, link-local, and private network 
 
   for (const url of privateUrls) {
     const fromPoster = withFakeDocument({ posters: [url] }, () => readPageMeta());
-    assert.equal(fromPoster.thumbnail, null, `poster should reject ${url}`);
+    assert.equal(pickThumbnail(fromPoster), null, `poster should reject ${url}`);
 
     const fromMeta = withFakeDocument({ metaImage: url }, () => readPageMeta());
-    assert.equal(fromMeta.thumbnail, null, `meta should reject ${url}`);
+    assert.equal(pickThumbnail(fromMeta), null, `meta should reject ${url}`);
   }
 
   const relativeOnLoopback = withFakeDocument(
     { baseURI: "http://127.0.0.1:8080/page.html", posters: ["thumb-canary.png"] },
     () => readPageMeta(),
   );
-  assert.equal(relativeOnLoopback.thumbnail, null);
+  assert.deepEqual(relativeOnLoopback.thumbnails, ["http://127.0.0.1:8080/thumb-canary.png"]);
+  assert.equal(pickThumbnail(relativeOnLoopback), null);
 
   const fallback = withFakeDocument(
     { posters: ["http://127.0.0.1:8080/thumb-canary.png"], metaImage: "https://cdn.example.com/public.jpg" },
     () => readPageMeta(),
   );
-  assert.equal(fallback.thumbnail, "https://cdn.example.com/public.jpg");
+  assert.deepEqual(fallback.thumbnails, [
+    "http://127.0.0.1:8080/thumb-canary.png",
+    "https://cdn.example.com/public.jpg",
+  ]);
+  assert.equal(pickThumbnail(fallback), "https://cdn.example.com/public.jpg");
+
+  assert.equal(pickThumbnail(null), null);
+  assert.equal(pickThumbnail(undefined), null);
+  assert.equal(pickThumbnail({}), null);
+  assert.equal(pickThumbnail({ thumbnails: ["file:///tmp/canary.png", 123, null] }), null);
 });
 
 test("readPageMeta remains self-contained when serialized for executeScript", () => {
   const standalone = new Function(`return (${readPageMeta.toString()});`)();
-  const rejected = withFakeDocument({ posters: ["http://127.0.0.1:8080/thumb-canary.png"] }, () => standalone());
-  assert.equal(rejected.thumbnail, null);
+  const privateOnly = withFakeDocument({ posters: ["http://127.0.0.1:8080/thumb-canary.png"] }, () => standalone());
+  assert.deepEqual(privateOnly, { title: "Sample", thumbnails: ["http://127.0.0.1:8080/thumb-canary.png"] });
+  assert.equal(pickThumbnail(privateOnly), null);
+
+  const fallback = withFakeDocument(
+    { posters: ["http://127.0.0.1:8080/thumb-canary.png"], metaImage: "https://cdn.example.com/public.jpg" },
+    () => standalone(),
+  );
+  assert.deepEqual(fallback, {
+    title: "Sample",
+    thumbnails: ["http://127.0.0.1:8080/thumb-canary.png", "https://cdn.example.com/public.jpg"],
+  });
+  assert.equal(pickThumbnail(fallback), "https://cdn.example.com/public.jpg");
 
   const accepted = withFakeDocument({ posters: ["https://cdn.example.com/poster.jpg"] }, () => standalone());
-  assert.equal(accepted.thumbnail, "https://cdn.example.com/poster.jpg");
+  assert.deepEqual(accepted, { title: "Sample", thumbnails: ["https://cdn.example.com/poster.jpg"] });
+  assert.equal(pickThumbnail(accepted), "https://cdn.example.com/poster.jpg");
 });
 
 test("createTabThumbnailCache coalesces concurrent lookups per tab", async () => {

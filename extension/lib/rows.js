@@ -22,7 +22,3 @@ export function buildSections(items, downloads) {
   if (recent.length) sections.push({ id: "recent", title: "Recent downloads", rows: recent });
   return sections;
 }
-
-export function buildRows(items, downloads) {
-  return buildSections(items, downloads).flatMap((section) => section.rows);
-}

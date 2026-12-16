@@ -49,8 +49,32 @@ test("prefers-reduced-motion disables .fill transitions and indeterminate slide 
   assert.match(indeterminateBlock, /\banimation\s*:\s*none\b/i);
   assert.match(indeterminateBlock, /\bleft\s*:\s*0\b/i);
   assert.match(indeterminateBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
+  assert.match(indeterminateBlock, /\btransform\s*:\s*none\b/i);
   assert.match(indeterminateBlock, /\bbackground-image\s*:\s*repeating-linear-gradient\(/i);
   assert.doesNotMatch(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
+});
+
+test("progress bars composite with CSS transforms and layout/paint containment", () => {
+  const barBlock = extractBlock(css, /(?:^|\n)\s*\.bar\s*\{/);
+  assert.match(barBlock, /\bcontain\s*:\s*layout\s+paint\b/i);
+
+  const fillBlock = extractBlock(css, /(?:^|\n)\s*\.fill\s*\{/);
+  assert.match(fillBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
+  assert.match(fillBlock, /\btransform-origin\s*:\s*left\s+center\b/i);
+  assert.match(fillBlock, /\btransition\s*:\s*transform\s+0\.3s\b/i);
+  assert.match(fillBlock, /\bwill-change\s*:\s*transform\b/i);
+  assert.doesNotMatch(fillBlock, /\btransition\s*:[^;]*\bwidth\b/i);
+
+  const indeterminateBlock = extractBlock(css, /(?:^|\n)\s*\.bar\.indeterminate\s+\.fill\s*\{/);
+  assert.match(indeterminateBlock, /\bleft\s*:\s*0\b/i);
+  assert.match(indeterminateBlock, /\bwidth\s*:\s*35%\s*(?:;|$)/i);
+  assert.match(indeterminateBlock, /\banimation\s*:\s*slide\s+1\.2s\s+ease-in-out\s+infinite\b/i);
+  assert.match(indeterminateBlock, /\bwill-change\s*:\s*transform\b/i);
+
+  const slideBlock = extractBlock(css, /@keyframes\s+slide\s*\{/);
+  assert.match(slideBlock, /\btransform\s*:\s*translateX\(-100%\)/i);
+  assert.match(slideBlock, /\btransform\s*:\s*translateX\(285\.714%\)/i);
+  assert.doesNotMatch(slideBlock, /\bleft\s*:/i);
 });
 
 test(".banner.connecting uses calm card styling without an error border", () => {
@@ -59,9 +83,21 @@ test(".banner.connecting uses calm card styling without an error border", () => 
   assert.match(block, /\bborder-color\s*:\s*transparent\b/i);
 });
 
+test(".banner code wraps at word boundaries without word-break: break-all", () => {
+  const block = extractBlock(css, /\.banner\s+code\s*\{/);
+  assert.match(block, /\boverflow-wrap\s*:\s*anywhere\b/i);
+  assert.doesNotMatch(block, /\bword-break\s*:\s*break-all\b/i);
+});
+
 test(".actions .reveal right-aligns Show in folder", () => {
   const block = extractBlock(css, /\.actions\s+\.reveal\s*\{/);
   assert.match(block, /\bmargin-left\s*:\s*auto\b/i);
+});
+
+test(".error spans full row width by default without a .actions.has-error-details override", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.error\s*\{/);
+  assert.match(block, /\bflex\s*:\s*1\s+1\s+100%\s*(?:;|$)/i);
+  assert.doesNotMatch(css, /\.actions\.has-error-details\b/);
 });
 
 test(".error.expanded removes the two-line clamp inline", () => {
@@ -318,8 +354,20 @@ test(".split wraps within container width to avoid horizontal overflow", () => {
   assert.match(block, /\bmax-width\s*:\s*100%\s*(?:;|$)/i);
 });
 
-test("narrow viewport media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
-  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)\s*\{/);
+test("ready-item .actions unifies right alignment for .quality and wrapped .split controls", () => {
+  const actionsQualityBlock = extractBlock(css, /\.actions:has\(\s*>\s*\.quality\s*\)\s*\{/);
+  assert.match(actionsQualityBlock, /\bjustify-content\s*:\s*flex-end\b/i);
+
+  const qualityBlock = extractBlock(css, /(?:^|\n)\s*\.quality\s*\{/);
+  assert.doesNotMatch(qualityBlock, /\bmargin-left\s*:\s*auto\b/i);
+
+  const qualitySplitBlock = extractBlock(css, /\.quality\s*\+\s*\.split\s*\{/);
+  assert.match(qualitySplitBlock, /\bmargin-left\s*:\s*0(?:px)?\s*(?:;|$)/i);
+});
+
+test("font-relative 22.5em media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
+  assert.doesNotMatch(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)/i);
+  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*22\.5em\s*\)\s*\{/);
 
   const cardBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.card\s*\{/);
   assert.match(cardBlock, /\bflex-direction\s*:\s*column\b/i);
@@ -331,4 +379,28 @@ test("narrow viewport media query stacks cards, compacts thumbnails, and removes
 
   const titleClearanceBlock = extractBlock(mediaBlock, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
   assert.match(titleClearanceBlock, /\bpadding-right\s*:\s*0(?:px)?\s*(?:;|$)/i);
+});
+
+test(".primary hover style keeps base accent background for aria-disabled=\"true\" buttons", () => {
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.primary:hover\s*\{/);
+
+  const primaryHover = extractBlock(css, /(?:^|\n)\s*\.primary:not\(:disabled\):hover\s*\{/);
+  assert.match(primaryHover, /\bbackground\s*:\s*var\(--accent-hover\)/i);
+
+  const primaryAriaDisabledHover = extractBlock(
+    css,
+    /(?:^|\n)\s*\.primary\[aria-disabled="true"\]:hover\s*\{/,
+  );
+  assert.match(primaryAriaDisabledHover, /\bbackground\s*:\s*var\(--accent\)/i);
+});
+
+test("main and quality menus declare bottom scroll offsets so card edges and focus rings stay unclipped", () => {
+  const mainBlock = extractBlock(css, /(?:^|\n)\s*main\s*\{/);
+  assert.ok(parsePx(mainBlock, "scroll-padding-bottom") >= 8);
+
+  const menuBlock = extractBlock(css, /(?:^|\n)\s*\.menu\s*\{/);
+  assert.ok(parsePx(menuBlock, "scroll-margin-bottom") >= 9);
+
+  const menuButtonBlock = extractBlock(css, /(?:^|\n)\s*\.menu\s+button\s*\{/);
+  assert.ok(parsePx(menuButtonBlock, "scroll-margin-bottom") >= 9);
 });

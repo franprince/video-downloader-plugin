@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .commands import build_probe_cmd, validate_headers
 from .cookiefile import write_cookie_file
-from .hls import FetchCancelled, fetch_text, hls_summary
+from .hls import FetchCancelled, fetch_text, hls_summary, probe_hls
 from .netguard import is_public_ip, validate_public_url
 from .procgroup import terminate_process_group
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
@@ -305,25 +305,80 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
     return info, ""
 
 
+def _title_from_url(url: str) -> str:
+    try:
+        stem = Path(urllib.parse.unquote(urllib.parse.urlsplit(url).path)).stem
+    except ValueError:
+        return ""
+    return stem if stem and stem not in (".", "..") else ""
+
+
 def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 30,
               cancel_event: threading.Event | None = None, *, proxy_url: str | None = None) -> dict:
     if cancel_event and cancel_event.is_set():
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     try:
         req_addrs = validate_public_url(req["url"])
-        validate_headers(req.get("headers"), req.get("referer"))
+        headers, referer = validate_headers(req.get("headers"), req.get("referer"))
     except ValueError as e:
         log.warning("refusing to probe %s: %s", req.get("url"), e)
         return {"ok": False, "error": str(e), "drm": False}
     work_dir.mkdir(parents=True, exist_ok=True)
     cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
-    ephemeral_proxy = SSRFGuardProxy() if proxy_url is None else None
-    active_proxy_url = proxy_url if proxy_url is not None else ephemeral_proxy.url
+    ephemeral_proxy: SSRFGuardProxy | None = None
     try:
+        deadline = time.monotonic() + timeout
         youtube = (req.get("extractor") or "").startswith("Youtube")
         # yt-dlp warns that account cookies can get a YouTube account flagged, so
         # YouTube goes without them unless the video needs a login.
         use_cookies = cookie_path is not None and not youtube
+
+        if req.get("kind") == "stream" and req.get("streamKind") == "hls":
+            hls_headers = dict(headers)
+            if referer:
+                hls_headers["Referer"] = referer
+            try:
+                hls_info = probe_hls(
+                    req["url"],
+                    hls_headers,
+                    cookie_path if use_cookies else None,
+                    timeout=deadline - time.monotonic(),
+                    pinned_addrs=req_addrs,
+                    cancel_event=cancel_event,
+                    same_site=is_same_site,
+                )
+            except FetchCancelled as e:
+                raise _Cancelled from e
+            except TimeoutError as e:
+                raise _Timeout from e
+            except ValueError as e:
+                log.warning("refusing to probe %s: %s", req.get("url"), e)
+                return {"ok": False, "error": str(e), "drm": False}
+            if hls_info is not None:
+                summary = {
+                    "isPlaylist": False,
+                    "title": req.get("title") or _title_from_url(req["url"]),
+                    "thumbnail": None,
+                    "duration": hls_info["duration"],
+                    "extractor": "Generic",
+                    "live": hls_info["live"],
+                    "drm": hls_info["drm"],
+                    "heights": hls_info["heights"],
+                    "childUrls": hls_info["childUrls"],
+                    "useCookies": use_cookies,
+                    "url": req["url"],
+                    "referer": req.get("referer"),
+                }
+                return {"ok": True, "info": summary}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _Timeout
+            timeout = remaining
+
+        if proxy_url is None:
+            ephemeral_proxy = SSRFGuardProxy()
+        active_proxy_url = proxy_url if proxy_url is not None else ephemeral_proxy.url
+
         info, output = _ytdlp_json(
             build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd),
             timeout, cancel_event, proxy_url=active_proxy_url,
