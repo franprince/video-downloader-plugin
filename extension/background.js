@@ -1,6 +1,7 @@
 // Service worker: finds videos (path A: yt-dlp extractor match, path B: stream sniffing),
 // keeps the badge up to date, and relays between the popup and the native helper.
 
+import { createCookieStoreCache } from "./lib/cookie-store.js";
 import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
@@ -163,6 +164,7 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
   thumbnailCache.clear(tabId);
+  cookieStoreCache.clear(tabId);
   siteMatcher.onTabRemoved(tabId);
   probeController.onTabRemoved(tabId);
   tabs.removeTab(tabId);
@@ -170,10 +172,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // ---------------------------------------------------------------- probing
 
+const cookieStoreCache = createCookieStoreCache({
+  getAllCookieStores: () => chrome.cookies.getAllCookieStores(),
+});
+
 async function cookieStoreId(tabId) {
-  if (typeof tabId !== "number" || tabId < 0) return null;
-  const stores = await chrome.cookies.getAllCookieStores().catch(() => []);
-  return stores.find((s) => s.tabIds?.includes(tabId))?.id ?? null;
+  return cookieStoreCache.get(tabId);
 }
 
 async function collectCookies({ targetUrl, pageUrl, tabId }) {
