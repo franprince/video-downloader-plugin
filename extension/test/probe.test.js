@@ -419,5 +419,7 @@ test("hidden streams added via onStreamFound emit 0 onChange events on site-matc
   }
 
   assert.deepEqual(changed, []);
-  assert.equal(tabs.allItems().length, 11);
+  // The hidden streams are still stored, just not announced.
+  assert.equal(tabs.items(1).length, 1);
+  for (let i = 0; i < 10; i++) assert.ok(tabs.get(1, `https://cdn.example.com/hidden-${i}.m3u8`));
 });
