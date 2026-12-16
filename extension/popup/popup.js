@@ -15,7 +15,7 @@ list.setAttribute("tabindex", "-1");
 let port;
 let tabId;
 const menuController = createMenuController({ doc: document });
-const rendered = new Map(); // row key -> {signature, element, refs}
+const rendered = new Map(); // row key -> {signature, element, refs, lastPercent, lastSpeed}
 
 function send(msg) {
   port.postMessage(msg);
@@ -164,15 +164,28 @@ function rowView(row) {
           actions,
           onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
         });
-        return { element, refs };
+        return {
+          element,
+          refs,
+          lastPercent: d.state === "downloading" ? d.percent : undefined,
+          lastSpeed: d.state === "downloading" ? d.speed : undefined,
+        };
       },
-      patch: (refs) => {
+      patch: (entry) => {
+        const { refs } = entry;
         if (d.state !== "downloading" || !refs.bar) return;
-        const pctValue = Math.floor(d.percent);
-        refs.bar.setAttribute("aria-valuenow", String(pctValue));
-        refs.fill.style.width = `${d.percent}%`;
-        refs.pct.textContent = `${pctValue}%`;
-        refs.speed.textContent = formatSpeed(d.speed);
+        if (entry.lastPercent === d.percent && entry.lastSpeed === d.speed) return;
+        if (entry.lastPercent !== d.percent) {
+          const pctValue = Math.floor(d.percent);
+          refs.bar.setAttribute("aria-valuenow", String(pctValue));
+          refs.fill.setAttribute("style", `width: ${d.percent}%`);
+          refs.pct.textContent = `${pctValue}%`;
+          entry.lastPercent = d.percent;
+        }
+        if (entry.lastSpeed !== d.speed) {
+          refs.speed.textContent = formatSpeed(d.speed);
+          entry.lastSpeed = d.speed;
+        }
       },
     };
   }
@@ -296,16 +309,17 @@ function render(state) {
     const view = views[index];
     let entry = rendered.get(view.key);
     if (!entry || entry.signature !== view.signature) {
-      const { element, refs } = view.build();
-      entry?.element.replaceWith(element);
-      entry = { signature: view.signature, element, refs };
+      const built = view.build();
+      entry?.element.replaceWith(built.element);
+      entry = { signature: view.signature, ...built };
       rendered.set(view.key, entry);
     } else {
-      view.patch?.(entry.refs);
+      view.patch?.(entry);
     }
     const currentAtIndex = list.children[index];
     if (currentAtIndex !== entry.element) {
-      list.insertBefore(entry.element, currentAtIndex ?? null);
+      if (currentAtIndex) list.insertBefore(entry.element, currentAtIndex);
+      else list.append(entry.element);
     }
   }
   empty.hidden = views.length > 0;
