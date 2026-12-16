@@ -33,8 +33,19 @@ header {
   font-weight: 600;
   border-bottom: 1px solid #2f3136;
 }
+header h1 { margin: 0; font-size: inherit; font-weight: inherit; }
 
 main { padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+
+.card-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card-list[hidden] { display: none; }
 
 .card {
   position: relative;
@@ -68,12 +79,13 @@ main { padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 
 .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 
+h2.title { margin: 0; font-size: inherit; font-weight: inherit; }
 .title {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  padding-right: 18px;
+  padding-right: 24px;
   word-break: break-word;
 }
 .tag {
@@ -103,6 +115,11 @@ main { padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 }
 
 button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   font: inherit;
   font-weight: 600;
   color: #fff;
@@ -128,18 +145,18 @@ button:disabled { opacity: 0.45; cursor: default; }
 /* Quality choices wrap onto their own line inside the card, so the popup can't clip them. */
 .menu { flex-basis: 100%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .menu[hidden] { display: none; }
-.menu button { background: var(--tag); font-weight: 500; padding: 3px 10px; }
+.menu button { background: var(--tag); font-weight: 500; padding: 4px 10px; }
 .menu button:hover { background: var(--accent); }
 
 .dismiss {
   position: absolute;
   top: 4px;
   right: 4px;
-  padding: 0 6px;
+  padding: 0;
   background: none;
   color: var(--muted);
   font-size: 16px;
-  line-height: 20px;
+  line-height: 1;
 }
 .dismiss:hover { color: var(--text); background: none; }
 
@@ -169,7 +186,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .speed { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; min-width: 58px; text-align: right; }
 
 .banner {
-  margin: 8px;
+  margin: 0;
   padding: 10px 12px;
   border-radius: var(--radius);
   background: #3b2224;
