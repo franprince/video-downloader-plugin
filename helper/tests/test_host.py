@@ -313,6 +313,65 @@ class HostTest(unittest.TestCase):
                 h2c_in.close()
                 h2c_out.close()
 
+    def test_match_does_not_block_hello_or_reveal(self):
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        match_started = threading.Event()
+        release_match = threading.Event()
+        revealed: list[Path] = []
+
+        def slow_match(url: str) -> str | None:
+            match_started.set()
+            release_match.wait(timeout=2.0)
+            return "Vimeo"
+
+        with (
+            mock.patch("bvd.matching.match_url", side_effect=slow_match),
+            mock.patch("bvd.host.find_tools", return_value={"ytDlp": "1", "ffmpeg": "1", "node": "1"}),
+            mock.patch("bvd.host.reveal", side_effect=revealed.append),
+        ):
+            host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+            thread = threading.Thread(target=host.run, daemon=True)
+            thread.start()
+            try:
+                write_message(c2h_out, {"id": 1, "type": "match", "url": "https://vimeo.com/76979871"})
+                self.assertTrue(match_started.wait(timeout=2.0), "match handler did not start")
+
+                reveal_path = self.dl / "Clip.mp4"
+                t_start = time.monotonic()
+                write_message(c2h_out, {"id": 2, "type": "hello"})
+                write_message(c2h_out, {"id": 3, "type": "reveal", "path": str(reveal_path)})
+
+                replies: dict[int, dict] = {}
+                while 2 not in replies or 3 not in replies:
+                    frame = read_message(h2c_in)
+                    self.assertIsNotNone(frame)
+                    replies[frame["id"]] = frame
+
+                elapsed = time.monotonic() - t_start
+                self.assertLess(elapsed, 0.3, f"hello/reveal stalled for {elapsed:.3f}s behind slow match")
+                self.assertNotIn(1, replies, "match should still be blocked until released")
+                self.assertTrue(replies[2]["ok"])
+                self.assertEqual(replies[3], {"id": 3, "ok": True})
+                self.assertEqual(revealed, [reveal_path])
+
+                release_match.set()
+                frame = read_message(h2c_in)
+                self.assertEqual(frame, {"id": 1, "ok": True, "extractor": "Vimeo"})
+            finally:
+                release_match.set()
+                c2h_out.close()
+                thread.join(timeout=10)
+                c2h_in.close()
+                h2c_in.close()
+                h2c_out.close()
+
 
 if __name__ == "__main__":
     unittest.main()
