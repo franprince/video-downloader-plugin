@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -31,6 +32,7 @@ class _Download:
         self.temp = temp
         self.process: subprocess.Popen | None = None
         self.cancelled = False
+        self.kill_started = False
 
 
 class DownloadManager:
@@ -51,21 +53,49 @@ class DownloadManager:
         threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
     def cancel(self, download_id: str) -> None:
+        process = None
         with self._lock:
             download = self._active.get(download_id)
             if download:
                 download.cancelled = True
-                process = download.process
-            else:
-                process = None
-        if process:
-            _kill_group(process)
+                if download.process is not None and not download.kill_started:
+                    download.kill_started = True
+                    process = download.process
+        if process is not None:
+            _signal_group(process, signal.SIGTERM)
+            threading.Thread(
+                target=_escalate_kill,
+                args=(process,),
+                name=f"kill-{download_id}",
+                daemon=True,
+            ).start()
 
     def cancel_all(self) -> None:
+        processes: list[subprocess.Popen] = []
+        to_signal: list[subprocess.Popen] = []
         with self._lock:
-            ids = list(self._active)
-        for download_id in ids:
-            self.cancel(download_id)
+            for download in self._active.values():
+                download.cancelled = True
+                if download.process is not None:
+                    processes.append(download.process)
+                    if not download.kill_started:
+                        download.kill_started = True
+                        to_signal.append(download.process)
+        for process in to_signal:
+            _signal_group(process, signal.SIGTERM)
+        deadline = time.monotonic() + _KILL_GRACE_SECONDS
+        for process in processes:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                try:
+                    process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+        for process in processes:
+            if process.poll() is None:
+                _signal_group(process, signal.SIGKILL)
+        for process in processes:
+            process.wait()
 
     def _send(self, download: _Download, event: dict) -> None:
         self._emit({**event, "downloadId": download.req["downloadId"]})
@@ -225,11 +255,17 @@ def sweep_stale_work_dirs(base: Path) -> None:
             child.unlink(missing_ok=True)
 
 
-def _kill_group(process: subprocess.Popen) -> None:
+def _signal_group(process: subprocess.Popen, sig: int) -> None:
+    if process.poll() is not None:
+        return
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(process.pid, sig)
     except ProcessLookupError:
         pass
+
+
+def _escalate_kill(process: subprocess.Popen) -> None:
+    try:
+        process.wait(timeout=_KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _signal_group(process, signal.SIGKILL)

@@ -56,13 +56,44 @@ export function buildPopupState({ helper, items, downloads }) {
 }
 
 export function broadcastState(popups, stateFor, targetTabId = null) {
+  const snapshots = new Map();
   for (const [port, tabId] of popups) {
     if (tabId === null) continue;
     if (targetTabId !== null && tabId !== targetTabId) continue;
+    let state = snapshots.get(tabId);
+    if (!snapshots.has(tabId)) {
+      state = stateFor(tabId);
+      snapshots.set(tabId, state);
+    }
     try {
-      port.postMessage(stateFor(tabId));
+      port.postMessage(state);
     } catch {
       popups.delete(port);
     }
   }
+}
+
+export function broadcastProgress(popups, { downloadId, percent, speed }) {
+  const msg = { type: "progress", downloadId, percent, speed };
+  for (const [port, tabId] of popups) {
+    if (tabId === null) continue;
+    try {
+      port.postMessage(msg);
+    } catch {
+      popups.delete(port);
+    }
+  }
+}
+
+export function handleRevealRequest({ helper, popups, port, msg, warn = console.warn }) {
+  return helper.request("reveal", { path: msg.path }).catch((e) => {
+    const message = e?.message || "Could not open folder";
+    warn("reveal failed:", message);
+    if (!popups.has(port)) return;
+    try {
+      port.postMessage({ type: "reveal_error", downloadId: msg.downloadId, message });
+    } catch {
+      popups.delete(port);
+    }
+  });
 }

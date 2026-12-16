@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import signal
 import sys
 import tempfile
 import time
@@ -131,6 +132,74 @@ class DownloadManagerTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertFalse((self.work / "d1").exists())
         self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_cancel_is_non_blocking_and_idempotent(self):
+        self.start("dl-slow-sigterm")
+        wait_for(self.events, "progress")
+        with mock.patch("bvd.downloads.os.killpg", wraps=os.killpg) as killpg:
+            t0 = time.monotonic()
+            self.manager.cancel("d1")
+            self.manager.cancel("d1")
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.2, f"cancel blocked for {elapsed:.3f}s")
+        sigterm_calls = [c for c in killpg.call_args_list if c.args[1] == signal.SIGTERM]
+        self.assertEqual(len(sigterm_calls), 1)
+        wait_for(self.events, "cancelled")
+        time.sleep(0.2)
+        self.assertFalse((self.work / "d1").exists())
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_cancel_escalates_to_sigkill_after_grace_period(self):
+        with mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.2), \
+             mock.patch.dict(os.environ, {"FAKE_YTDLP_SIGTERM_DELAY": "30"}), \
+             mock.patch("bvd.downloads.os.killpg", wraps=os.killpg) as killpg:
+            self.start("dl-slow-sigterm")
+            wait_for(self.events, "progress")
+            t0 = time.monotonic()
+            self.manager.cancel("d1")
+            self.assertLess(time.monotonic() - t0, 0.2)
+            wait_for(self.events, "cancelled", timeout=5)
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0, f"SIGKILL escalation took {elapsed:.3f}s")
+        signals_sent = [c.args[1] for c in killpg.call_args_list]
+        self.assertIn(signal.SIGTERM, signals_sent)
+        self.assertIn(signal.SIGKILL, signals_sent)
+
+    def test_cancel_all_terminates_downloads_in_parallel(self):
+        self.start("dl-slow-sigterm", "d1")
+        self.start("dl-slow-sigterm", "d2")
+        seen_progress = set()
+        deadline = time.monotonic() + 10
+        while len(seen_progress) < 2 and time.monotonic() < deadline:
+            e = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+            if e["event"] == "progress":
+                seen_progress.add(e["downloadId"])
+        self.assertEqual(seen_progress, {"d1", "d2"})
+
+        t0 = time.monotonic()
+        self.manager.cancel_all()
+        elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertLess(elapsed, 0.85, f"cancel_all took {elapsed:.3f}s; expected parallel shutdown")
+
+        cancelled = set()
+        deadline = time.monotonic() + 5
+        while len(cancelled) < 2 and time.monotonic() < deadline:
+            e = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+            if e["event"] == "cancelled":
+                cancelled.add(e["downloadId"])
+        self.assertEqual(cancelled, {"d1", "d2"})
+
+    def test_cancel_all_waits_for_previously_cancelled_download(self):
+        pidfile = Path(self._tmp.name) / "ytdlp.pid"
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_PIDFILE": str(pidfile)}):
+            self.start("dl-slow-sigterm")
+            wait_for(self.events, "progress")
+        ytdlp_pid = int(pidfile.read_text())
+        self.manager.cancel("d1")
+        self.manager.cancel_all()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(ytdlp_pid, 0)
 
     def test_concurrent_same_title_get_distinct_names(self):
         self.start("dl-ok", "a")

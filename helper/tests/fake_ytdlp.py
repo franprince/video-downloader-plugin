@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -120,6 +121,31 @@ def main():
         progress("1", "downloading", 10, 100)
         (temp / "x.part").write_bytes(b"partial")
         time.sleep(30)
+    elif mode == "dl-slow-sigterm":
+        if os.environ.get("FAKE_YTDLP_PIDFILE"):
+            Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))
+        sigterm_delay = float(os.environ.get("FAKE_YTDLP_SIGTERM_DELAY", "0.5"))
+
+        class _GotSigterm(BaseException):
+            pass
+
+        got_sigterm = False
+
+        def on_sigterm(_signum, _frame):
+            if not got_sigterm:
+                raise _GotSigterm()
+
+        signal.signal(signal.SIGTERM, on_sigterm)
+        try:
+            _, temp, _ = paths(args)
+            print('BVD-PARTS "1" []', flush=True)
+            progress("1", "downloading", 10, 100)
+            (temp / "x.part").write_bytes(b"partial")
+            time.sleep(30)
+        except _GotSigterm:
+            got_sigterm = True
+            time.sleep(sigterm_delay)
+            return 143
     else:
         sys.stderr.write(f"fake_ytdlp: unknown mode {mode}\n")
         return 2

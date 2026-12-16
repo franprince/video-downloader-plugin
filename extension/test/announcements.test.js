@@ -281,6 +281,18 @@ test("initial open in empty state does not announce Waiting for media…", () =>
   assert.deepEqual(diffAnnouncements(null, makeState()), []);
 });
 
+test("suppresses Waiting for media… announcement when helper banner is active", () => {
+  const nonEmpty = makeState({
+    downloads: [makeDownload({ state: "done", path: "/tmp/demo.mp4" })],
+  });
+  const emptyConnecting = makeState({
+    helper: { status: "connecting", message: null, fix: null },
+    items: [],
+    downloads: [],
+  });
+  assert.deepEqual(diffAnnouncements(nonEmpty, emptyConnecting), []);
+});
+
 // --------------------------------------------------------------- createLiveAnnouncer
 
 test("createLiveAnnouncer routes polite and assertive events and joins same-channel batches", () => {

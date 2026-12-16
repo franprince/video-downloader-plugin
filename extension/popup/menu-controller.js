@@ -57,13 +57,14 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     else open(key, { focusIndex });
   }
 
-  function attach(key, { caret, menu }) {
+  function attach(key, { caret, menu, label }) {
     const existing = menus.get(key);
     const menuId = existing?.menuId || `quality-menu-${++nextId}`;
+    const menuLabel = typeof label === "string" && label.trim() ? label.trim() : "Other qualities";
 
     menu.id = menuId;
     menu.setAttribute("role", "menu");
-    menu.setAttribute("aria-label", "Other qualities");
+    menu.setAttribute("aria-label", menuLabel);
 
     caret.setAttribute("aria-haspopup", "menu");
     caret.setAttribute("aria-controls", menuId);

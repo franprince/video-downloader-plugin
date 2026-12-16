@@ -372,6 +372,84 @@ class HostTest(unittest.TestCase):
                 h2c_in.close()
                 h2c_out.close()
 
+    def test_cancel_does_not_block_host_read_loop(self):
+        self.env.update({"FAKE_YTDLP_MODE": "dl-slow-sigterm"})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            write_message(proc.stdin, {
+                "id": 1, "type": "download", "downloadId": "d1", "url": "https://93.184.216.34/1",
+                "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
+                "title": "Clip", "height": None,
+            })
+            while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":
+                pass
+
+            t_start = time.monotonic()
+            write_message(proc.stdin, {"id": 2, "type": "cancel", "downloadId": "d1"})
+            write_message(proc.stdin, {"id": 3, "type": "unknown_ping"})
+
+            cancel_reply = ping_reply = cancelled_event = None
+            cancel_elapsed = ping_elapsed = None
+            while cancel_reply is None or ping_reply is None or cancelled_event is None:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                now = time.monotonic() - t_start
+                if frame.get("id") == 2:
+                    cancel_reply = frame
+                    cancel_elapsed = now
+                elif frame.get("id") == 3:
+                    ping_reply = frame
+                    ping_elapsed = now
+                elif frame.get("event") == "cancelled":
+                    cancelled_event = frame
+
+            self.assertEqual(cancel_reply, {"id": 2, "ok": True})
+            self.assertEqual(ping_reply, {"id": 3, "ok": False, "error": "unknown request type: unknown_ping"})
+            self.assertEqual(cancelled_event, {"event": "cancelled", "downloadId": "d1"})
+            self.assertLess(cancel_elapsed, 0.2, f"cancel reply stalled for {cancel_elapsed:.3f}s")
+            self.assertLess(ping_elapsed, 0.2, f"ping after cancel stalled for {ping_elapsed:.3f}s")
+
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def test_shutdown_cancels_multiple_downloads_in_parallel(self):
+        self.env.update({"FAKE_YTDLP_MODE": "dl-slow-sigterm"})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            for req_id, download_id in ((1, "d1"), (2, "d2")):
+                write_message(proc.stdin, {
+                    "id": req_id, "type": "download", "downloadId": download_id,
+                    "url": "https://93.184.216.34/1", "kind": "site", "headers": {},
+                    "cookies": [], "useCookies": False, "title": "Clip", "height": None,
+                })
+            seen_progress = set()
+            while len(seen_progress) < 2:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if frame.get("event") == "progress":
+                    seen_progress.add(frame["downloadId"])
+
+            t_shutdown = time.monotonic()
+            proc.stdin.close()
+            exit_code = proc.wait(timeout=5)
+            elapsed = time.monotonic() - t_shutdown
+
+            self.assertEqual(exit_code, 0)
+            self.assertGreaterEqual(elapsed, 0.4)
+            self.assertLess(elapsed, 0.85, f"2-download shutdown took {elapsed:.3f}s; expected parallel cleanup")
+            work = Path(self.env["XDG_CACHE_HOME"]) / "brave-video-downloader" / "work"
+            self.assertEqual(list(work.iterdir()) if work.exists() else [], [])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()

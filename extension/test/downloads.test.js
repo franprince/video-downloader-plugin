@@ -84,6 +84,35 @@ test("dismiss removes and persists", async () => {
   assert.deepEqual(storage.data.downloads, []);
 });
 
+test("clearFinished removes done and error downloads, persists empty list, and preserves active downloads", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1: downloading
+  create(); // d2: merging
+  create(); // d3: done
+  create(); // d4: error
+  store.apply({ event: "merging", downloadId: "d2" });
+  store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
+  store.apply({ event: "error", downloadId: "d4", message: "boom" });
+  await flush();
+  assert.equal(storage.data.downloads.length, 2);
+
+  let changes = 0;
+  store.onChange(() => changes++);
+  store.clearFinished();
+  await flush();
+
+  assert.equal(changes, 1);
+  assert.deepEqual(store.list().map((d) => [d.downloadId, d.state]), [
+    ["d2", "merging"],
+    ["d1", "downloading"],
+  ]);
+  assert.deepEqual(storage.data.downloads, []);
+
+  // Calling clearFinished again when no finished downloads exist is a no-op.
+  store.clearFinished();
+  assert.equal(changes, 1);
+});
+
 test("keeps last 20 finished", async () => {
   const { store, storage, create } = setup();
   for (let i = 1; i <= 25; i++) {
@@ -170,6 +199,47 @@ test("onChange fires", () => {
   create();
   store.apply({ event: "progress", downloadId: "d1", percent: 1, speed: null, eta: null });
   assert.equal(calls, 2);
+});
+
+test("onChange passes progress metadata only on steady-state downloading ticks", () => {
+  const { store, create } = setup();
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  create();
+  store.apply({ event: "progress", downloadId: "d1", percent: 25.5, speed: 1_500_000, eta: 10 });
+  store.apply({ event: "progress", downloadId: "d1", percent: 50, speed: null });
+  store.apply({ event: "merging", downloadId: "d1" });
+  // Out-of-order progress after merging transitions state back to downloading -> full change.
+  store.apply({ event: "progress", downloadId: "d1", percent: 60, speed: 900_000 });
+  // Subsequent steady-state progress tick emits progress metadata again.
+  store.apply({ event: "progress", downloadId: "d1", percent: 75, speed: 1_200_000 });
+  store.apply({ event: "done", downloadId: "d1", path: "/x.mp4" });
+  store.dismiss("d1");
+
+  create();
+  store.apply({ event: "error", downloadId: "d2", message: "boom" });
+  create();
+  store.apply({ event: "cancelled", downloadId: "d3" });
+  create();
+  store.failActive("helper stopped");
+
+  assert.deepEqual(changes, [
+    undefined, // create d1
+    { type: "progress", downloadId: "d1", percent: 25.5, speed: 1_500_000 },
+    { type: "progress", downloadId: "d1", percent: 50, speed: null },
+    undefined, // merging
+    undefined, // out-of-order progress from merging -> downloading
+    { type: "progress", downloadId: "d1", percent: 75, speed: 1_200_000 },
+    undefined, // done
+    undefined, // dismiss
+    undefined, // create d2
+    undefined, // error
+    undefined, // create d3
+    undefined, // cancelled
+    undefined, // create d4
+    undefined, // failActive
+  ]);
 });
 
 test("cookies are never kept in the stored request", async () => {

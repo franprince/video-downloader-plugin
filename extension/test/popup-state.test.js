@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { broadcastState, buildPopupState, projectDownload, projectItem } from "../lib/popup-state.js";
+import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest, projectDownload, projectItem } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
@@ -354,4 +354,127 @@ test("broadcastState deletes ports that throw on postMessage", () => {
   assert.equal(popups.has(brokenPort), false);
   assert.equal(popups.has(okPort), true);
   assert.deepEqual(okReceived, [{ type: "state", tabId: 1 }]);
+});
+
+test("broadcastState calls stateFor once per unique tab when multiple ports share a tab", () => {
+  const received1a = [];
+  const received1b = [];
+  const received2 = [];
+  const port1a = { postMessage: (msg) => received1a.push(msg) };
+  const port1b = { postMessage: (msg) => received1b.push(msg) };
+  const port2 = { postMessage: (msg) => received2.push(msg) };
+  const portUnsub = { postMessage: () => { throw new Error("should not be called"); } };
+
+  const popups = new Map([
+    [port1a, 1],
+    [port1b, 1],
+    [port2, 2],
+    [portUnsub, null],
+  ]);
+  const computedTabs = [];
+  const stateFor = (tabId) => {
+    computedTabs.push(tabId);
+    return { type: "state", tabId };
+  };
+
+  broadcastState(popups, stateFor);
+  assert.deepEqual(computedTabs, [1, 2]);
+  assert.deepEqual(received1a, [{ type: "state", tabId: 1 }]);
+  assert.deepEqual(received1b, [{ type: "state", tabId: 1 }]);
+  assert.equal(received1a[0], received1b[0]);
+  assert.deepEqual(received2, [{ type: "state", tabId: 2 }]);
+
+  // Also verify shared-tab deduplication with an explicit targetTabId.
+  computedTabs.length = 0;
+  broadcastState(popups, stateFor, 1);
+  assert.deepEqual(computedTabs, [1]);
+  assert.equal(received1a.length, 2);
+  assert.equal(received1b.length, 2);
+  assert.equal(received2.length, 1);
+});
+
+test("broadcastProgress sends progress delta to subscribed ports, skips unsubscribed, and prunes throwing ports", () => {
+  const received1 = [];
+  const received2 = [];
+  const receivedUnsub = [];
+  const brokenPort = {
+    postMessage: () => {
+      throw new Error("Attempting to use a disconnected port object");
+    },
+  };
+  const port1 = { postMessage: (msg) => received1.push(msg) };
+  const port2 = { postMessage: (msg) => received2.push(msg) };
+  const portUnsub = { postMessage: (msg) => receivedUnsub.push(msg) };
+
+  const popups = new Map([
+    [brokenPort, 1],
+    [port1, 1],
+    [port2, 2],
+    [portUnsub, null],
+  ]);
+
+  broadcastProgress(popups, { downloadId: "dl-1", percent: 42.5, speed: 2_500_000 });
+
+  const expected = { type: "progress", downloadId: "dl-1", percent: 42.5, speed: 2_500_000 };
+  assert.equal(popups.has(brokenPort), false);
+  assert.equal(popups.has(port1), true);
+  assert.equal(popups.has(port2), true);
+  assert.equal(popups.has(portUnsub), true);
+  assert.deepEqual(received1, [expected]);
+  assert.deepEqual(received2, [expected]);
+  assert.deepEqual(receivedUnsub, []);
+});
+
+test("handleRevealRequest sends reveal_error to requesting port when helper.request rejects", async () => {
+  const received = [];
+  const warnings = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const otherReceived = [];
+  const otherPort = { postMessage: (msg) => otherReceived.push(msg) };
+  const popups = new Map([
+    [port, 1],
+    [otherPort, 1],
+  ]);
+  const calls = [];
+  const helper = {
+    request(type, fields) {
+      calls.push({ type, fields });
+      return Promise.reject(new Error("File not found"));
+    },
+  };
+
+  await handleRevealRequest({
+    helper,
+    popups,
+    port,
+    msg: { type: "reveal", downloadId: "dl-42", path: "/tmp/missing.mp4" },
+    warn: (...args) => warnings.push(args),
+  });
+
+  assert.deepEqual(calls, [{ type: "reveal", fields: { path: "/tmp/missing.mp4" } }]);
+  assert.deepEqual(received, [{ type: "reveal_error", downloadId: "dl-42", message: "File not found" }]);
+  assert.deepEqual(otherReceived, []);
+  assert.equal(warnings.length, 1);
+});
+
+test("handleRevealRequest ignores disconnected port when reveal fails", async () => {
+  const brokenPort = {
+    postMessage() {
+      throw new Error("Disconnected");
+    },
+  };
+  const popups = new Map([[brokenPort, 1]]);
+  const helper = {
+    request: () => Promise.reject(new Error("File not found")),
+  };
+
+  await handleRevealRequest({
+    helper,
+    popups,
+    port: brokenPort,
+    msg: { type: "reveal", downloadId: "dl-99", path: "/tmp/missing.mp4" },
+    warn: () => {},
+  });
+
+  assert.equal(popups.has(brokenPort), false);
 });
