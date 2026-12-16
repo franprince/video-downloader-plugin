@@ -21,7 +21,7 @@ from . import matching
 from .probe import run_probe
 from .proxy import SSRFGuardProxy
 from .reveal import reveal
-from .thumbnail import fetch_thumbnail
+from .thumbnail import close_thumbnail_pool, fetch_thumbnail
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +100,7 @@ class Host:
             self._shutdown_probes()
             self._proxy.close()
             self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
+            close_thumbnail_pool()
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             self._match_pool.shutdown(wait=True, cancel_futures=True)
             self._hello_pool.shutdown(wait=True, cancel_futures=True)

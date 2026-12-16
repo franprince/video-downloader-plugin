@@ -8,7 +8,7 @@ import sys
 import threading
 import urllib.request
 
-from .netguard import ConnectCancelled, connect_pinned, validate_public_url
+from .netguard import ConnectCancelled, connect_pinned_with_addr, validate_public_url
 
 _DEFAULT_STRIP_REDIRECT_HEADERS = frozenset({"host"})
 
@@ -28,6 +28,7 @@ class _PinnedConnectionMixin:
     ):
         self._pinned_addrs = pinned_addrs
         self._cancel_state = cancel_state
+        self.connected_addr: str | None = None  # the pinned IP the socket reached
         super().__init__(host, *args, **kwargs)
 
     def connect(self):
@@ -35,7 +36,7 @@ class _PinnedConnectionMixin:
             self._cancel_state.check()
         sys.audit("http.client.connect", self, self.host, self.port)
         try:
-            self.sock = connect_pinned(
+            self.sock, self.connected_addr = connect_pinned_with_addr(
                 self._pinned_addrs,
                 self.port,
                 timeout=self.timeout,

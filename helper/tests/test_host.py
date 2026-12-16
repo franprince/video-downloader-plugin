@@ -760,6 +760,38 @@ class HostTest(unittest.TestCase):
                 h2c_in.close()
                 h2c_out.close()
 
+    def test_shutdown_closes_thumbnail_pool_after_worker_pool(self):
+        work_dir = Path(self._tmp.name) / "work_thumb_close"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        events: list[str] = []
+        host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+        orig_shutdown = host._thumbnail_pool.shutdown
+
+        def record_shutdown(*args, **kwargs):
+            events.append("thumbnail_pool_shutdown")
+            return orig_shutdown(*args, **kwargs)
+
+        def record_close_pool():
+            events.append("close_thumbnail_pool")
+
+        try:
+            with mock.patch.object(host._thumbnail_pool, "shutdown", side_effect=record_shutdown), \
+                 mock.patch("bvd.host.close_thumbnail_pool", side_effect=record_close_pool):
+                c2h_out.close()
+                self.assertEqual(host.run(), 0)
+        finally:
+            c2h_in.close()
+            h2c_in.close()
+            h2c_out.close()
+
+        self.assertEqual(events, ["thumbnail_pool_shutdown", "close_thumbnail_pool"])
+
     @unittest.skipUnless(Path("/proc").is_dir(), "requires /proc filesystem")
     def test_probe_child_proc_cmdline_never_contains_proxy_credentials(self):
         pidfile = Path(self._tmp.name) / "probe_cmdline.pid"
