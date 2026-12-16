@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -62,9 +63,12 @@ class DownloadManager:
 
     def cancel_all(self) -> None:
         with self._lock:
-            ids = list(self._active)
-        for download_id in ids:
-            self.cancel(download_id)
+            processes = []
+            for download in self._active.values():
+                download.cancelled = True
+                if download.process is not None:
+                    processes.append(download.process)
+        _kill_groups(processes)
 
     def _send(self, download: _Download, event: dict) -> None:
         self._emit({**event, "downloadId": download.req["downloadId"]})
@@ -180,11 +184,39 @@ def sweep_stale_work_dirs(base: Path) -> None:
             child.unlink(missing_ok=True)
 
 
+def _kill_groups(processes: Sequence[subprocess.Popen]) -> None:
+    if not processes:
+        return
+    alive = []
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        alive.append(process)
+    if not alive:
+        return
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    survivors = []
+    for process in alive:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            survivors.append(process)
+    for process in survivors:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for process in survivors:
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _kill_group(process: subprocess.Popen) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    _kill_groups([process])

@@ -26,6 +26,7 @@ PROTOCOL_VERSION = 1
 PROBE_WORKERS = 4
 MAX_PENDING_PROBES = 8
 REVEAL_WORKERS = 2
+CANCEL_WORKERS = 4
 
 
 class _ProbeJob:
@@ -48,6 +49,7 @@ class Host:
         self._work_dir = work_dir
         self._write_lock = threading.Lock()
         self._reveal_pool = ThreadPoolExecutor(max_workers=REVEAL_WORKERS, thread_name_prefix="reveal")
+        self._cancel_pool = ThreadPoolExecutor(max_workers=CANCEL_WORKERS, thread_name_prefix="cancel")
         self._max_pending_probes = max_pending_probes
         self._probe_cond = threading.Condition()
         self._probe_queue: deque[_ProbeJob] = deque()
@@ -66,7 +68,6 @@ class Host:
             "hello": self._hello,
             "match": self._match,
             "download": self._download,
-            "cancel": self._cancel,
             "cancel_probe": self._cancel_probe,
         }
 
@@ -89,6 +90,7 @@ class Host:
             self._manager.cancel_all()
             self._shutdown_probes()
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
+            self._cancel_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
@@ -111,6 +113,8 @@ class Host:
             self._submit_probe(msg)
         elif kind == "reveal":
             self._reveal_pool.submit(self._reply, msg, self._reveal)
+        elif kind == "cancel":
+            self._cancel_pool.submit(self._reply, msg, self._cancel)
         else:
             self._send({"id": msg.get("id"), "ok": False, "error": f"unknown request type: {kind}"})
 

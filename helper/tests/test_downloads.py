@@ -132,6 +132,59 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertFalse((self.work / "d1").exists())
         self.assertEqual(list(self.dl.iterdir()), [])
 
+    def test_cancel_all_terminates_in_parallel(self):
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_TERM_DELAY": "0.4"}):
+            for download_id in ("d1", "d2", "d3"):
+                self.start("dl-slow-term", download_id=download_id)
+            started: set[str] = set()
+            deadline = time.monotonic() + 10
+            while len(started) < 3 and time.monotonic() < deadline:
+                event = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                if event["event"] == "progress":
+                    started.add(event["downloadId"])
+            self.assertEqual(started, {"d1", "d2", "d3"})
+
+            t0 = time.monotonic()
+            self.manager.cancel_all()
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 0.9, f"cancel_all took {elapsed:.3f}s; expected parallel termination")
+            cancelled: set[str] = set()
+            deadline = time.monotonic() + 5
+            while len(cancelled) < 3 and time.monotonic() < deadline:
+                event = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                if event["event"] == "cancelled":
+                    cancelled.add(event["downloadId"])
+            self.assertEqual(cancelled, {"d1", "d2", "d3"})
+
+    def test_cancel_all_escalates_to_sigkill_within_one_grace_window(self):
+        with mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.3):
+            for download_id in ("d1", "d2"):
+                self.start("dl-ignore-term", download_id=download_id)
+            started: set[str] = set()
+            deadline = time.monotonic() + 10
+            while len(started) < 2 and time.monotonic() < deadline:
+                event = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                if event["event"] == "progress":
+                    started.add(event["downloadId"])
+            self.assertEqual(started, {"d1", "d2"})
+
+            t0 = time.monotonic()
+            self.manager.cancel_all()
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 0.55, f"cancel_all SIGKILL took {elapsed:.3f}s; expected one grace window")
+            cancelled: set[str] = set()
+            deadline = time.monotonic() + 5
+            while len(cancelled) < 2 and time.monotonic() < deadline:
+                event = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                if event["event"] == "cancelled":
+                    cancelled.add(event["downloadId"])
+            self.assertEqual(cancelled, {"d1", "d2"})
+            time.sleep(0.2)
+            self.assertFalse((self.work / "d1").exists())
+            self.assertFalse((self.work / "d2").exists())
+
     def test_concurrent_same_title_get_distinct_names(self):
         self.start("dl-ok", "a")
         self.start("dl-ok", "b")

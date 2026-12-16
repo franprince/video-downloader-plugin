@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -88,14 +89,27 @@ def main():
         print("ERROR: This format is DRM protected; Try selecting another format with --format or add "
               "--check-formats to automatically fallback to the next best format", flush=True)
         return 1
-    elif mode == "dl-slow":
+    elif mode in ("dl-slow", "dl-slow-term", "dl-ignore-term"):
         if os.environ.get("FAKE_YTDLP_PIDFILE"):
             Path(os.environ["FAKE_YTDLP_PIDFILE"]).write_text(str(os.getpid()))
+        class _Terminated(BaseException):
+            pass
+        if mode == "dl-slow-term":
+            def _on_term(_signum, _frame):
+                raise _Terminated()
+            signal.signal(signal.SIGTERM, _on_term)
+        elif mode == "dl-ignore-term":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         _, temp, _ = paths(args)
         print('BVD-PARTS "1" []', flush=True)
         progress("1", "downloading", 10, 100)
         (temp / "x.part").write_bytes(b"partial")
-        time.sleep(30)
+        try:
+            time.sleep(30)
+        except _Terminated:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(float(os.environ.get("FAKE_YTDLP_TERM_DELAY", "0.5")))
+            return 143
     else:
         sys.stderr.write(f"fake_ytdlp: unknown mode {mode}\n")
         return 2
