@@ -388,3 +388,88 @@ test("open falls back safely when scrollIntoView or matchMedia is unavailable", 
   assert.equal(second.menu.hidden, false);
 });
 
+test("attach preserves and clamps saved active index while open, and close or unregister resets it", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
+
+  // Open via keyboard and navigate to index 2 (480p).
+  first.caret.dispatch("keydown", { key: "ArrowDown" });
+  first.menu.dispatch("keydown", { key: "End", target: first.items[0] });
+  assert.equal(doc.activeElement, first.items[2]);
+  assert.deepEqual(first.items.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "0"]);
+
+  // Reattach same key with same item count -> active index 2 is preserved.
+  const second = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
+  assert.equal(second.menu.hidden, false);
+  assert.equal(second.caret.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(second.items.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "0"]);
+
+  // Reattach same key with fewer items -> active index 2 clamps to 1.
+  const third = setupMenu(controller, doc, "video-1", ["1080p", "720p"]);
+  assert.equal(third.menu.hidden, false);
+  assert.deepEqual(third.items.map((i) => i.getAttribute("tabindex")), ["-1", "0"]);
+
+  // focusActiveItem focuses the clamped item and arrow/Escape navigation continues working.
+  assert.equal(controller.focusActiveItem("video-1"), true);
+  assert.equal(doc.activeElement, third.items[1]);
+  third.menu.dispatch("keydown", { key: "ArrowUp", target: third.items[1] });
+  assert.equal(doc.activeElement, third.items[0]);
+  assert.deepEqual(third.items.map((i) => i.getAttribute("tabindex")), ["0", "-1"]);
+
+  // Close resets active index so reopening starts at 0.
+  controller.close();
+  controller.open("video-1");
+  assert.deepEqual(third.items.map((i) => i.getAttribute("tabindex")), ["0", "-1"]);
+
+  // Move to index 1, then unregister -> active index resets.
+  third.menu.dispatch("keydown", { key: "ArrowDown", target: third.items[0] });
+  assert.deepEqual(third.items.map((i) => i.getAttribute("tabindex")), ["-1", "0"]);
+  controller.unregister("video-1");
+  const fourth = setupMenu(controller, doc, "video-1", ["1080p", "720p"]);
+  controller.open("video-1");
+  assert.deepEqual(fourth.items.map((i) => i.getAttribute("tabindex")), ["0", "-1"]);
+});
+
+test("syncActiveItem, focusActiveItem, and focusin keep roving tabindex aligned and handle closed or disabled menus", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
+
+  // Closed menu: helpers return false and do not move focus.
+  assert.equal(controller.syncActiveItem("video-1", items[1]), false);
+  assert.equal(controller.focusActiveItem("video-1"), false);
+  assert.equal(doc.activeElement, null);
+
+  // Open menu and sync active item to index 1.
+  controller.open("video-1");
+  assert.equal(controller.syncActiveItem("video-1", items[1]), true);
+  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
+
+  // Non-member element returns false and leaves active index untouched.
+  const otherBtn = createFakeEl(doc, { tag: "button", role: "menuitem" });
+  assert.equal(controller.syncActiveItem("video-1", otherBtn), false);
+  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
+
+  // focusin on index 2 updates roving tabindex and saved active index.
+  menu.dispatch("focusin", { target: items[2] });
+  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "0"]);
+
+  // Disabled target item causes focusActiveItem to return false without focusing.
+  items[2].setAttribute("disabled", "");
+  assert.equal(controller.focusActiveItem("video-1"), false);
+  assert.notEqual(doc.activeElement, items[2]);
+
+  // Reattaching with enabled items preserves index 2 and allows focusActiveItem.
+  const rebuilt = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
+  assert.equal(controller.focusActiveItem("video-1"), true);
+  assert.equal(doc.activeElement, rebuilt.items[2]);
+  assert.deepEqual(rebuilt.items.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "0"]);
+
+  // Escape on rebuilt menu returns focus to rebuilt caret.
+  const esc = rebuilt.menu.dispatch("keydown", { key: "Escape", target: rebuilt.items[2] });
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(doc.activeElement, rebuilt.caret);
+  assert.equal(caret.getAttribute("aria-expanded"), "true"); // old detached caret untouched
+  assert.equal(rebuilt.caret.getAttribute("aria-expanded"), "false");
+});

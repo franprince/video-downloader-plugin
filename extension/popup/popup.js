@@ -94,7 +94,7 @@ function thumbnailImg(src) {
   return img;
 }
 
-function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
+function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   return el("li", { className: "card" },
@@ -108,7 +108,7 @@ function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, titl
         qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
       el("div", { className: actionsClass }, actions)),
-    onDismiss ? button("×", "dismiss", onDismiss, { title: "Dismiss", "aria-label": dismissLabel }) : null);
+    onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
 }
 
 const errorText = (message, attrs = {}) => el("span", { className: "error", title: message, ...attrs }, message);
@@ -299,16 +299,27 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
   let menu = null;
   if (heights.length > 1) {
     caret = button("▾", "primary caret", null, {
+      id: `${idPrefix}-caret`,
       title: helperReady ? "Other qualities" : helperDisabledTitle,
       "aria-label": qualitiesLabel,
       disabled: !helperReady,
     });
+    const seenHeights = new Map();
     menu = el("div", { className: "menu", role: "menu", hidden: true },
-      heights.map((h) => button(qualityLabel(h), "", helperReady ? () => download(h) : null, {
-        role: "menuitem",
-        tabindex: "-1",
-        disabled: !helperReady,
-      })));
+      heights.map((h, index) => {
+        const keyPart = typeof h === "number" && Number.isFinite(h) ? String(h) : `idx-${index}`;
+        const count = seenHeights.get(keyPart) || 0;
+        seenHeights.set(keyPart, count + 1);
+        const itemId = count === 0
+          ? `${idPrefix}-quality-${keyPart}`
+          : `${idPrefix}-quality-${keyPart}-${count}`;
+        return button(qualityLabel(h), "", helperReady ? () => download(h) : null, {
+          id: itemId,
+          role: "menuitem",
+          tabindex: "-1",
+          disabled: !helperReady,
+        });
+      }));
   }
 
   return {
@@ -523,6 +534,7 @@ function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   const element = card({
     ...cardProps,
     titleId,
+    dismissId: `${idPrefix}-dismiss`,
     actions,
     actionsClass,
   });
@@ -690,6 +702,7 @@ function captureFocusContext() {
                 region: "list",
                 active,
                 activeId: active.id || null,
+                isMenuItem: active.getAttribute("role") === "menuitem",
                 key,
                 index: cardIndex,
                 itemKey: entry.itemKey ?? null,
@@ -755,8 +768,15 @@ function restoreFocusAfterRender(focusCtx, views) {
       : null;
     if (isFocusableButton(sameControl)) {
       sameControl.focus();
+      if (focusCtx.isMenuItem && focusCtx.itemKey) {
+        menuController.syncActiveItem(focusCtx.itemKey, sameControl);
+      }
       return;
     }
+  }
+
+  if (focusCtx.isMenuItem && focusCtx.itemKey && menuController.isOpen(focusCtx.itemKey)) {
+    if (menuController.focusActiveItem(focusCtx.itemKey)) return;
   }
 
   if (focusRenderedKey(focusCtx.key)) return;

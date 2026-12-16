@@ -1998,3 +1998,171 @@ test("syncAllErrorOverflows batches deferred requestAnimationFrame pass for pre-
     globalThis.requestAnimationFrame = originalRaf;
   }
 });
+
+test("card rebuild preserves focus and roving tabindex on a non-first quality menuitem and keeps keyboard navigation working", async () => {
+  const { doc, list, sent, emitState } = await mountPopup();
+
+  emitState({
+    items: [makeItem("multi-1", { title: "Ocean Documentary", info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] } })],
+  });
+
+  const initialCard = getCards(list)[0];
+  const initialCaret = initialCard.querySelector("button.caret");
+  const initialMenu = initialCard.querySelector(".menu");
+  const initialItems = Array.from(initialMenu.querySelectorAll('[role="menuitem"]'));
+  assert.ok(initialCaret.id.endsWith("-caret"));
+  assert.ok(initialItems[0].id.endsWith("-quality-1080"));
+  assert.ok(initialItems[1].id.endsWith("-quality-720"));
+  assert.ok(initialItems[2].id.endsWith("-quality-480"));
+
+  // Open menu via keyboard and arrow down to 720p (index 1).
+  initialCaret.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(doc.activeElement, initialItems[0]);
+  initialMenu.dispatch("keydown", { key: "ArrowDown", target: initialItems[0] });
+  assert.equal(doc.activeElement, initialItems[1]);
+  assert.deepEqual(initialItems.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
+
+  // Live update changes title (rebuilds card) -> focus stays on 720p with roving tabindex synced.
+  emitState({
+    items: [makeItem("multi-1", { title: "Ocean Documentary (HD)", info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] } })],
+  });
+  const rebuiltCard1 = getCards(list)[0];
+  assert.notEqual(rebuiltCard1, initialCard);
+  const rebuiltMenu1 = rebuiltCard1.querySelector(".menu");
+  const rebuiltItems1 = Array.from(rebuiltMenu1.querySelectorAll('[role="menuitem"]'));
+  assert.equal(rebuiltMenu1.hidden, false);
+  assert.equal(doc.activeElement, rebuiltItems1[1]);
+  assert.equal(doc.activeElement.textContent, "720p");
+  assert.deepEqual(rebuiltItems1.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
+
+  // Live update removes 1080p so 720p shifts from index 1 to index 0 -> focus and tabindex follow 720p.
+  emitState({
+    items: [makeItem("multi-1", { title: "Ocean Documentary (HD)", info: { duration: 95, live: false, drm: false, heights: [720, 480] } })],
+  });
+  const rebuiltCard2 = getCards(list)[0];
+  const rebuiltMenu2 = rebuiltCard2.querySelector(".menu");
+  const rebuiltItems2 = Array.from(rebuiltMenu2.querySelectorAll('[role="menuitem"]'));
+  assert.equal(rebuiltMenu2.hidden, false);
+  assert.equal(doc.activeElement, rebuiltItems2[0]);
+  assert.equal(doc.activeElement.textContent, "720p");
+  assert.deepEqual(rebuiltItems2.map((i) => i.getAttribute("tabindex")), ["0", "-1"]);
+
+  // ArrowDown moves to 480p and Escape closes menu and returns focus to caret.
+  rebuiltMenu2.dispatch("keydown", { key: "ArrowDown", target: rebuiltItems2[0] });
+  assert.equal(doc.activeElement, rebuiltItems2[1]);
+  assert.deepEqual(rebuiltItems2.map((i) => i.getAttribute("tabindex")), ["-1", "0"]);
+
+  const esc = rebuiltMenu2.dispatch("keydown", { key: "Escape", target: rebuiltItems2[1] });
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(rebuiltMenu2.hidden, true);
+  assert.equal(doc.activeElement, rebuiltCard2.querySelector("button.caret"));
+  assert.equal(sent.filter((m) => m.type === "download").length, 0);
+});
+
+test("card rebuild removing the focused quality option clamps focus inside the open menu instead of jumping to Download", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  emitState({
+    items: [makeItem("multi-2", { info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] } })],
+  });
+
+  const card1 = getCards(list)[0];
+  const caret1 = card1.querySelector("button.caret");
+  const menu1 = card1.querySelector(".menu");
+  const items1 = Array.from(menu1.querySelectorAll('[role="menuitem"]'));
+
+  // Open menu and focus last item (480p, index 2).
+  caret1.dispatch("keydown", { key: "ArrowUp" });
+  assert.equal(doc.activeElement, items1[2]);
+  assert.deepEqual(items1.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "0"]);
+
+  // Live update removes 480p while keeping [1080, 720] -> menu stays open and focus clamps to 720p (index 1).
+  emitState({
+    items: [makeItem("multi-2", { info: { duration: 95, live: false, drm: false, heights: [1080, 720] } })],
+  });
+  const card2 = getCards(list)[0];
+  const menu2 = card2.querySelector(".menu");
+  const items2 = Array.from(menu2.querySelectorAll('[role="menuitem"]'));
+  assert.equal(menu2.hidden, false);
+  assert.equal(doc.activeElement, items2[1]);
+  assert.equal(doc.activeElement.textContent, "720p");
+  assert.deepEqual(items2.map((i) => i.getAttribute("tabindex")), ["-1", "0"]);
+
+  // ArrowUp and Escape continue operating the menu normally.
+  menu2.dispatch("keydown", { key: "ArrowUp", target: items2[1] });
+  assert.equal(doc.activeElement, items2[0]);
+  assert.deepEqual(items2.map((i) => i.getAttribute("tabindex")), ["0", "-1"]);
+
+  // Shrinking to a single quality removes the menu and falls back cleanly to Download.
+  emitState({
+    items: [makeItem("multi-2", { info: { duration: 95, live: false, drm: false, heights: [1080] } })],
+  });
+  const card3 = getCards(list)[0];
+  assert.equal(card3.querySelector(".menu"), null);
+  assert.equal(doc.activeElement, card3.querySelector("button.primary"));
+});
+
+test("card rebuild preserves focus on .caret and .dismiss buttons", async () => {
+  const { doc, list, emitState, emitMessage } = await mountPopup();
+
+  const item = makeItem("multi-caret", { title: "Concert Film" });
+  const doneDl = makeDownload("d-done", { state: "done", title: "Saved Clip", path: "/tmp/saved.mp4" });
+  const errDl = makeDownload("d-err", { state: "error", title: "Failed Clip", error: "Network failed" });
+
+  emitState({ items: [item], downloads: [doneDl, errDl] });
+
+  // 1. Focus on .caret (menu closed) survives card rebuild.
+  const itemCard1 = getCards(list)[0];
+  const caret1 = itemCard1.querySelector("button.caret");
+  caret1.focus();
+  assert.equal(doc.activeElement, caret1);
+
+  emitState({ items: [{ ...item, title: "Concert Film (4K)" }], downloads: [doneDl, errDl] });
+  const itemCard2 = getCards(list)[0];
+  assert.notEqual(itemCard2, itemCard1);
+  const caret2 = itemCard2.querySelector("button.caret");
+  assert.equal(caret2.id, caret1.id);
+  assert.equal(doc.activeElement, caret2);
+
+  // 2. Focus on .caret while menu is open survives card rebuild and keeps menu open.
+  caret2.click();
+  caret2.focus();
+  assert.equal(itemCard2.querySelector(".menu").hidden, false);
+  emitState({ items: [{ ...item, title: "Concert Film (4K Remaster)" }], downloads: [doneDl, errDl] });
+  const itemCard3 = getCards(list)[0];
+  const caret3 = itemCard3.querySelector("button.caret");
+  assert.equal(doc.activeElement, caret3);
+  assert.equal(itemCard3.querySelector(".menu").hidden, false);
+  assert.equal(caret3.getAttribute("aria-expanded"), "true");
+
+  // 3. Focus on .dismiss on a done download survives card rebuild (e.g. reveal_error).
+  const doneCard1 = getCards(list)[1];
+  const doneDismiss1 = doneCard1.querySelector("button.dismiss");
+  assert.ok(doneDismiss1.id.endsWith("-dismiss"));
+  doneDismiss1.focus();
+  assert.equal(doc.activeElement, doneDismiss1);
+
+  emitMessage({ type: "reveal_error", downloadId: "d-done", message: "File not found" });
+  const doneCard2 = getCards(list)[1];
+  assert.notEqual(doneCard2, doneCard1);
+  const doneDismiss2 = doneCard2.querySelector("button.dismiss");
+  assert.equal(doneDismiss2.id, doneDismiss1.id);
+  assert.equal(doc.activeElement, doneDismiss2);
+
+  // 4. Focus on .dismiss on an error download survives card rebuild (e.g. title update).
+  const errCard1 = getCards(list)[2];
+  const errDismiss1 = errCard1.querySelector("button.dismiss");
+  assert.ok(errDismiss1.id.endsWith("-dismiss"));
+  errDismiss1.focus();
+  assert.equal(doc.activeElement, errDismiss1);
+
+  emitState({
+    items: [{ ...item, title: "Concert Film (4K Remaster)" }],
+    downloads: [doneDl, { ...errDl, title: "Failed Clip (Retry)" }],
+  });
+  const errCard2 = getCards(list)[2];
+  assert.notEqual(errCard2, errCard1);
+  const errDismiss2 = errCard2.querySelector("button.dismiss");
+  assert.equal(errDismiss2.id, errDismiss1.id);
+  assert.equal(doc.activeElement, errDismiss2);
+});

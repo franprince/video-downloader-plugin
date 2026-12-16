@@ -2,11 +2,18 @@
 
 export function createMenuController({ doc = typeof document !== "undefined" ? document : null } = {}) {
   let openKey = null;
+  let openActiveIndex = -1;
   let nextId = 0;
   const menus = new Map(); // item key -> { caret, menu, menuId, lastOpen }
 
   function getItems(menu) {
     return Array.from(menu.querySelectorAll('[role="menuitem"]'));
+  }
+
+  function clampActiveIndex(index, length) {
+    if (length <= 0) return -1;
+    if (!Number.isInteger(index) || index < 0) return 0;
+    return Math.min(index, length - 1);
   }
 
   function setActiveIndex(items, activeIndex) {
@@ -16,6 +23,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
   }
 
   function focusItem(items, index) {
+    openActiveIndex = index;
     setActiveIndex(items, index);
     items[index].focus();
   }
@@ -46,6 +54,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     const key = openKey;
     const entry = menus.get(key);
     openKey = null;
+    openActiveIndex = -1;
     if (entry) {
       applyState(key);
       if (restoreFocus) entry.caret.focus();
@@ -78,11 +87,15 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     applyState(key);
     scrollMenuIntoView(entry.menu);
     const items = getItems(entry.menu);
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      openActiveIndex = -1;
+      return;
+    }
     if (focusIndex !== null) {
       const targetIndex = ((focusIndex % items.length) + items.length) % items.length;
       focusItem(items, targetIndex);
     } else {
+      openActiveIndex = 0;
       setActiveIndex(items, 0);
     }
   }
@@ -108,7 +121,12 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     applyState(key);
     if (openKey === key) {
       const items = getItems(menu);
-      if (items.length > 0) setActiveIndex(items, 0);
+      if (items.length > 0) {
+        openActiveIndex = clampActiveIndex(openActiveIndex, items.length);
+        setActiveIndex(items, openActiveIndex);
+      } else {
+        openActiveIndex = -1;
+      }
     }
 
     caret.addEventListener("click", (e) => {
@@ -139,6 +157,16 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
 
     menu.addEventListener("click", (e) => {
       e.stopPropagation();
+    });
+
+    menu.addEventListener("focusin", (e) => {
+      if (openKey !== key) return;
+      const items = getItems(menu);
+      const index = items.indexOf(e.target);
+      if (index >= 0 && (index !== openActiveIndex || items[index].getAttribute("tabindex") !== "0")) {
+        openActiveIndex = index;
+        setActiveIndex(items, index);
+      }
     });
 
     menu.addEventListener("keydown", (e) => {
@@ -185,8 +213,36 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     applyState(key);
   }
 
+  function syncActiveItem(key, itemEl) {
+    if (openKey !== key || !itemEl) return false;
+    const entry = menus.get(key);
+    if (!entry) return false;
+    const items = getItems(entry.menu);
+    const index = items.indexOf(itemEl);
+    if (index < 0) return false;
+    openActiveIndex = index;
+    setActiveIndex(items, index);
+    return true;
+  }
+
+  function focusActiveItem(key) {
+    if (openKey !== key) return false;
+    const entry = menus.get(key);
+    if (!entry) return false;
+    const items = getItems(entry.menu);
+    if (items.length === 0) return false;
+    const index = clampActiveIndex(openActiveIndex, items.length);
+    const target = items[index];
+    if (!target || target.getAttribute("disabled") !== null) return false;
+    focusItem(items, index);
+    return true;
+  }
+
   function unregister(key) {
-    if (openKey === key) openKey = null;
+    if (openKey === key) {
+      openKey = null;
+      openActiveIndex = -1;
+    }
     menus.delete(key);
   }
 
@@ -207,5 +263,5 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     });
   }
 
-  return { attach, sync, open, close, toggle, unregister, isOpen, getOpenKey };
+  return { attach, sync, syncActiveItem, focusActiveItem, open, close, toggle, unregister, isOpen, getOpenKey };
 }
