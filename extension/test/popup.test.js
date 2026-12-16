@@ -1479,6 +1479,40 @@ test("item card rebuilds when item.info.heights changes and skips rebuild for eq
   assert.equal(rebuiltCard2.querySelector(".menu"), null);
 });
 
+test("mutating item.info.heights in place still triggers a card rebuild", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const item = makeItem("v1", {
+    info: { duration: 95, live: false, drm: false, heights: [1080, 720, 480] },
+  });
+  emitState({ items: [item] });
+  const initialCard = getCards(list)[0];
+  assert.deepEqual(
+    Array.from(initialCard.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "480p"],
+  );
+
+  // Mutate heights in place without replacing item or item.info references.
+  item.info.heights[2] = 360;
+  emitState({ items: [item] });
+  const rebuiltCard1 = getCards(list)[0];
+  assert.notEqual(rebuiltCard1, initialCard);
+  assert.deepEqual(
+    Array.from(rebuiltCard1.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "360p"],
+  );
+
+  // Mutate heights length in place (push a new quality).
+  item.info.heights.push(240);
+  emitState({ items: [item] });
+  const rebuiltCard2 = getCards(list)[0];
+  assert.notEqual(rebuiltCard2, rebuiltCard1);
+  assert.deepEqual(
+    Array.from(rebuiltCard2.querySelectorAll('[role="menuitem"]')).map((m) => m.textContent),
+    ["1080p", "720p", "360p", "240p"],
+  );
+});
+
 test("helper connecting, missing, deps, and recovery disable/re-enable helper-dependent actions while keeping local controls active", async () => {
   const { list, sent, copyCommand, reconnect, livePolite, liveAssertive, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
