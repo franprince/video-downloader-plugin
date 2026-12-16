@@ -1,0 +1,68 @@
+// Projects internal TabStore and DownloadStore records to the fields read by the
+// popup and filters state broadcasts to subscribed popup ports.
+
+export function projectItem(item) {
+  return {
+    key: item.key,
+    source: item.source,
+    kind: item.kind,
+    url: item.url,
+    extractor: item.extractor,
+    title: item.title,
+    thumbnail: item.thumbnail,
+    status: item.status,
+    error: item.error,
+    drm: item.drm,
+    info: item.info
+      ? {
+          duration: item.info.duration,
+          live: item.info.live,
+          drm: item.info.drm,
+          heights: item.info.heights,
+        }
+      : null,
+  };
+}
+
+export function projectDownload(download) {
+  const r = download.request || {};
+  return {
+    downloadId: download.downloadId,
+    itemKey: download.itemKey,
+    title: download.title,
+    thumbnail: download.thumbnail,
+    duration: download.duration,
+    state: download.state,
+    percent: download.percent,
+    speed: download.speed,
+    path: download.path,
+    error: download.error,
+    request: {
+      kind: r.kind,
+      streamKind: r.streamKind,
+      extractor: r.extractor,
+      url: r.url,
+    },
+  };
+}
+
+export function buildPopupState({ helper, items, downloads }) {
+  return {
+    type: "state",
+    helper,
+    items: items.map(projectItem),
+    downloads: downloads.map(projectDownload),
+  };
+}
+
+export function broadcastState(popups, stateFor, targetTabId = null) {
+  for (const [port, tabId] of popups) {
+    if (tabId === null) continue;
+    if (targetTabId !== null && tabId !== targetTabId) continue;
+    try {
+      port.postMessage(stateFor(tabId));
+    } catch {
+      popups.delete(port);
+    }
+  }
+}

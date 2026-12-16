@@ -5,6 +5,7 @@ import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
+import { broadcastState, buildPopupState } from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
 import { cookieUrls, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
@@ -157,7 +158,7 @@ chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR });
 tabs.onChange((tabId) => {
   const count = tabs.count(tabId);
   chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {}); // tab may be gone
-  broadcast();
+  broadcast(tabId);
 });
 
 // ---------------------------------------------------------------- downloads
@@ -202,25 +203,18 @@ function retry(downloadId) {
   launch(request);
 }
 
-downloads.onChange(broadcast);
+downloads.onChange(() => broadcast());
 
 // ---------------------------------------------------------------- popup
 
 const popups = new Map(); // port -> subscribed tabId
 
 function stateFor(tabId) {
-  return { type: "state", helper: helper.status, items: tabs.items(tabId), downloads: downloads.list() };
+  return buildPopupState({ helper: helper.status, items: tabs.items(tabId), downloads: downloads.list() });
 }
 
-function broadcast() {
-  for (const [port, tabId] of popups) {
-    if (tabId === null) continue;
-    try {
-      port.postMessage(stateFor(tabId));
-    } catch {
-      popups.delete(port);
-    }
-  }
+function broadcast(targetTabId = null) {
+  broadcastState(popups, stateFor, targetTabId);
 }
 
 function handlePopup(port, msg) {
