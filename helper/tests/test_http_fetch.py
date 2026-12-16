@@ -124,23 +124,46 @@ class PinnedTransportTest(unittest.TestCase):
             _pinned_addrs_for(private_req)
 
     def test_connect_pinned_handles_none_and_global_default_timeout_and_source_address(self):
+        from bvd import netguard as netguard_mod
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        real_create_connection = socket.create_connection
+        real_create_nonblocking = netguard_mod._create_nonblocking_socket
+
         for timeout_arg in (None, socket._GLOBAL_DEFAULT_TIMEOUT):
             for addrs in (("198.51.100.50",), ("198.51.100.50", "198.51.100.51")):
                 with self.subTest(timeout=timeout_arg, addrs=addrs):
                     clear_failed_addr_cache()
-                    seen_calls = []
-                    good_sock = mock.MagicMock(spec=socket.socket)
+                    seen_addrs = []
+                    seen_source_addrs = []
 
                     def fake_create_connection(address, *args, **kwargs):
-                        seen_calls.append((address, args, kwargs))
-                        return good_sock
+                        seen_addrs.append(address)
+                        seen_source_addrs.append(kwargs.get("source_address"))
+                        return real_create_connection(("127.0.0.1", port), *args, **kwargs)
 
-                    with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+                    def fake_create_nonblocking(addr, target_port, source_address=None):
+                        seen_addrs.append((addr, target_port))
+                        seen_source_addrs.append(source_address)
+                        return real_create_nonblocking("127.0.0.1", port, source_address)
+
+                    with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
+                         mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
                         sock = connect_pinned(addrs, 443, timeout=timeout_arg, source_address=("127.0.0.1", 0))
+                    self.addCleanup(sock.close)
 
-                    self.assertIs(sock, good_sock)
-                    self.assertEqual(seen_calls[0][0], (addrs[0], 443))
-                    self.assertEqual(seen_calls[0][2].get("source_address"), ("127.0.0.1", 0))
+                    expected_timeout = None if timeout_arg is None else socket.getdefaulttimeout()
+                    self.assertEqual(sock.gettimeout(), expected_timeout)
+                    self.assertEqual(sock.getsockname()[0], "127.0.0.1")
+                    self.assertNotEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
+                    self.assertEqual(seen_addrs[0], (addrs[0], 443))
+                    self.assertEqual(seen_source_addrs[0], ("127.0.0.1", 0))
 
 
 class PublicRedirectHandlerTest(unittest.TestCase):

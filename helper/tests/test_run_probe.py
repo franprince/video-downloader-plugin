@@ -1,3 +1,4 @@
+import contextlib
 import http.server
 import json
 import os
@@ -515,12 +516,13 @@ class RunProbeTest(unittest.TestCase):
         self.addCleanup(release.set)
         self.addCleanup(srv.close)
 
-        real_create_connection = socket.create_connection
+        from bvd import netguard as netguard_mod
+        real_create_nonblocking = netguard_mod._create_nonblocking_socket
 
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
+        def fake_create_nonblocking(addr, target_port, source_address=None):
+            if (addr, target_port) == ("93.184.216.34", port):
+                return real_create_nonblocking("127.0.0.1", port, source_address)
+            return real_create_nonblocking(addr, target_port, source_address)
 
         cancel = threading.Event()
         result = {}
@@ -538,7 +540,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns_stalled), \
-             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
             t = threading.Thread(target=worker)
             t.start()
             self.assertTrue(accepted.wait(timeout=2.0), "server did not accept HLS connection")
@@ -724,7 +726,22 @@ class HlsFastPathProbeTest(unittest.TestCase):
                 return real_create_connection(("127.0.0.1", port), *args, **kwargs)
             return real_create_connection(address, *args, **kwargs)
 
-        return mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection)
+        import bvd.netguard as _netguard
+
+        real_create_nonblocking = _netguard._create_nonblocking_socket
+
+        def fake_create_nonblocking(addr, target_port, source_address=None):
+            # Racing and cancellable connects dial with non-blocking sockets instead.
+            if (addr, target_port) in (("93.184.216.34", port), ("93.184.216.35", port)):
+                return real_create_nonblocking("127.0.0.1", target_port, source_address)
+            return real_create_nonblocking(addr, target_port, source_address)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection))
+        stack.enter_context(
+            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking))
+        return stack
 
     def test_direct_media_hls_probe_single_request_zero_subprocesses_and_no_proxy(self):
         vod = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:4.5,\nb.ts\n#EXT-X-ENDLIST\n"
