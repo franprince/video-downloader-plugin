@@ -19,8 +19,6 @@ from typing import NamedTuple
 
 from . import netguard
 
-_CONNECT_TIMEOUT = netguard._CONNECT_TIMEOUT
-_CONNECT_STAGGER_DELAY = netguard._CONNECT_STAGGER_DELAY
 _CLIENT_HEADER_TIMEOUT = 30.0  # a client that connects must send its request promptly
 _UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is established
 _UPSTREAM_POOL_IDLE_TIMEOUT = 30.0
@@ -89,39 +87,21 @@ def redact_proxy_credentials(text: str, proxy_url: str | None) -> str:
     return redacted
 
 
-_abort_socket = netguard._abort_socket
-clear_failed_addr_cache = netguard.clear_failed_addr_cache
-_order_connect_candidates = netguard._order_connect_candidates
-
-
-def _connect_pinned_with_addr(
-    addrs: tuple[str, ...],
-    port: int,
-    timeout: float = _CONNECT_TIMEOUT,
-) -> tuple[socket.socket, str]:
-    """Open a TCP socket directly to one of the already-validated public IP addresses."""
-    return netguard.connect_pinned_with_addr(
-        addrs,
-        port,
-        timeout=timeout,
-        stagger_delay=_CONNECT_STAGGER_DELAY,
-    )
-
-
-def _connect_pinned(addrs: tuple[str, ...], port: int, timeout: float = _CONNECT_TIMEOUT) -> socket.socket:
-    """Open a TCP socket directly to one of the already-validated public IP addresses."""
-    sock, _addr = _connect_pinned_with_addr(addrs, port, timeout=timeout)
-    return sock
-
-
 class _PinnedUpstreamHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, *, pinned_addrs: tuple[str, ...], timeout: float = _CONNECT_TIMEOUT):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_addrs: tuple[str, ...],
+        timeout: float = netguard._CONNECT_TIMEOUT,
+    ):
         self._pinned_addrs = pinned_addrs
         self.connected_addr: str | None = None
         super().__init__(host, port, timeout=timeout)
 
     def connect(self) -> None:
-        self.sock, self.connected_addr = _connect_pinned_with_addr(
+        self.sock, self.connected_addr = netguard.connect_pinned_with_addr(
             self._pinned_addrs,
             self.port,
             timeout=self.timeout,
@@ -263,7 +243,7 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
         for conn in conns:
             sock = conn.sock
             if sock is not None:
-                _abort_socket(sock)
+                netguard.abort_socket(sock)
             try:
                 conn.close()
             except OSError:
@@ -374,7 +354,7 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
             pooled_conns = [entry.conn for bucket in self._upstream_pool.values() for entry in bucket]
             self._upstream_pool.clear()
         for sock in sockets:
-            _abort_socket(sock)
+            netguard.abort_socket(sock)
         for conn in pooled_conns:
             try:
                 conn.close()
@@ -481,13 +461,13 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
-            upstream = _connect_pinned(addrs, port, timeout=_CONNECT_TIMEOUT)
+            upstream = netguard.connect_pinned(addrs, port, timeout=netguard._CONNECT_TIMEOUT)
         except OSError:
             self._send_plain(502, "Bad Gateway", "Upstream connection failed")
             return
 
         if not self.server.register_socket(upstream):
-            _abort_socket(upstream)
+            netguard.abort_socket(upstream)
             self.close_connection = True
             return
 
@@ -500,7 +480,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             pass
         finally:
             self.server.unregister_socket(upstream)
-            _abort_socket(upstream)
+            netguard.abort_socket(upstream)
             self.close_connection = True
 
     def _relay_tunnel(
@@ -666,7 +646,12 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         try:
             while True:
                 if conn is None:
-                    conn = _PinnedUpstreamHTTPConnection(host, port, pinned_addrs=addrs, timeout=_CONNECT_TIMEOUT)
+                    conn = _PinnedUpstreamHTTPConnection(
+                        host,
+                        port,
+                        pinned_addrs=addrs,
+                        timeout=netguard._CONNECT_TIMEOUT,
+                    )
                     conn.connect()
                     if conn.sock is not None and not self.server.register_socket(conn.sock):
                         conn.close()
@@ -759,7 +744,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             else:
                 # Headers are already out: drop the connection so the client sees a short body
                 # (missing bytes or no terminating chunk) instead of a clean end.
-                _abort_socket(self.connection)
+                netguard.abort_socket(self.connection)
         finally:
             if conn is not None:
                 self._discard_upstream(conn)

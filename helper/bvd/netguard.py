@@ -201,7 +201,7 @@ def validate_public_url(
         inflight.event.set()
 
 
-def _abort_socket(sock: socket.socket) -> None:
+def abort_socket(sock: socket.socket) -> None:
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
@@ -262,7 +262,7 @@ def _apply_tcp_nodelay(sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError as e:
         if e.errno != errno.ENOPROTOOPT:
-            _abort_socket(sock)
+            abort_socket(sock)
             raise
 
 
@@ -301,7 +301,7 @@ def _create_nonblocking_socket(
         if source_address is not None:
             sock.bind(source_address)
     except BaseException:
-        _abort_socket(sock)
+        abort_socket(sock)
         raise
     return sock, (addr, port)
 
@@ -386,13 +386,13 @@ def connect_pinned_with_addr(
     def _finalize_winner(sock: socket.socket, idx: int, addr: str) -> tuple[socket.socket, str] | None:
         nonlocal last_err
         if _is_cancelled():
-            _abort_socket(sock)
+            abort_socket(sock)
             raise ConnectCancelled("connect cancelled")
         try:
             sock.settimeout(effective_timeout)
             _apply_tcp_nodelay(sock)
         except OSError as e:
-            _abort_socket(sock)
+            abort_socket(sock)
             last_err = e
             failed_addrs.append(addr)
             return None
@@ -435,7 +435,7 @@ def connect_pinned_with_addr(
                     err_code = sock.connect_ex(target_addr)
                 except OSError as e:
                     if sock is not None:
-                        _abort_socket(sock)
+                        abort_socket(sock)
                     last_err = e
                     failed_addrs.append(addr)
                     next_launch_at = time.monotonic()
@@ -454,7 +454,7 @@ def connect_pinned_with_addr(
                             selector.register(sock, selectors.EVENT_WRITE, (idx, addr))
                         pending[sock] = (idx, addr)
                     except (OSError, ValueError) as e:
-                        _abort_socket(sock)
+                        abort_socket(sock)
                         last_err = e if isinstance(e, OSError) else OSError(str(e))
                         failed_addrs.append(addr)
                         next_launch_at = time.monotonic()
@@ -464,7 +464,7 @@ def connect_pinned_with_addr(
                     )
                     break
 
-                _abort_socket(sock)
+                abort_socket(sock)
                 last_err = _os_error_from_errno(err_code)
                 failed_addrs.append(addr)
                 next_launch_at = time.monotonic()
@@ -532,7 +532,7 @@ def connect_pinned_with_addr(
                 try:
                     err_code = ready_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 except OSError as e:
-                    _abort_socket(ready_sock)
+                    abort_socket(ready_sock)
                     last_err = e
                     failed_addrs.append(addr)
                     if idx == last_launched_idx and next_idx < len(candidates):
@@ -544,7 +544,7 @@ def connect_pinned_with_addr(
                     if winner is not None:
                         return winner
                 else:
-                    _abort_socket(ready_sock)
+                    abort_socket(ready_sock)
                     last_err = _os_error_from_errno(err_code)
                     failed_addrs.append(addr)
 
@@ -557,7 +557,7 @@ def connect_pinned_with_addr(
             except OSError:
                 pass
         for sock in list(pending):
-            _abort_socket(sock)
+            abort_socket(sock)
         pending.clear()
 
     if _is_cancelled():

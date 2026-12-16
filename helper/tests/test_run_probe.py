@@ -451,7 +451,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_direct), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             reply = run_probe(direct_req, self.work, FAKE)
 
         self.assertTrue(reply["ok"])
@@ -477,7 +477,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=(child_info, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_child), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
             reply = run_probe(child_req, self.work, FAKE)
 
         self.assertTrue(reply["ok"])
