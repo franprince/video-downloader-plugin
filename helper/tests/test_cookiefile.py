@@ -1,14 +1,21 @@
 import http.cookiejar
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 
-from bvd.cookiefile import write_cookie_file
+from bvd.cookiefile import build_cookie_jar, write_cookie_file
 
 PERSISTENT = {"name": "sid", "value": "abc", "domain": ".bitfan.net", "path": "/", "secure": True,
               "httpOnly": True, "hostOnly": False, "expirationDate": 1798761600.5}
 SESSION = {"name": "tok", "value": "x1", "domain": "bitfan.net", "path": "/live", "secure": False,
            "httpOnly": False, "hostOnly": True}
+
+
+def _cookie_header(jar: http.cookiejar.CookieJar, url: str) -> str | None:
+    req = urllib.request.Request(url)
+    jar.add_cookie_header(req)
+    return req.get_header("Cookie")
 
 
 class CookieFileTest(unittest.TestCase):
@@ -99,6 +106,88 @@ class CookieFileTest(unittest.TestCase):
         jar = YoutubeDLCookieJar(str(write_cookie_file([PERSISTENT, SESSION], self.d)))
         jar.load()
         self.assertEqual(sorted(c.name for c in jar), ["sid", "tok"])
+
+
+class BuildCookieJarTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_cookie_headers_match_netscape_yt_dlp_jar_across_scenarios(self):
+        from yt_dlp.cookies import YoutubeDLCookieJar
+
+        future_exp = 4102444800.9  # 2100-01-01
+        past_exp = 946684800.0  # 2000-01-01 (expired)
+        cookies = [
+            # Subdomain + secure + httpOnly + future expiry
+            {"name": "sid", "value": "sec1", "domain": ".bitfan.net", "path": "/", "secure": True,
+             "httpOnly": True, "hostOnly": False, "expirationDate": future_exp},
+            # Host-only + non-secure + path + session (missing expirationDate)
+            {"name": "tok", "value": "host1", "domain": "bitfan.net", "path": "/live", "secure": False,
+             "httpOnly": False, "hostOnly": True},
+            # Explicit expirationDate == 0 (session cookie) + empty path defaults to /
+            {"name": "zero", "value": "sess0", "domain": "bitfan.net", "path": "", "secure": False,
+             "httpOnly": True, "hostOnly": False, "expirationDate": 0},
+            # Expired cookie (must not be sent)
+            {"name": "old", "value": "gone", "domain": ".bitfan.net", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": False, "expirationDate": past_exp},
+            # Other site cookie (must not be sent to bitfan.net)
+            {"name": "other", "value": "o1", "domain": ".other.example", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": False, "expirationDate": future_exp},
+            # Malformed cookies (must be skipped identically)
+            {"name": "bad\tname", "value": "v", "domain": ".bitfan.net", "path": "/"},
+            {"name": "bad", "value": "v\n2", "domain": ".bitfan.net", "path": "/"},
+            {"name": "bad", "value": "v", "domain": "   ", "path": "/"},
+            {"name": "bad", "value": None, "domain": ".bitfan.net", "path": "/"},
+            {"name": "bad", "value": "v", "domain": ".bitfan.net", "path": "/", "expirationDate": "not-a-num"},
+        ]
+
+        in_mem = build_cookie_jar(cookies)
+        file_jar = YoutubeDLCookieJar(str(write_cookie_file(cookies, self.d)))
+        file_jar.load()
+
+        urls = (
+            "https://bitfan.net/live/1",
+            "http://bitfan.net/live/1",
+            "https://cdn.bitfan.net/live/1",
+            "http://cdn.bitfan.net/other",
+            "https://other.example/watch",
+            "https://unrelated.example/watch",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(_cookie_header(in_mem, url), _cookie_header(file_jar, url))
+
+        # Spot-check expected semantics directly as well:
+        self.assertIn("sid=sec1", _cookie_header(in_mem, "https://cdn.bitfan.net/live/1") or "")
+        self.assertNotIn("tok=host1", _cookie_header(in_mem, "http://cdn.bitfan.net/other") or "")
+        self.assertNotIn("sid=sec1", _cookie_header(in_mem, "http://bitfan.net/live/1") or "")
+        self.assertIn("tok=host1", _cookie_header(in_mem, "http://bitfan.net/live/1") or "")
+        self.assertIn("zero=sess0", _cookie_header(in_mem, "http://cdn.bitfan.net/other") or "")
+        self.assertNotIn("old=gone", _cookie_header(in_mem, "https://bitfan.net/live/1") or "")
+        self.assertIsNone(_cookie_header(in_mem, "https://unrelated.example/watch"))
+
+    def test_httponly_metadata_and_session_flags(self):
+        jar = build_cookie_jar([
+            {"name": "h", "value": "1", "domain": ".example.com", "path": "/", "httpOnly": True, "expirationDate": 0},
+            {"name": "p", "value": "2", "domain": "example.com", "hostOnly": True, "expirationDate": 4102444800},
+        ])
+        by_name = {c.name: c for c in jar}
+        self.assertTrue(by_name["h"].has_nonstandard_attr("HttpOnly"))
+        self.assertIsNone(by_name["h"].expires)
+        self.assertTrue(by_name["h"].discard)
+        self.assertEqual(by_name["h"].domain, ".example.com")
+        self.assertTrue(by_name["h"].domain_initial_dot)
+
+        self.assertFalse(by_name["p"].has_nonstandard_attr("HttpOnly"))
+        self.assertEqual(by_name["p"].expires, 4102444800)
+        self.assertFalse(by_name["p"].discard)
+        self.assertEqual(by_name["p"].domain, "example.com")
+        self.assertFalse(by_name["p"].domain_initial_dot)
+        self.assertEqual(by_name["p"].path, "/")
 
 
 if __name__ == "__main__":

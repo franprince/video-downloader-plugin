@@ -1,5 +1,6 @@
 """Probe a URL with yt-dlp --print templates and summarize it for the popup."""
 
+import http.cookiejar
 import ipaddress
 import logging
 import re
@@ -12,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .commands import build_probe_cmd, decode_json_value, parse_json_values, validate_headers
-from .cookiefile import write_cookie_file
+from .cookiefile import build_cookie_jar, write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary, probe_hls
 from .netguard import is_public_ip, validate_public_url
 from .procgroup import terminate_process_group
@@ -308,15 +309,35 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
     except ValueError as e:
         log.warning("refusing to probe %s: %s", req.get("url"), e)
         return {"ok": False, "error": str(e), "drm": False}
-    work_dir.mkdir(parents=True, exist_ok=True)
-    cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
+    raw_cookies = req.get("cookies")
+    has_cookies = bool(raw_cookies)
+    cookie_path: Path | None = None
+    cookie_jar: http.cookiejar.CookieJar | None = None
+
+    def get_cookie_path() -> Path | None:
+        nonlocal cookie_path
+        if not has_cookies:
+            return None
+        if cookie_path is None:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            cookie_path = write_cookie_file(raw_cookies, work_dir)
+        return cookie_path
+
+    def get_cookie_jar() -> http.cookiejar.CookieJar | None:
+        nonlocal cookie_jar
+        if not has_cookies:
+            return None
+        if cookie_jar is None:
+            cookie_jar = build_cookie_jar(raw_cookies)
+        return cookie_jar
+
     ephemeral_proxy: SSRFGuardProxy | None = None
     try:
         deadline = time.monotonic() + timeout
         youtube = (req.get("extractor") or "").startswith("Youtube")
         # yt-dlp warns that account cookies can get a YouTube account flagged, so
         # YouTube goes without them unless the video needs a login.
-        use_cookies = cookie_path is not None and not youtube
+        use_cookies = has_cookies and not youtube
 
         if req.get("kind") == "stream" and req.get("streamKind") == "hls":
             hls_headers = dict(headers)
@@ -326,7 +347,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
                 hls_info = probe_hls(
                     req["url"],
                     hls_headers,
-                    cookie_path if use_cookies else None,
+                    get_cookie_jar() if use_cookies else None,
                     timeout=deadline - time.monotonic(),
                     pinned_addrs=req_addrs,
                     cancel_event=cancel_event,
@@ -365,13 +386,13 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         active_proxy_url = proxy_url if proxy_url is not None else ephemeral_proxy.url
 
         info, output = _ytdlp_json(
-            build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd),
+            build_probe_cmd(req, get_cookie_path() if use_cookies else None, ytdlp_cmd),
             timeout, cancel_event, proxy_url=active_proxy_url,
         )
-        if info is None and youtube and cookie_path and needs_login(output):
+        if info is None and youtube and has_cookies and needs_login(output):
             use_cookies = True
             info, output = _ytdlp_json(
-                build_probe_cmd(req, cookie_path, ytdlp_cmd),
+                build_probe_cmd(req, get_cookie_path(), ytdlp_cmd),
                 timeout, cancel_event, proxy_url=active_proxy_url,
             )
         used = req
@@ -389,7 +410,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             # but public videos still work through the embed player.
             player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
             player_info, _ = _ytdlp_json(
-                build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
+                build_probe_cmd(player_req, get_cookie_path() if use_cookies else None, ytdlp_cmd),
                 timeout, cancel_event, proxy_url=active_proxy_url,
             )
             if player_info is not None:
@@ -409,7 +430,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
                 summary,
                 info,
                 used,
-                cookie_path if use_cookies else None,
+                get_cookie_jar() if use_cookies else None,
                 cancel_event=cancel_event,
                 validated_addrs=used_addrs,
             )
@@ -429,7 +450,7 @@ def _add_hls_details(
     summary: dict,
     info: dict,
     req: dict,
-    cookie_path: Path | None,
+    cookies: http.cookiejar.CookieJar | None,
     cancel_event: threading.Event | None = None,
     validated_addrs: tuple[str, ...] | None = None,
 ) -> None:
@@ -445,7 +466,7 @@ def _add_hls_details(
     if not need_stream_details and not need_drm_check:
         return
     url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
-    hls_cookies = cookie_path if is_same_site(req["url"], url) else None
+    hls_cookies = cookies if is_same_site(req["url"], url) else None
     try:
         headers, referer = validate_headers(req.get("headers"), req.get("referer"))
         if referer:

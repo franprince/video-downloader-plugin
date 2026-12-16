@@ -1,6 +1,7 @@
 import errno
 import http.server
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -8,6 +9,7 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+from bvd.cookiefile import build_cookie_jar
 from bvd.hls import (
     FetchCancelled,
     fetch_text,
@@ -1022,6 +1024,109 @@ class ProbeHlsTest(unittest.TestCase):
         self.assertTrue(
             any("in-process HLS variant host unresolvable for https://93.184.216.35/720.m3u8" in m for m in logs.output)
         )
+
+    def test_authenticated_probe_hls_without_yt_dlp_reuses_single_opener_and_isolates_cross_site(self):
+        seen_requests: list[tuple[str | None, str, str | None]] = []
+        same_site_master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720\n"
+            "https://cdn.bitfan.net/720.m3u8\n"
+        )
+        cross_site_master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720\n"
+            "https://other.example/720.m3u8\n"
+        )
+        vod_media = MEDIA + "#EXT-X-ENDLIST\n"
+
+        class CookieEchoHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_requests.append((self.headers.get("Host"), self.path, self.headers.get("Cookie")))
+                if self.path == "/same-master.m3u8":
+                    body = same_site_master.replace("https://cdn.bitfan.net", f"http://cdn.bitfan.net:{port}").encode()
+                elif self.path == "/cross-master.m3u8":
+                    body = cross_site_master.replace("https://other.example", f"http://other.example:{port}").encode()
+                else:
+                    body = vod_media.encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, CookieEchoHandler)
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host in ("www.bitfan.net", "cdn.bitfan.net"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            if host == "other.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        raw_cookies = [
+            {
+                "name": "sid",
+                "value": "secret",
+                "domain": ".bitfan.net",
+                "path": "/",
+                "secure": False,
+                "httpOnly": True,
+                "hostOnly": False,
+            },
+            {
+                "name": "cross",
+                "value": "should-not-leak",
+                "domain": ".other.example",
+                "path": "/",
+                "secure": False,
+                "httpOnly": False,
+                "hostOnly": False,
+            },
+        ]
+
+        # 1. Same-site variant: succeeds with yt_dlp blocked, builds 1 opener, sends cookies to both.
+        with mock.patch.dict(sys.modules, {"yt_dlp": None, "yt_dlp.cookies": None}), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_loopback_connect(port), \
+             mock.patch("bvd.hls.build_pinned_opener", wraps=__import__("bvd.http_fetch", fromlist=["build_pinned_opener"]).build_pinned_opener) as build_opener:
+            res = probe_hls(
+                f"http://www.bitfan.net:{port}/same-master.m3u8",
+                {},
+                build_cookie_jar(raw_cookies),
+                same_site=lambda a, b: "bitfan.net" in a and "bitfan.net" in b,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["heights"], [720])
+        self.assertEqual(build_opener.call_count, 1)
+        self.assertEqual(seen_requests, [
+            (f"www.bitfan.net:{port}", "/same-master.m3u8", "sid=secret"),
+            (f"cdn.bitfan.net:{port}", "/720.m3u8", "sid=secret"),
+        ])
+
+        # 2. Cross-site variant with raw cookie list: succeeds with yt_dlp blocked, builds 1 opener,
+        # sends cookies to master, omits cookies on cross-site variant.
+        seen_requests.clear()
+        with mock.patch.dict(sys.modules, {"yt_dlp": None, "yt_dlp.cookies": None}), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_loopback_connect(port), \
+             mock.patch("bvd.hls.build_pinned_opener", wraps=__import__("bvd.http_fetch", fromlist=["build_pinned_opener"]).build_pinned_opener) as build_opener:
+            res = probe_hls(
+                f"http://www.bitfan.net:{port}/cross-master.m3u8",
+                {},
+                raw_cookies,
+                same_site=lambda a, b: "bitfan.net" in a and "bitfan.net" in b,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["heights"], [720])
+        self.assertEqual(build_opener.call_count, 1)
+        self.assertEqual(seen_requests, [
+            (f"www.bitfan.net:{port}", "/cross-master.m3u8", "sid=secret"),
+            (f"other.example:{port}", "/720.m3u8", None),
+        ])
 
 
 if __name__ == "__main__":
