@@ -116,7 +116,10 @@ async function checkOpenTabs() {
 }
 
 chrome.webNavigation.onCommitted.addListener((d) => {
-  if (d.frameId === 0) tabs.reset(d.tabId);
+  if (d.frameId === 0) {
+    probeController.cancelTab(d.tabId);
+    tabs.reset(d.tabId);
+  }
   checkSite(d.tabId, d.frameId, d.url);
 });
 
@@ -125,7 +128,10 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
   probeController.onHistoryStateUpdated(d);
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => tabs.removeTab(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  probeController.cancelTab(tabId);
+  tabs.removeTab(tabId);
+});
 
 // ---------------------------------------------------------------- probing
 
@@ -154,8 +160,8 @@ const probeController = createProbeController({
   checkSite,
 });
 
-function probe(tabId, item) {
-  return probeController.probe(tabId, item);
+function probe(tabId, item, options) {
+  return probeController.probe(tabId, item, options);
 }
 
 function reprobeAll() {
@@ -248,7 +254,7 @@ function handlePopup(port, msg) {
       const item = tabs.get(msg.tabId, msg.key);
       if (!item) break;
       tabs.setProbing(msg.tabId, msg.key);
-      probe(msg.tabId, item);
+      probe(msg.tabId, item, { priority: true });
       break;
     }
     case "reveal":

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TabStore } from "../lib/tabs.js";
+import { MAX_STREAMS_PER_TAB, TabStore } from "../lib/tabs.js";
 
 const PAGE = "https://bitfan.net/live/1";
 const MASTER = "https://cdn.bitfan.net/live/master.m3u8";
@@ -135,6 +135,36 @@ test("allItems lists every tab", () => {
   stream(store, MASTER, 1);
   stream(store, MEDIA, 2);
   assert.deepEqual(store.allItems().map(([tabId, item]) => [tabId, item.url]), [[1, MASTER], [2, MEDIA]]);
+});
+
+test("stream cap limits tracked streams per tab without blocking sites or other tabs", () => {
+  const store = new TabStore({ maxStreams: 3 });
+  assert.ok(stream(store, "https://cdn/1.m3u8", 1));
+  assert.ok(stream(store, "https://cdn/2.m3u8", 1));
+  assert.ok(stream(store, "https://cdn/3.m3u8", 1));
+  assert.equal(stream(store, "https://cdn/4.m3u8", 1), null);
+  assert.equal(store.count(1), 3);
+
+  // Other tabs still have their own budget.
+  assert.ok(stream(store, "https://cdn/4.m3u8", 2));
+  assert.equal(store.count(2), 1);
+
+  // Site items are not blocked by stream spam.
+  const site = store.addSite(1, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
+  assert.ok(site);
+
+  // Reset restores stream capacity for the tab.
+  store.reset(1);
+  assert.ok(stream(store, "https://cdn/5.m3u8", 1));
+});
+
+test("default stream cap accommodates master playlist with child streams", () => {
+  const store = new TabStore();
+  assert.ok(MAX_STREAMS_PER_TAB >= 10);
+  for (let i = 0; i < MAX_STREAMS_PER_TAB; i++) {
+    assert.ok(stream(store, `https://cdn/stream-${i}.m3u8`, 1));
+  }
+  assert.equal(stream(store, "https://cdn/overflow.m3u8", 1), null);
 });
 
 test("hasSite reports whether a tab has a site item", () => {

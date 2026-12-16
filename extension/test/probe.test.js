@@ -184,3 +184,71 @@ test("setProbe with isPlaylist: true removes site item and flushes newly visible
   assert.deepEqual(probeCalls.map((p) => p.url), [PLAYLIST, STREAM_1]);
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
 });
+
+test("flushed deferred streams respect per-tab concurrency cap, support cancelTab, and honor priority reprobe", async () => {
+  const tabs = new TabStore();
+  const pending = new Map();
+  const started = [];
+  const cancelledIds = [];
+  let nextId = 1;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      if (method === "cancel_probe") {
+        cancelledIds.push(...payload.requestIds);
+        return Promise.resolve({});
+      }
+      assert.equal(method, "probe");
+      const id = nextId++;
+      if (onId) onId(id);
+      started.push({ id, url: payload.url, priority: payload.priority });
+      return new Promise((resolve, reject) => {
+        pending.set(payload.url, { resolve, reject });
+      });
+    },
+  };
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: SITE_A, title: "Page" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async () => {},
+    maxConcurrentPerTab: 2,
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  const urls = [
+    "https://cdn.example.com/1.m3u8",
+    "https://cdn.example.com/2.m3u8",
+    "https://cdn.example.com/3.m3u8",
+    "https://cdn.example.com/4.m3u8",
+  ];
+  for (const url of urls) {
+    await controller.onStreamFound(1, { kind: "hls", url, size: null }, {});
+  }
+  assert.equal(started.length, 0);
+
+  // Flush deferred streams after site removal: only 2 start concurrently.
+  tabs.resetSite(1);
+  const flushPromise = controller.flushDeferredStreams(1);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(started.map((s) => s.url), [urls[0], urls[1]]);
+  assert.equal(started[0].priority, false);
+
+  // Manual priority reprobe of a queued item bypasses the cap with priority: true.
+  const prioPromise = controller.probe(1, tabs.get(1, urls[2]), { priority: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(started.map((s) => s.url), [urls[0], urls[1], urls[2]]);
+  assert.equal(started[2].priority, true);
+
+  // cancelTab cancels all 3 active request IDs and drops queued urls[3] without hanging.
+  controller.cancelTab(1);
+  assert.deepEqual(cancelledIds, [1, 2, 3]);
+  pending.get(urls[0]).reject(new Error("Probe cancelled"));
+  pending.get(urls[1]).reject(new Error("Probe cancelled"));
+  pending.get(urls[2]).reject(new Error("Probe cancelled"));
+  await Promise.all([flushPromise, prioPromise]);
+  assert.equal(pending.has(urls[3]), false);
+});

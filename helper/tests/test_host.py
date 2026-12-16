@@ -123,6 +123,146 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.leftover, b"")
         self.assertEqual(self.exit_code, 0)
 
+    def test_probe_burst_backpressure(self):
+        self.env.update({"FAKE_YTDLP_MODE": "probe-slow-url", "FAKE_YTDLP_SLEEP": "1.0"})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            for i in range(12):
+                write_message(proc.stdin, {
+                    "id": 100 + i, "type": "probe",
+                    "url": f"https://93.184.216.34/slow-probe-{i}.m3u8",
+                    "kind": "stream", "streamKind": "file",
+                })
+            time.sleep(0.1)
+            write_message(proc.stdin, {
+                "id": 999, "type": "probe",
+                "url": "https://93.184.216.34/legit-probe.mp4",
+                "kind": "stream", "streamKind": "file",
+            })
+            replies = {}
+            t_start = time.monotonic()
+            rejected_fast = 0
+            while len(replies) < 13:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+                if not frame.get("ok") and frame.get("error") == "probe queue full":
+                    if time.monotonic() - t_start < 0.5:
+                        rejected_fast += 1
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            # 8 accepted (4 workers + 4 queued); remaining 5 (4 from burst + legit while full) rejected immediately.
+            rejected = [r for r in replies.values() if r.get("error") == "probe queue full"]
+            self.assertEqual(len(rejected), 5)
+            self.assertEqual(rejected_fast, 5)
+            succeeded = [r for r in replies.values() if r.get("ok")]
+            self.assertEqual(len(succeeded), 8)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def test_probe_deduplicates_in_flight_url(self):
+        call_log = Path(self._tmp.name) / "dedup.log"
+        self.env.update({
+            "FAKE_YTDLP_MODE": "probe-slow-url",
+            "FAKE_YTDLP_SLEEP": "0.4",
+            "FAKE_YTDLP_LOG": str(call_log),
+        })
+        frames = self.converse([
+            {"id": 1, "type": "probe", "url": "https://93.184.216.34/slow-probe-same.m3u8",
+             "kind": "stream", "streamKind": "file"},
+            {"id": 2, "type": "probe", "url": "https://93.184.216.34/slow-probe-same.m3u8",
+             "kind": "stream", "streamKind": "file"},
+        ])
+        self.assertTrue(self.reply(frames, 1)["ok"])
+        self.assertTrue(self.reply(frames, 2)["ok"])
+        self.assertEqual(len(call_log.read_text().splitlines()), 1)
+
+    def test_reveal_not_blocked_by_saturated_probes(self):
+        bin_dir = Path(self._tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake_gdbus = bin_dir / "gdbus"
+        fake_gdbus.write_text("#!/bin/sh\nexit 0\n")
+        fake_gdbus.chmod(0o755)
+        self.env.update({
+            "FAKE_YTDLP_MODE": "probe-slow-url",
+            "FAKE_YTDLP_SLEEP": "1.5",
+            "PATH": f"{bin_dir}:{self.env.get('PATH', '')}",
+        })
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            for i in range(6):
+                write_message(proc.stdin, {
+                    "id": 200 + i, "type": "probe",
+                    "url": f"https://93.184.216.34/slow-probe-{i}.m3u8",
+                    "kind": "stream", "streamKind": "file",
+                })
+            time.sleep(0.1)
+            t_start = time.monotonic()
+            write_message(proc.stdin, {"id": 500, "type": "reveal", "path": str(self.dl / "video.mp4")})
+            reveal_reply = None
+            while reveal_reply is None:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if frame.get("id") == 500:
+                    reveal_reply = frame
+            elapsed = time.monotonic() - t_start
+            self.assertEqual(reveal_reply, {"id": 500, "ok": True})
+            self.assertLess(elapsed, 0.5, f"reveal stalled for {elapsed:.2f}s behind probes")
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def test_cancel_probe_stops_running_subprocess(self):
+        pidfile = Path(self._tmp.name) / "hang_probe.pid"
+        self.env.update({"FAKE_YTDLP_MODE": "hang", "FAKE_YTDLP_PIDFILE": str(pidfile)})
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            write_message(proc.stdin, {
+                "id": 10, "type": "probe", "url": "https://93.184.216.34/hung.m3u8",
+                "kind": "stream", "streamKind": "file",
+            })
+            deadline = time.monotonic() + 5
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pidfile.exists(), "hung probe subprocess did not start")
+            probe_pid = int(pidfile.read_text())
+
+            t_cancel = time.monotonic()
+            write_message(proc.stdin, {"id": 11, "type": "cancel_probe", "requestId": 10})
+            frames = {}
+            while len(frames) < 2:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                frames[frame["id"]] = frame
+            self.assertLess(time.monotonic() - t_cancel, 1.0)
+            self.assertEqual(frames[11], {"id": 11, "ok": True})
+            self.assertFalse(frames[10]["ok"])
+            self.assertTrue(frames[10].get("cancelled"))
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(probe_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("probe yt-dlp subprocess still alive after cancel_probe")
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
     def test_reveal_not_starved_by_slow_probes(self):
         probe_json = json.dumps({
             "title": "Clip",
@@ -146,7 +286,7 @@ class HostTest(unittest.TestCase):
             thread.start()
             try:
                 for i in range(1, 7):
-                    write_message(c2h_out, {"id": i, "type": "probe", "url": f"https://example.com/{i}",
+                    write_message(c2h_out, {"id": i, "type": "probe", "url": f"https://93.184.216.34/{i}",
                                             "kind": "site", "headers": {}, "cookies": []})
                 reveal_path = self.dl / "Clip.mp4"
                 reveal_sent = time.monotonic()

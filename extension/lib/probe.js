@@ -1,6 +1,7 @@
 // Coordinates stream probing and defers thumbnail/probe work for streams hidden
 // behind a site match until they become visible.
 
+import { MAX_CONCURRENT_PROBES_PER_TAB, ProbeScheduler } from "./probes.js";
 import { isLocalOrPrivateUrl } from "./request.js";
 
 export function requestFields(item) {
@@ -15,7 +16,32 @@ export function requestFields(item) {
   };
 }
 
-export function createProbeController({ tabs, getTab, addThumbnail, collectCookies, helper, checkSite }) {
+export function createProbeController({
+  tabs, getTab, addThumbnail, collectCookies, helper, checkSite,
+  maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
+}) {
+  const scheduler = new ProbeScheduler({
+    maxConcurrentPerTab,
+    runProbe: async (tabId, item, { priority, isCancelled, onRequestId }) => {
+      const cookies = await collectCookies({ targetUrl: item.url, pageUrl: item.pageUrl, tabId });
+      if (isCancelled()) return null;
+      return helper.request(
+        "probe",
+        { ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null, priority },
+        { onId: onRequestId },
+      );
+    },
+    cancelRequests: (requestIds) => {
+      helper.request("cancel_probe", { requestIds }).catch(() => {});
+    },
+    onResult: async (tabId, key, result) => {
+      tabs.setProbe(tabId, key, result);
+      if (result.ok && result.info?.isPlaylist) {
+        await flushDeferredStreams(tabId);
+      }
+    },
+  });
+
   async function probeStream(tabId, item) {
     await addThumbnail(tabId, item.key);
     if (!tabs.get(tabId, item.key)) return;
@@ -31,17 +57,12 @@ export function createProbeController({ tabs, getTab, addThumbnail, collectCooki
     return Promise.all(items.map((item) => probeStream(tabId, item)));
   }
 
-  async function probe(tabId, item) {
-    try {
-      const cookies = await collectCookies({ targetUrl: item.url, pageUrl: item.pageUrl, tabId });
-      const reply = await helper.request("probe", {
-        ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null,
-      });
-      tabs.setProbe(tabId, item.key, { ok: true, info: reply.info });
-      if (reply.info?.isPlaylist) await flushDeferredStreams(tabId);
-    } catch (err) {
-      tabs.setProbe(tabId, item.key, { ok: false, error: err.message, drm: !!err.reply?.drm });
-    }
+  function probe(tabId, item, options) {
+    return scheduler.enqueue(tabId, item, options);
+  }
+
+  function cancelTab(tabId) {
+    scheduler.cancelTab(tabId);
   }
 
   async function onStreamFound(tabId, media, headers) {
@@ -77,5 +98,5 @@ export function createProbeController({ tabs, getTab, addThumbnail, collectCooki
     return Promise.all(pending);
   }
 
-  return { onStreamFound, onHistoryStateUpdated, flushDeferredStreams, probe, reprobeAll };
+  return { onStreamFound, onHistoryStateUpdated, flushDeferredStreams, probe, reprobeAll, cancelTab };
 }
