@@ -2,6 +2,7 @@
 
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
+import { createMenuController } from "./menu-controller.js";
 
 const DRM_MESSAGE = "DRM-protected — can't be downloaded";
 const LIVE_MESSAGE = "Live now — download once the archive is up";
@@ -9,12 +10,12 @@ const LIVE_MESSAGE = "Live now — download once the archive is up";
 const list = document.getElementById("list");
 const empty = document.getElementById("empty");
 const banner = document.getElementById("banner");
+list.setAttribute("tabindex", "-1");
 
 let port;
 let tabId;
-let openMenu = null; // key of the item whose quality menu is open
-let lastState = null;
-const rendered = new Map(); // row key -> {signature, element}
+const menuController = createMenuController({ doc: document });
+const rendered = new Map(); // row key -> {signature, element, refs}
 
 function send(msg) {
   port.postMessage(msg);
@@ -73,65 +74,94 @@ const errorText = (message) => el("span", { className: "error", title: message }
 function itemActions(item, { title, idPrefix, titleId }) {
   const info = item.info;
   if (item.status === "probing") {
-    return [
-      el("span", { className: "muted" }, "Checking…"),
-      el("span", { className: "split" }, scopedButton("Download", "primary", null, `${idPrefix}-download`, titleId, { disabled: true })),
-    ];
+    menuController.unregister(item.key);
+    return {
+      actions: [
+        el("span", { className: "muted" }, "Checking…"),
+        el("span", { className: "split" }, scopedButton("Download", "primary", null, `${idPrefix}-download`, titleId, { disabled: true })),
+      ],
+      refs: {},
+    };
   }
   if (item.status === "failed") {
-    if (item.drm) return [errorText(DRM_MESSAGE)];
-    return [
-      errorText(item.error),
-      scopedButton("Retry", "secondary", () => send({ type: "reprobe", tabId, key: item.key }), `${idPrefix}-retry`, titleId),
-    ];
+    menuController.unregister(item.key);
+    if (item.drm) return { actions: [errorText(DRM_MESSAGE)], refs: {} };
+    return {
+      actions: [
+        errorText(item.error),
+        scopedButton("Retry", "secondary", () => send({ type: "reprobe", tabId, key: item.key }), `${idPrefix}-retry`, titleId),
+      ],
+      refs: {},
+    };
   }
-  if (info.live) return [el("span", { className: "muted" }, LIVE_MESSAGE)];
-  if (info.drm) return [errorText(DRM_MESSAGE)];
+  if (info.live) {
+    menuController.unregister(item.key);
+    return { actions: [el("span", { className: "muted" }, LIVE_MESSAGE)], refs: {} };
+  }
+  if (info.drm) {
+    menuController.unregister(item.key);
+    return { actions: [errorText(DRM_MESSAGE)], refs: {} };
+  }
 
   const heights = info.heights || [];
   const download = (height) => {
-    openMenu = null;
+    const restoreFocus = menuController.isOpen(item.key);
+    menuController.close({ restoreFocus });
     send({ type: "download", tabId, key: item.key, height });
   };
-  const menuOpen = openMenu === item.key;
   const qualitiesLabel = title ? `Other qualities for ${title}` : "Other qualities";
-  return [
-    el("span", { className: "quality" }, qualityLabel(heights[0] ?? null)),
-    el("span", { className: "split" },
-      scopedButton("Download", "primary", () => download(null), `${idPrefix}-download`, titleId),
-      heights.length > 1
-        ? button("▾", "primary caret", (e) => {
-          e.stopPropagation();
-          openMenu = menuOpen ? null : item.key;
-          rerender();
-        }, { title: "Other qualities", "aria-label": qualitiesLabel, "aria-expanded": String(menuOpen) })
-        : null),
-    menuOpen
-      ? el("div", { className: "menu", role: "menu" },
-        heights.map((h) => button(qualityLabel(h), "", () => download(h), { role: "menuitem" })))
-      : null,
-  ];
+  let caret = null;
+  let menu = null;
+  if (heights.length > 1) {
+    caret = button("▾", "primary caret", null, { title: "Other qualities", "aria-label": qualitiesLabel });
+    menu = el("div", { className: "menu", role: "menu", hidden: true },
+      heights.map((h) => button(qualityLabel(h), "", () => download(h), { role: "menuitem", tabindex: "-1" })));
+    menuController.attach(item.key, { caret, menu });
+  } else {
+    menuController.unregister(item.key);
+  }
+
+  return {
+    actions: [
+      el("span", { className: "quality" }, qualityLabel(heights[0] ?? null)),
+      el("span", { className: "split" },
+        scopedButton("Download", "primary", () => download(null), `${idPrefix}-download`, titleId),
+        caret),
+      menu,
+    ],
+    refs: caret && menu ? { caret, menu } : {},
+  };
 }
 
 function downloadActions(d, { idPrefix, titleId }) {
   const cancel = scopedButton("Cancel", "danger", () => send({ type: "cancel", downloadId: d.downloadId }), `${idPrefix}-cancel`, titleId);
   switch (d.state) {
     case "downloading": {
-      const pct = `${Math.floor(d.percent)}%`;
-      return [
-        el("div", { className: "bar", role: "progressbar", "aria-valuenow": String(Math.floor(d.percent)) },
-          el("div", { className: "fill", style: `width: ${d.percent}%` }),
-          el("span", { className: "pct" }, pct)),
-        el("span", { className: "speed" }, formatSpeed(d.speed)),
-        cancel,
-      ];
+      const pctValue = Math.floor(d.percent);
+      const fill = el("div", { className: "fill", style: `width: ${d.percent}%` });
+      const pct = el("span", { className: "pct" }, `${pctValue}%`);
+      const bar = el("div", { className: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pctValue) }, fill, pct);
+      const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
+      return {
+        actions: [bar, speed, cancel],
+        refs: { bar, fill, pct, speed },
+      };
     }
     case "merging":
-      return [el("div", { className: "bar indeterminate" }, el("div", { className: "fill" }), el("span", { className: "pct" }, "Merging…")), cancel];
+      return {
+        actions: [el("div", { className: "bar indeterminate" }, el("div", { className: "fill" }), el("span", { className: "pct" }, "Merging…")), cancel],
+        refs: {},
+      };
     case "done":
-      return [scopedButton("Show in folder", "primary", () => send({ type: "reveal", path: d.path }), `${idPrefix}-reveal`, titleId, { title: d.path })];
+      return {
+        actions: [scopedButton("Show in folder", "primary", () => send({ type: "reveal", path: d.path }), `${idPrefix}-reveal`, titleId, { title: d.path })],
+        refs: {},
+      };
     default:
-      return [errorText(d.error), scopedButton("Retry", "secondary", () => send({ type: "retry", downloadId: d.downloadId }), `${idPrefix}-retry`, titleId)];
+      return {
+        actions: [errorText(d.error), scopedButton("Retry", "secondary", () => send({ type: "retry", downloadId: d.downloadId }), `${idPrefix}-retry`, titleId)],
+        refs: {},
+      };
   }
 }
 
@@ -150,12 +180,25 @@ function rowView(row) {
     const finished = d.state === "done" || d.state === "error";
     return {
       key,
-      signature: JSON.stringify([d.state, d.percent, d.speed, d.error, d.path, d.title, d.thumbnail]),
-      build: () => card({
-        titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
-        actions: downloadActions(d, { idPrefix, titleId }),
-        onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
-      }),
+      itemKey: d.itemKey ?? null,
+      signature: JSON.stringify([d.state, d.error, d.path, d.title, d.thumbnail]),
+      build: () => {
+        const { actions, refs } = downloadActions(d, { idPrefix, titleId });
+        const element = card({
+          titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
+          actions,
+          onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
+        });
+        return { element, refs };
+      },
+      patch: (refs) => {
+        if (d.state !== "downloading" || !refs.bar) return;
+        const pctValue = Math.floor(d.percent);
+        refs.bar.setAttribute("aria-valuenow", String(pctValue));
+        refs.fill.style.width = `${d.percent}%`;
+        refs.pct.textContent = `${pctValue}%`;
+        refs.speed.textContent = formatSpeed(d.speed);
+      },
     };
   }
   const item = row.item;
@@ -165,12 +208,94 @@ function rowView(row) {
   const title = item.title || item.url;
   return {
     key,
-    signature: JSON.stringify([item.status, item.title, item.thumbnail, item.error, item.drm, item.info, openMenu === item.key]),
-    build: () => card({
-      titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
-      title, actions: itemActions(item, { title, idPrefix, titleId }),
-    }),
+    itemKey: item.key,
+    signature: JSON.stringify([item.status, item.title, item.thumbnail, item.error, item.drm, item.info]),
+    build: () => {
+      const { actions, refs } = itemActions(item, { title, idPrefix, titleId });
+      const element = card({
+        titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
+        title, actions,
+      });
+      return { element, refs };
+    },
+    patch: () => {
+      menuController.sync(item.key);
+    },
   };
+}
+
+// --------------------------------------------------------------- focus helpers
+
+function findPrimaryControl(cardEl) {
+  return cardEl.querySelector("button.primary:not(:disabled)")
+    || cardEl.querySelector("button:not(:disabled):not(.dismiss)")
+    || cardEl.querySelector("button:not(:disabled)");
+}
+
+function captureFocusContext() {
+  const active = document.activeElement;
+  if (!active || active === list || !list.contains(active)) return null;
+  let index = 0;
+  for (const child of list.children) {
+    if (child.contains(active)) {
+      for (const [key, entry] of rendered) {
+        if (entry.element === child) {
+          return {
+            active,
+            key,
+            index,
+            itemKey: key.startsWith("item:") ? key.slice(5) : null,
+          };
+        }
+      }
+      return { active, key: null, index, itemKey: null };
+    }
+    index++;
+  }
+  return null;
+}
+
+function restoreFocusAfterRender(focusCtx, views) {
+  if (!focusCtx) return;
+  if (list.contains(focusCtx.active) && document.activeElement === focusCtx.active) return;
+
+  if (focusCtx.key) {
+    const replacement = rendered.get(focusCtx.key);
+    const target = replacement && findPrimaryControl(replacement.element);
+    if (target) {
+      target.focus();
+      return;
+    }
+  }
+
+  if (focusCtx.itemKey) {
+    const matchingDownload = views.find((v) => v.key.startsWith("download:") && v.itemKey === focusCtx.itemKey);
+    if (matchingDownload) {
+      const replacement = rendered.get(matchingDownload.key);
+      const target = replacement && findPrimaryControl(replacement.element);
+      if (target) {
+        target.focus();
+        return;
+      }
+    }
+  }
+
+  const cards = Array.from(list.children);
+  for (let offset = 0; offset < cards.length; offset++) {
+    const candidates = offset === 0
+      ? [focusCtx.index]
+      : [focusCtx.index + offset, focusCtx.index - offset];
+    for (const idx of candidates) {
+      if (idx < 0 || idx >= cards.length) continue;
+      const target = findPrimaryControl(cards[idx]);
+      if (target) {
+        target.focus();
+        return;
+      }
+    }
+  }
+
+  list.focus();
 }
 
 // --------------------------------------------------------------- render
@@ -185,40 +310,38 @@ function renderBanner(helper) {
 }
 
 function render(state) {
-  lastState = state;
   renderBanner(state.helper);
+  const focusCtx = captureFocusContext();
   const views = buildRows(state.items, state.downloads).map(rowView);
   const keep = new Set(views.map((v) => v.key));
   for (const [key, { element }] of rendered) {
     if (!keep.has(key)) {
+      if (key.startsWith("item:")) menuController.unregister(key.slice(5));
       element.remove();
       rendered.delete(key);
     }
   }
-  for (const view of views) {
+  for (let index = 0; index < views.length; index++) {
+    const view = views[index];
     let entry = rendered.get(view.key);
     if (!entry || entry.signature !== view.signature) {
-      const element = view.build();
+      const { element, refs } = view.build();
       entry?.element.replaceWith(element);
-      entry = { signature: view.signature, element };
+      entry = { signature: view.signature, element, refs };
       rendered.set(view.key, entry);
+    } else {
+      view.patch?.(entry.refs);
     }
-    list.append(entry.element); // keeps DOM order in sync with the rows
+    const currentAtIndex = list.children[index];
+    if (currentAtIndex !== entry.element) {
+      list.insertBefore(entry.element, currentAtIndex ?? null);
+    }
   }
   list.hidden = views.length === 0;
   empty.hidden = views.length > 0;
+  restoreFocusAfterRender(focusCtx, views);
 }
 
-function rerender() {
-  if (lastState) render(lastState);
-}
-
-document.addEventListener("click", () => {
-  if (openMenu !== null) {
-    openMenu = null;
-    rerender();
-  }
-});
 document.getElementById("reconnect").addEventListener("click", () => send({ type: "reconnect" }));
 
 async function init() {
