@@ -289,7 +289,7 @@ function handlePopup(port, msg) {
       break;
     }
     case "reveal":
-      handleRevealRequest({ helper, popups, port, msg });
+      handleRevealRequest({ helper, downloads, popups, port, msg });
       break;
     case "dismiss":
       downloads.dismiss(msg.downloadId);

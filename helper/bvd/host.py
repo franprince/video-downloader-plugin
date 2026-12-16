@@ -245,7 +245,16 @@ class Host:
         return {}
 
     def _reveal(self, msg: dict) -> dict:
-        reveal(Path(msg["path"]))
+        raw_path = msg.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("reveal path is required")
+        downloads_root = self._downloads_dir.resolve(strict=True)
+        resolved = Path(raw_path).resolve(strict=True)
+        if not resolved.is_relative_to(downloads_root):
+            raise ValueError("path is outside downloads directory")
+        if not resolved.is_file():
+            raise ValueError("path is not a regular file")
+        reveal(resolved)
         return {}
 
 

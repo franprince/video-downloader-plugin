@@ -459,9 +459,13 @@ test("handleRevealRequest sends reveal_error to requesting port when helper.requ
       return Promise.reject(new Error("File not found"));
     },
   };
+  const downloads = new Map([
+    ["dl-42", { downloadId: "dl-42", state: "done", path: "/tmp/missing.mp4" }],
+  ]);
 
   await handleRevealRequest({
     helper,
+    downloads,
     popups,
     port,
     msg: { type: "reveal", downloadId: "dl-42", path: "/tmp/missing.mp4" },
@@ -484,9 +488,13 @@ test("handleRevealRequest ignores disconnected port when reveal fails", async ()
   const helper = {
     request: () => Promise.reject(new Error("File not found")),
   };
+  const downloads = new Map([
+    ["dl-99", { downloadId: "dl-99", state: "done", path: "/tmp/missing.mp4" }],
+  ]);
 
   await handleRevealRequest({
     helper,
+    downloads,
     popups,
     port: brokenPort,
     msg: { type: "reveal", downloadId: "dl-99", path: "/tmp/missing.mp4" },
@@ -494,6 +502,95 @@ test("handleRevealRequest ignores disconnected port when reveal fails", async ()
   });
 
   assert.equal(popups.has(brokenPort), false);
+});
+
+test("handleRevealRequest resolves downloadId from DownloadStore and ignores tampered msg.path", async () => {
+  const received = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const popups = new Map([[port, 1]]);
+  const calls = [];
+  const helper = {
+    request(type, fields) {
+      calls.push({ type, fields });
+      return Promise.resolve({ ok: true });
+    },
+  };
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-real", url: "https://cdn.example.com/live/master.m3u8" },
+  });
+  downloads.apply({ event: "done", downloadId: "dl-real", path: "/home/user/Downloads/concert.mp4" });
+
+  await handleRevealRequest({
+    helper,
+    downloads,
+    popups,
+    port,
+    msg: { type: "reveal", downloadId: "dl-real", path: "/etc/passwd" },
+    warn: () => {},
+  });
+
+  assert.deepEqual(calls, [{ type: "reveal", fields: { path: "/home/user/Downloads/concert.mp4" } }]);
+  assert.deepEqual(received, []);
+});
+
+test("handleRevealRequest rejects unknown, unfinished, or pathless downloads without calling helper", async () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-active", url: "https://cdn.example.com/live/master.m3u8" },
+  });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-empty-path", url: "https://cdn.example.com/live/master.m3u8" },
+  });
+  downloads.apply({ event: "done", downloadId: "dl-empty-path", path: "   " });
+
+  const cases = [
+    { downloadId: "dl-unknown", path: "/etc/passwd" },
+    { downloadId: "", path: "/etc/passwd" },
+    { downloadId: "dl-active", path: "/etc/passwd" },
+    { downloadId: "dl-empty-path", path: "/etc/passwd" },
+  ];
+
+  for (const msg of cases) {
+    const received = [];
+    const warnings = [];
+    const port = { postMessage: (m) => received.push(m) };
+    const popups = new Map([[port, 1]]);
+    const calls = [];
+    const helper = {
+      request(type, fields) {
+        calls.push({ type, fields });
+        return Promise.resolve({ ok: true });
+      },
+    };
+
+    await handleRevealRequest({
+      helper,
+      downloads,
+      popups,
+      port,
+      msg: { type: "reveal", ...msg },
+      warn: (...args) => warnings.push(args),
+    });
+
+    assert.deepEqual(calls, [], `helper should not be called for ${JSON.stringify(msg)}`);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].type, "reveal_error");
+    assert.equal(received[0].downloadId, msg.downloadId);
+    assert.ok(received[0].message);
+    assert.equal(warnings.length, 1);
+  }
 });
 
 test("handleCancelRequest marks cancelling immediately and keeps cancelling when helper.request resolves", async () => {

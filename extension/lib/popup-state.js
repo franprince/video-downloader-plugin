@@ -86,16 +86,27 @@ export function broadcastProgress(popups, { downloadId, percent, speed }) {
   }
 }
 
-export function handleRevealRequest({ helper, popups, port, msg, warn = console.warn }) {
-  return helper.request("reveal", { path: msg.path }).catch((e) => {
-    const message = e?.message || "Could not open folder";
+export function handleRevealRequest({ helper, downloads, popups, port, msg, warn = console.warn }) {
+  const sendError = (message) => {
     warn("reveal failed:", message);
     if (!popups.has(port)) return;
     try {
-      port.postMessage({ type: "reveal_error", downloadId: msg.downloadId, message });
+      port.postMessage({ type: "reveal_error", downloadId: msg?.downloadId, message });
     } catch {
       popups.delete(port);
     }
+  };
+
+  const downloadId = msg?.downloadId;
+  const download = typeof downloadId === "string" && downloadId ? downloads?.get(downloadId) : null;
+  const path = typeof download?.path === "string" ? download.path.trim() : "";
+  if (!download || download.state !== "done" || !path) {
+    sendError("Download not found");
+    return Promise.resolve();
+  }
+
+  return helper.request("reveal", { path: download.path }).catch((e) => {
+    sendError(e?.message || "Could not open folder");
   });
 }
 
