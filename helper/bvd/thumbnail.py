@@ -1,6 +1,7 @@
 """SSRF-guarded thumbnail fetcher: DNS-pinned, cookieless, redirect-validated, size-capped."""
 
 import base64
+import threading
 import urllib.request
 
 from .hls import _PinnedHTTPHandler, _PinnedHTTPSHandler
@@ -66,7 +67,21 @@ def _build_thumbnail_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
-_THUMBNAIL_OPENER = _build_thumbnail_opener()
+_THUMBNAIL_OPENER: urllib.request.OpenerDirector | None = None
+_THUMBNAIL_OPENER_LOCK = threading.Lock()
+
+
+def _get_thumbnail_opener() -> urllib.request.OpenerDirector:
+    global _THUMBNAIL_OPENER
+    opener = _THUMBNAIL_OPENER
+    if opener is not None:
+        return opener
+    with _THUMBNAIL_OPENER_LOCK:
+        opener = _THUMBNAIL_OPENER
+        if opener is None:
+            opener = _build_thumbnail_opener()
+            _THUMBNAIL_OPENER = opener
+        return opener
 
 
 def _parse_allowed_content_type(raw_header: str | None) -> str:
@@ -98,7 +113,7 @@ def fetch_thumbnail(
     request._bvd_redirect_hops = 0
     request._bvd_max_redirects = max_redirects
 
-    with _THUMBNAIL_OPENER.open(request, timeout=timeout) as response:
+    with _get_thumbnail_opener().open(request, timeout=timeout) as response:
         content_type = _parse_allowed_content_type(response.headers.get("Content-Type"))
         raw_length = response.headers.get("Content-Length")
         if raw_length is not None:
