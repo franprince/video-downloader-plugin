@@ -1,4 +1,4 @@
-# Brave Video Downloader
+# <img src="extension/icons/logo.svg" alt="" width="32" height="32" align="absmiddle"> Brave Video Downloader
 
 A personal Video DownloadHelper replacement for Brave on Fedora: click the icon, pick the highest quality, download. No speed cap. The extension finds videos, and a local helper does the downloading with yt-dlp and ffmpeg.
 
@@ -38,6 +38,7 @@ helper/      Python native messaging host, standard library only
   bvd/            framing, probing, downloads, matching, …
   plugins/        repository-local yt-dlp compatibility fixes
 install.sh   registers the helper with Brave
+scripts/     maintenance scripts (PSL update, icon generation)
 docs/        design, plan, manual checklist
 ```
 

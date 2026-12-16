@@ -17,7 +17,7 @@ import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHead
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
-const BADGE_COLOR = "#e5533d";
+const BADGE_COLOR = "#c23314";
 const MAX_TRACKED_REQUESTS = 2000;
 const MAX_MATCH_CACHE = 500;
 const STREAM_REQUEST_FILTER = {
