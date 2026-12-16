@@ -24,8 +24,8 @@ const MULTI_PART_SUFFIXES = new Set([
   "com.ar", "com.tr", "com.ua",
 ]);
 
-function parseHttpUrl(url) {
-  if (typeof url !== "string") return null;
+function parseHttpUrl(url, { requireString = true } = {}) {
+  if (requireString && typeof url !== "string") return null;
   let parsed;
   try {
     parsed = new URL(url);
@@ -36,16 +36,17 @@ function parseHttpUrl(url) {
   return parsed;
 }
 
+function normalizeHost(host) {
+  return host.toLowerCase().replace(/\.+$/, "");
+}
+
 function isIpHost(host) {
   return host.includes(":") || /^\d+(?:\.\d+){3}$/.test(host);
 }
 
 function siteKey(host) {
-  const normalized = host.toLowerCase().replace(/\.+$/, "");
-  if (!normalized) return null;
-  if (normalized === "localhost" || isIpHost(normalized)) return normalized;
-  const labels = normalized.split(".");
-  if (labels.length <= 2) return normalized;
+  const labels = host.split(".");
+  if (labels.length <= 2) return host;
   const lastTwo = labels.slice(-2).join(".");
   if (MULTI_PART_SUFFIXES.has(lastTwo) && labels.length >= 3) {
     return labels.slice(-3).join(".");
@@ -59,8 +60,8 @@ export function isSameSite(urlA, urlB) {
   const a = parseHttpUrl(urlA);
   const b = parseHttpUrl(urlB);
   if (!a || !b || a.protocol !== b.protocol) return false;
-  const hostA = a.hostname.toLowerCase().replace(/\.+$/, "");
-  const hostB = b.hostname.toLowerCase().replace(/\.+$/, "");
+  const hostA = normalizeHost(a.hostname);
+  const hostB = normalizeHost(b.hostname);
   if (!hostA || !hostB) return false;
   if (hostA === hostB) return true;
   if (hostA === "localhost" || hostB === "localhost" || isIpHost(hostA) || isIpHost(hostB)) return false;
@@ -129,13 +130,8 @@ function isNonPublicIpv4(a, b) {
 // Fast defense-in-depth check for obvious local or private URL literals so the extension
 // avoids auto-probing localhost or LAN targets; the native host enforces full DNS/IP checks.
 export function isLocalOrPrivateUrl(url) {
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return true;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+  const parsed = parseHttpUrl(url, { requireString: false });
+  if (!parsed) return true;
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   if (!host || host === "localhost" || host.endsWith(".localhost")) return true;
 
