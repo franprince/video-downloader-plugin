@@ -19,5 +19,8 @@ def reveal(path: Path) -> None:
         subprocess.run(reveal_command(path), check=True, capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("FileManager1.ShowItems failed (%s), opening the folder instead", e)
-        subprocess.Popen(["xdg-open", str(path.parent)], start_new_session=True,
+        parent = path.parent
+        if not parent.is_dir():
+            raise ValueError(f"parent is not a directory: {parent}") from e
+        subprocess.Popen(["xdg-open", str(parent)], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
