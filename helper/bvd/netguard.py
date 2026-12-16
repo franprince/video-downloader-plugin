@@ -30,6 +30,10 @@ class _InflightLookup:
         self.error: BaseException | None = None
 
 
+class UnresolvableHostError(ValueError):
+    """The hostname did not resolve: a lookup failure, not a refused (non-public) address."""
+
+
 def _ttl_cache_put(cache: OrderedDict, key, value, now: float, ttl: float, max_entries: int) -> None:
     if len(cache) >= max_entries and key not in cache:
         for k in [k for k, (exp, _) in cache.items() if exp <= now]:
@@ -161,7 +165,7 @@ def validate_public_url(
         inflight.event.wait()
         if inflight.error is not None:
             if isinstance(inflight.error, ValueError):
-                raise ValueError(str(inflight.error)) from inflight.error.__cause__
+                raise type(inflight.error)(str(inflight.error)) from inflight.error.__cause__
             raise inflight.error
         assert inflight.addrs is not None
         return inflight.addrs
@@ -170,11 +174,11 @@ def validate_public_url(
         try:
             infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         except OSError as e:
-            raise ValueError(f"could not resolve host {hostname!r}: {e}") from e
+            raise UnresolvableHostError(f"could not resolve host {hostname!r}: {e}") from e
 
         addrs = tuple(dict.fromkeys(sockaddr[0] for *_, sockaddr in infos if sockaddr))
         if not addrs:
-            raise ValueError(f"no addresses resolved for host {hostname!r}")
+            raise UnresolvableHostError(f"no addresses resolved for host {hostname!r}")
 
         _validate_addrs(addrs, hostname, "resolved")
         inflight.addrs = addrs

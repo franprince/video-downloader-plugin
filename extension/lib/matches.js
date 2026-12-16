@@ -1,6 +1,6 @@
 // Bounded priority scheduler and exact-URL in-flight deduplication for helper "match" IPCs.
 
-import { isLocalOrPrivateUrl } from "./request.js";
+import { isLocalOrPrivateUrl } from "./url.js";
 
 const MAX_CONCURRENT_MATCHES = 1;
 export const MAX_MATCH_CACHE = 500;

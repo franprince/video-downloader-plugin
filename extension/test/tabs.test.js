@@ -496,3 +496,58 @@ test("batch coalesces notifications per tab, supports nesting, and recovers on e
   stream(store, "https://cdn/6.m3u8", 3);
   assert.deepEqual(changed, [3, 3]);
 });
+
+test("canAddStream checks unknown tabs, duplicate keys, site collisions, cap with site items, isolation, and lifecycle methods", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+
+  // Unknown tab allows streams.
+  assert.equal(store.canAddStream(1, MASTER), true);
+
+  // Duplicate stream URL is rejected; distinct stream URL is allowed.
+  assert.ok(stream(store, MASTER, 1));
+  assert.equal(store.canAddStream(1, MASTER), false);
+  assert.equal(store.canAddStream(1, MEDIA), true);
+
+  // URL matching an existing site key is rejected, and site items do not consume stream capacity.
+  assert.ok(store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" }));
+  assert.equal(store.canAddStream(1, siteUrl), false);
+  assert.equal(store.canAddStream(1, MEDIA), true);
+
+  // Fill up to MAX_STREAMS_PER_TAB (1 stream already added, add MAX_STREAMS_PER_TAB - 1 more).
+  for (let i = 1; i < MAX_STREAMS_PER_TAB; i++) {
+    const url = `https://cdn.bitfan.net/live/stream-${i}.m3u8`;
+    assert.equal(store.canAddStream(1, url), true);
+    assert.ok(stream(store, url, 1));
+  }
+
+  // At MAX_STREAMS_PER_TAB with a site item present, new streams are rejected on tab 1.
+  assert.equal(store.canAddStream(1, "https://cdn.bitfan.net/live/overflow.m3u8"), false);
+  assert.equal(stream(store, "https://cdn.bitfan.net/live/overflow.m3u8", 1), null);
+
+  // Per-tab isolation: tab 2 still accepts the same URLs and has its own budget.
+  assert.equal(store.canAddStream(2, MASTER), true);
+  assert.equal(store.canAddStream(2, "https://cdn.bitfan.net/live/overflow.m3u8"), true);
+  assert.ok(stream(store, MASTER, 2));
+  assert.equal(store.canAddStream(2, MASTER), false);
+
+  // resetSite removes the site key without freeing stream capacity on tab 1.
+  store.resetSite(1);
+  assert.equal(store.canAddStream(1, "https://cdn.bitfan.net/live/overflow.m3u8"), false);
+  // On a tab below cap, resetSite allows a URL that previously collided with a site key.
+  assert.ok(store.addSite(2, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" }));
+  assert.equal(store.canAddStream(2, siteUrl), false);
+  store.resetSite(2);
+  assert.equal(store.canAddStream(2, siteUrl), true);
+  assert.equal(store.canAddStream(2, MASTER), false);
+
+  // reset restores stream capacity and clears duplicate keys on tab 1.
+  store.reset(1);
+  assert.equal(store.canAddStream(1, MASTER), true);
+  assert.equal(store.canAddStream(1, "https://cdn.bitfan.net/live/overflow.m3u8"), true);
+
+  // removeTab restores capacity and clears duplicate keys on tab 2.
+  store.removeTab(2);
+  assert.equal(store.canAddStream(2, MASTER), true);
+});
+
