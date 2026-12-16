@@ -9,8 +9,8 @@ import {
   formatBannerMessage,
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
-import { safeThumbnailDataUrl } from "../lib/popup-state.js";
-import { isLocalOrPrivateUrl } from "../lib/request.js";
+import { safeThumbnailDataUrl } from "../lib/thumbnail.js";
+import { isLocalOrPrivateUrl } from "../lib/url.js";
 import { buildSections } from "../lib/rows.js";
 import { createMenuController } from "./menu-controller.js";
 

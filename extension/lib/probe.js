@@ -6,7 +6,7 @@ import {
   MAX_CONCURRENT_PROBES_PER_TAB,
   ProbeScheduler,
 } from "./probes.js";
-import { isLocalOrPrivateUrl } from "./request.js";
+import { isLocalOrPrivateUrl } from "./url.js";
 
 export function requestFields(item) {
   return {
