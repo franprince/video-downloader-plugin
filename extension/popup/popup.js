@@ -388,7 +388,9 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
       actions: [
         el("span", { className: "muted" }, "Checking…"),
         el("span", { className: "split" }, scopedButton("Download", "primary", null, `${idPrefix}-download`, titleId, {
-          disabled: true,
+          // aria-disabled, not disabled: a disabled button would drop keyboard focus onto a
+          // neighbouring card during reprobe, where a second Enter would hit that card's Download.
+          "aria-disabled": "true",
           title: helperReady ? null : helperDisabledTitle,
         })),
       ],
@@ -920,6 +922,7 @@ function restoreFocusAfterRender(focusCtx, views) {
   if (focusCtx.itemKey) {
     const matchingDownload = views.find((v) => v.key.startsWith("download:") && v.itemKey === focusCtx.itemKey);
     if (focusRenderedKey(matchingDownload?.key)) return;
+    if (focusRenderedKey(`item:${focusCtx.itemKey}`)) return;
   }
 
   const cards = allCardElements();
