@@ -1695,7 +1695,7 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
 
   // Transition to cancelling state
   emitState({
-    downloads: [{ ...activeDl, state: "cancelling" }],
+    downloads: [{ ...activeDl, state: "cancelling", cancellingFrom: "downloading" }],
     items: [item],
   });
 
@@ -1706,7 +1706,8 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
   assert.equal(cancellingBtn.getAttribute("disabled"), null);
   assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
   assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
-  assert.equal(cancellingCard.querySelector(".speed").textContent, "3.2 MB/s");
+  assert.equal(cancellingCard.querySelector(".bar").className, "bar");
+  assert.equal(cancellingCard.querySelector(".speed"), null);
   assert.equal(livePolite.textContent, "Keynote Stream: Cancelling…");
 
   // Focus stays on the inert Cancelling… button instead of jumping to another card's control,
@@ -1723,6 +1724,61 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
   // Removing the cancelling download announces Download cancelled politely
   emitState({ downloads: [], items: [item] });
   assert.equal(livePolite.textContent, "Keynote Stream: Download cancelled");
+});
+
+test("cancelling a merging download preserves the indeterminate Merging… bar, omits speed, and keeps focus", async () => {
+  const { doc, list, sent, livePolite, emitState } = await mountPopup();
+  const mergingDl = makeDownload("d-merge", {
+    state: "merging",
+    title: "Ocean Documentary",
+    percent: 100,
+    speed: 4_500_000,
+  });
+  const item = makeItem("https://example.com/other", { title: "Second Video" });
+
+  emitState({ downloads: [mergingDl], items: [item] });
+
+  const mergingCard = getCards(list)[0];
+  const cancelBtn = mergingCard.querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(cancelBtn.textContent, "Cancel");
+  assert.equal(mergingCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(mergingCard.querySelector(".pct").textContent, "Merging…");
+  cancelBtn.focus();
+  assert.equal(doc.activeElement, cancelBtn);
+
+  // Transition from merging to cancelling
+  emitState({
+    downloads: [{ ...mergingDl, state: "cancelling", cancellingFrom: "merging" }],
+    items: [item],
+  });
+
+  const cancellingCard = getCards(list)[0];
+  const cancellingBtn = cancellingCard.querySelector("button.danger");
+  const bar = cancellingCard.querySelector(".bar");
+  assert.ok(cancellingBtn);
+  assert.equal(cancellingBtn.textContent, "Cancelling…");
+  assert.equal(cancellingBtn.getAttribute("disabled"), null);
+  assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(bar.className, "bar indeterminate");
+  assert.equal(bar.getAttribute("aria-label"), "Cancelling Ocean Documentary");
+  assert.equal(bar.getAttribute("aria-valuetext"), "Merging");
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "Merging…");
+  assert.equal(cancellingCard.querySelector(".speed"), null);
+  assert.equal(livePolite.textContent, "Ocean Documentary: Cancelling…");
+
+  // Focus stays on the inert Cancelling… button and clicking it does not re-send cancel
+  assert.equal(doc.activeElement, cancellingBtn);
+  const sentBefore = sent.length;
+  cancellingBtn.click();
+  assert.equal(sent.length, sentBefore);
+
+  // If cancellation fails and reverts to merging, the indeterminate bar and Cancel button return
+  emitState({ downloads: [mergingDl], items: [item] });
+  const revertedCard = getCards(list)[0];
+  assert.equal(revertedCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(revertedCard.querySelector(".pct").textContent, "Merging…");
+  assert.equal(revertedCard.querySelector("button.danger").textContent, "Cancel");
 });
 
 test("cancel_error renders inline on active card, announces assertively, and clears on retry or terminal state", async () => {

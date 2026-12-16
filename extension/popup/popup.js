@@ -431,8 +431,11 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
     }
     case "cancelling": {
       const label = labelTarget ? `Cancelling ${labelTarget}` : "Cancelling download";
-      const { bar } = progressBar({ label, percent: d.percent });
-      const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
+      const { bar } = progressBar({
+        label,
+        percent: d.percent,
+        indeterminate: d.cancellingFrom === "merging",
+      });
       const cancellingBtn = scopedButton(
         "Cancelling…",
         "danger",
@@ -444,7 +447,7 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         { "aria-disabled": "true" },
       );
       return {
-        actions: [bar, speed, cancellingBtn],
+        actions: [bar, cancellingBtn],
         refs: {},
       };
     }
@@ -536,6 +539,7 @@ function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabl
   return {
     kind: "download",
     state: d.state,
+    cancellingFrom: d.cancellingFrom ?? null,
     error: d.error,
     path: d.path,
     title: d.title,

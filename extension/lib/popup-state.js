@@ -35,7 +35,7 @@ export function projectItem(item) {
 
 export function projectDownload(download) {
   const r = download.request || {};
-  return {
+  const projected = {
     downloadId: download.downloadId,
     itemKey: download.itemKey,
     title: download.title,
@@ -54,6 +54,10 @@ export function projectDownload(download) {
       url: r.url,
     },
   };
+  if (download.state === "cancelling") {
+    projected.cancellingFrom = download.cancellingFrom ?? null;
+  }
+  return projected;
 }
 
 export function buildPopupState({ helper, items, downloads }) {
