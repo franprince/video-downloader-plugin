@@ -1,8 +1,10 @@
 """Small HLS playlist reader: live or finished, total duration, DRM."""
 
+import http.client
 import logging
 import re
 import socket
+import string
 import threading
 import time
 import urllib.error
@@ -11,7 +13,16 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from .http_fetch import FetchCancelled, build_pinned_opener
+from .http_fetch import (
+    FetchCancelled,
+    PinnedConnectionPool,
+    _PinnedHTTPConnection,
+    _PinnedHTTPSConnection,
+    _can_reuse_connection,
+    _close_connection,
+    _connection_header_tokens,
+    _get_default_https_context,
+)
 from .netguard import UnresolvableHostError, abort_socket, validate_public_url
 
 log = logging.getLogger(__name__)
@@ -19,6 +30,8 @@ log = logging.getLogger(__name__)
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
 _READ_CHUNK_BYTES = 16 * 1024
+_MAX_REDIRECTS = 10
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CANCEL_POLL_SECONDS = 0.05
 _KEY = re.compile(r"^#EXT-X-(?:SESSION-)?KEY:(.*)$", re.MULTILINE)
 _METHOD = re.compile(r"METHOD=([A-Z0-9-]+)")
@@ -57,6 +70,16 @@ class _FetchCancelState:
             abort_socket(sock)
             if self.is_cancelled():
                 raise FetchCancelled("HLS fetch cancelled")
+
+    def detach_socket(self, sock: socket.socket | None = None) -> bool:
+        """Detach active socket atomically. Returns False if fetch is already cancelled."""
+        with self._lock:
+            if self._cancelled or self.event.is_set():
+                self._cancelled = True
+                return False
+            if sock is None or self._sock is sock:
+                self._sock = None
+            return True
 
     def cancel_active_socket(self) -> None:
         with self._lock:
@@ -172,7 +195,36 @@ def parse_master_playlist(text: str, base_url: str) -> dict:
     }
 
 
-_COOKIELESS_OPENER = build_pinned_opener()
+_HLS_POOL = PinnedConnectionPool()
+
+
+def close_hls_pool() -> None:
+    """Close all idle pooled HLS connections."""
+    _HLS_POOL.close_all()
+
+
+def _release_hls_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    ssl_context,
+    conn: _PinnedHTTPConnection | _PinnedHTTPSConnection,
+    cancel_state: _FetchCancelState | None,
+) -> None:
+    conn._cancel_state = None
+    if cancel_state is not None and not cancel_state.detach_socket(conn.sock):
+        _close_connection(conn)
+        return
+    _HLS_POOL.release(scheme, host, port, ssl_context, conn)
+
+
+def _header_requests_close(headers: dict) -> bool:
+    for name, value in headers.items():
+        if name.lower() == "connection":
+            for item in str(value).split(","):
+                if item.strip().lower() == "close":
+                    return True
+    return False
 
 
 def fetch_text_with_url(
@@ -189,41 +241,183 @@ def fetch_text_with_url(
     # The URL can come from a remote playlist, so only public web fetches are allowed:
     # no file:, ftp:, data:, or non-public IP targets, not even through a redirect or DNS rebinding.
     addrs = validate_public_url(url, pinned_addrs=pinned_addrs)
+    jar = None
     if cookie_path:
         from yt_dlp.cookies import YoutubeDLCookieJar  # handles #HttpOnly_ lines and 0 = session
 
         jar = YoutubeDLCookieJar(str(cookie_path))
         jar.load()
-        opener = build_pinned_opener(jar)
-    else:
-        opener = _COOKIELESS_OPENER
-    request = urllib.request.Request(url, headers=dict(headers or {}))
-    request._bvd_pinned_addrs = addrs
+
+    req_headers = dict(headers or {})
     cancel_state: _FetchCancelState | None = None
     if cancel_event is not None:
         cancel_state = _FetchCancelState(cancel_event)
         cancel_state.check()
-        request._bvd_cancel_state = cancel_state
         watcher = threading.Thread(target=_watch_cancel, args=(cancel_state,), name="hls-cancel-watch", daemon=True)
         watcher.start()
+
+    current_url = url
+    hops = 0
+
     try:
-        with opener.open(request, timeout=timeout) as response:
+        while True:
             if cancel_state is not None:
                 cancel_state.check()
-            chunks: list[bytes] = []
-            remaining = _MAX_BYTES
-            while remaining > 0:
+
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname
+            assert host is not None
+            port = parsed.port or (443 if scheme == "https" else 80)
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+
+            lower_names = {k.lower() for k in req_headers}
+            skip_host = "host" in lower_names
+            skip_accept_encoding = "accept-encoding" in lower_names
+            has_connection = "connection" in lower_names
+            client_close = _header_requests_close(req_headers)
+
+            hop_headers: list[tuple[str, str]] = list(req_headers.items())
+            if not has_connection:
+                hop_headers.append(("Connection", "keep-alive"))
+
+            cookie_req = None
+            if jar is not None:
+                cookie_req = urllib.request.Request(current_url, headers=dict(req_headers))
+                jar.add_cookie_header(cookie_req)
+                if "cookie" not in lower_names:
+                    cookie_hdr = cookie_req.get_header("Cookie")
+                    if cookie_hdr:
+                        hop_headers.append(("Cookie", cookie_hdr))
+
+            ssl_context = _get_default_https_context() if scheme == "https" else None
+            conn = _HLS_POOL.acquire(scheme, host, port, ssl_context, addrs)
+            reused = conn is not None
+
+            try:
+                while True:
+                    if cancel_state is not None:
+                        cancel_state.check()
+                    if conn is None:
+                        if scheme == "https":
+                            conn = _PinnedHTTPSConnection(
+                                host,
+                                port,
+                                timeout=timeout,
+                                context=ssl_context,
+                                pinned_addrs=addrs,
+                                cancel_state=cancel_state,
+                            )
+                        else:
+                            conn = _PinnedHTTPConnection(
+                                host,
+                                port,
+                                timeout=timeout,
+                                pinned_addrs=addrs,
+                                cancel_state=cancel_state,
+                            )
+                        conn.connect()
+                    else:
+                        conn._cancel_state = cancel_state
+                        if cancel_state is not None and conn.sock is not None:
+                            cancel_state.register_socket(conn.sock)
+                    try:
+                        conn.timeout = timeout
+                        if conn.sock is not None:
+                            conn.sock.settimeout(timeout)
+                        conn.putrequest(
+                            "GET",
+                            target,
+                            skip_host=skip_host,
+                            skip_accept_encoding=skip_accept_encoding,
+                        )
+                        for name, value in hop_headers:
+                            conn.putheader(name, value)
+                        conn.endheaders()
+                        resp = conn.getresponse()
+                        break
+                    except (OSError, http.client.HTTPException) as e:
+                        if cancel_state is not None and cancel_state.is_cancelled():
+                            raise FetchCancelled("HLS fetch cancelled") from e
+                        conn._cancel_state = None
+                        if cancel_state is not None and conn.sock is not None:
+                            cancel_state.detach_socket(conn.sock)
+                        _close_connection(conn)
+                        conn = None
+                        if reused:
+                            reused = False
+                            continue
+                        raise
+
                 if cancel_state is not None:
                     cancel_state.check()
-                chunk = response.read(min(_READ_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            if cancel_state is not None:
-                cancel_state.check()
-            final_url = response.geturl() or url
-            return b"".join(chunks).decode("utf-8", "replace"), final_url
+
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.getheader("Location")
+                    if not location:
+                        raise urllib.error.HTTPError(
+                            current_url, resp.status, resp.reason, resp.headers, None
+                        )
+                    if hops >= _MAX_REDIRECTS:
+                        raise ValueError(f"too many redirects (limit {_MAX_REDIRECTS})")
+                    if jar is not None and cookie_req is not None:
+                        jar.extract_cookies(resp, cookie_req)
+                    quoted = urllib.parse.quote(location.strip(), encoding="iso-8859-1", safe=string.punctuation)
+                    next_url = urllib.parse.urljoin(current_url, quoted)
+                    next_addrs = validate_public_url(next_url)
+
+                    # Drain small redirect bodies so clean keep-alive sockets can return to the pool.
+                    if (
+                        not client_close
+                        and not resp.will_close
+                        and "close" not in _connection_header_tokens(resp.headers)
+                        and (cancel_state is None or not cancel_state.is_cancelled())
+                    ):
+                        try:
+                            drained = resp.read(_READ_CHUNK_BYTES + 1)
+                            if len(drained) <= _READ_CHUNK_BYTES and _can_reuse_connection(conn, resp):
+                                _release_hls_connection(scheme, host, port, ssl_context, conn, cancel_state)
+                                conn = None
+                        except (OSError, http.client.HTTPException):
+                            pass
+
+                    req_headers = {k: v for k, v in req_headers.items() if k.lower() != "host"}
+                    current_url = next_url
+                    addrs = next_addrs
+                    hops += 1
+                    continue
+
+                if not (200 <= resp.status < 300):
+                    raise urllib.error.HTTPError(
+                        current_url, resp.status, resp.reason, resp.headers, None
+                    )
+
+                chunks: list[bytes] = []
+                remaining = _MAX_BYTES
+                while remaining > 0:
+                    if cancel_state is not None:
+                        cancel_state.check()
+                    chunk = resp.read(min(_READ_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                if cancel_state is not None:
+                    cancel_state.check()
+
+                if not client_close and _can_reuse_connection(conn, resp):
+                    _release_hls_connection(scheme, host, port, ssl_context, conn, cancel_state)
+                    conn = None
+
+                return b"".join(chunks).decode("utf-8", "replace"), current_url
+            finally:
+                if conn is not None:
+                    conn._cancel_state = None
+                    if cancel_state is not None and conn.sock is not None:
+                        cancel_state.detach_socket(conn.sock)
+                    _close_connection(conn)
     except FetchCancelled:
         raise
     except Exception as e:

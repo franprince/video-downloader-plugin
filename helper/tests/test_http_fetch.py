@@ -11,6 +11,7 @@ from unittest import mock
 import bvd.http_fetch as http_fetch_mod
 from bvd.http_fetch import (
     FetchCancelled,
+    PinnedConnectionPool,
     _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
     _PinnedHTTPSHandler,
@@ -382,6 +383,48 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
         self.assertEqual(create_ctx.call_count, 1)
         self.assertEqual(len(created), 1)
         self.assertTrue(all(ctx is created[0] for ctx in results))
+
+
+class PinnedConnectionPoolTest(unittest.TestCase):
+    def test_enforces_per_host_total_ttl_and_allowed_addrs_validation(self):
+        pool = PinnedConnectionPool(max_per_host=2, max_total=3, idle_timeout=10.0)
+
+        def make_fake_conn(addr="93.184.216.34"):
+            conn = mock.Mock()
+            conn.sock = mock.Mock()
+            conn.connected_addr = addr
+            return conn
+
+        c1, c2, c3, c4 = (make_fake_conn() for _ in range(4))
+        with mock.patch("bvd.http_fetch._is_idle_socket_alive", return_value=True):
+            # Per-host cap of 2 evicts c1 when c3 is released.
+            pool.release("https", "A.EXAMPLE", 443, None, c1)
+            pool.release("https", "a.example", 443, None, c2)
+            pool.release("https", "a.example", 443, None, c3)
+            c1.close.assert_called_once()
+            c2.close.assert_not_called()
+
+            # Total cap of 3: adding b.example (c4) fits; adding c.example evicts LRU host (a.example's c2).
+            pool.release("https", "b.example", 443, None, c4)
+            c5 = make_fake_conn()
+            pool.release("https", "c.example", 443, None, c5)
+            c2.close.assert_called_once()
+
+            # Disallowed pinned IP discards pooled socket instead of returning it.
+            self.assertIsNone(pool.acquire("https", "b.example", 443, None, ("93.184.216.35",)))
+            c4.close.assert_called_once()
+
+            # Matching pinned IP acquires c3.
+            self.assertIs(pool.acquire("https", "a.example", 443, None, ("93.184.216.34",)), c3)
+            pool.release("https", "a.example", 443, None, c3)
+
+            # Expired entries are purged on acquire.
+            with mock.patch("bvd.http_fetch.time.monotonic", return_value=1e12):
+                self.assertIsNone(pool.acquire("https", "c.example", 443, None, ("93.184.216.34",)))
+            c5.close.assert_called_once()
+
+            pool.close_all()
+            c3.close.assert_called_once()
 
 
 if __name__ == "__main__":
