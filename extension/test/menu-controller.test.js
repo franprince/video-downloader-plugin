@@ -299,3 +299,65 @@ test("sync restores DOM state when menu.hidden or aria-expanded drifted from ope
   assert.equal(menu.hidden, false);
   assert.equal(caret.getAttribute("aria-expanded"), "true");
 });
+
+test("open scrolls the revealed menu into view with block nearest and respects reduced motion", () => {
+  const scrollCalls = [];
+  let reducedMotion = false;
+  const doc = createFakeDoc();
+  doc.defaultView = {
+    matchMedia(query) {
+      assert.equal(query, "(prefers-reduced-motion: reduce)");
+      return { matches: reducedMotion };
+    },
+  };
+
+  const controller = createMenuController({ doc });
+  const { menu } = setupMenu(controller, doc, "video-1");
+  menu.scrollIntoView = (opts) => {
+    scrollCalls.push({ hiddenAtCall: menu.hidden, opts });
+  };
+
+  // Opening reveals the menu before scrolling smoothly with block: "nearest".
+  controller.open("video-1");
+  assert.equal(scrollCalls.length, 1);
+  assert.equal(scrollCalls[0].hiddenAtCall, false);
+  assert.deepEqual(scrollCalls[0].opts, {
+    block: "nearest",
+    inline: "nearest",
+    behavior: "smooth",
+  });
+
+  // sync and close must not trigger scrollIntoView.
+  controller.sync("video-1");
+  controller.close();
+  assert.equal(scrollCalls.length, 1);
+
+  // Reduced motion switches scroll behavior to "auto".
+  reducedMotion = true;
+  controller.open("video-1");
+  assert.equal(scrollCalls.length, 2);
+  assert.equal(scrollCalls[1].hiddenAtCall, false);
+  assert.deepEqual(scrollCalls[1].opts, {
+    block: "nearest",
+    inline: "nearest",
+    behavior: "auto",
+  });
+});
+
+test("open falls back safely when scrollIntoView or matchMedia is unavailable", () => {
+  const docWithoutView = createFakeDoc();
+  const controller1 = createMenuController({ doc: docWithoutView });
+  const scrollCalls = [];
+  const first = setupMenu(controller1, docWithoutView, "video-1");
+  first.menu.scrollIntoView = (opts) => scrollCalls.push(opts);
+
+  controller1.open("video-1");
+  assert.deepEqual(scrollCalls, [{ block: "nearest", inline: "nearest", behavior: "smooth" }]);
+
+  // Menu without scrollIntoView and controller without doc must not throw.
+  const controller2 = createMenuController({ doc: null });
+  const second = setupMenu(controller2, docWithoutView, "video-2");
+  assert.doesNotThrow(() => controller2.open("video-2"));
+  assert.equal(second.menu.hidden, false);
+});
+
