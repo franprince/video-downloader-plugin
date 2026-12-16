@@ -40,8 +40,8 @@ function makeHarness({ checkSiteImpl, probeImpl, tabUrl = SITE_A, tabTitle = "Pa
       thumbnails.push([tabId, key]);
       tabs.setItemMeta(tabId, key, { thumbnail: "https://cdn.example.com/thumb.jpg" });
     },
-    collectCookies: async (urls) => {
-      cookieCalls.push(urls);
+    collectCookies: async (req) => {
+      cookieCalls.push(req);
       return [];
     },
     helper,
@@ -77,10 +77,22 @@ test("visible streams on a non-site tab run addThumbnail and probe immediately",
   await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
 
   assert.deepEqual(thumbnails, [[1, STREAM_1]]);
-  assert.equal(cookieCalls.length, 1);
+  assert.deepEqual(cookieCalls, [{ targetUrl: STREAM_1, pageUrl: OTHER_PAGE, tabId: 1 }]);
   assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+  assert.equal(probeCalls[0].pageUrl, OTHER_PAGE);
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
   assert.equal(tabs.get(1, STREAM_1).deferred, false);
+});
+
+test("onStreamFound ignores local or private stream URLs", async () => {
+  const { tabs, controller, thumbnails, cookieCalls, probeCalls } = makeHarness({ tabUrl: OTHER_PAGE });
+
+  await controller.onStreamFound(1, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
+
+  assert.equal(tabs.allItems().length, 0);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(cookieCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
 });
 
 test("reprobeAll skips hidden streams on site-matched tabs and reprobes only visible non-ready items", async () => {

@@ -8,8 +8,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bvd.framing import read_message, write_message
+from bvd.host import Host
 
 HELPER = Path(__file__).resolve().parent.parent
 HOST = HELPER / "bvd_host.py"
@@ -91,7 +93,7 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
-            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://x/1",
+            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://93.184.216.34/1",
                                        "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
                                        "title": "Clip", "height": None})
             while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":
@@ -120,6 +122,56 @@ class HostTest(unittest.TestCase):
                        {"id": 3, "type": "nope"}])
         self.assertEqual(self.leftover, b"")
         self.assertEqual(self.exit_code, 0)
+
+    def test_reveal_not_starved_by_slow_probes(self):
+        probe_json = json.dumps({
+            "title": "Clip",
+            "extractor_key": "Youtube",
+            "formats": [{"format_id": "22", "height": 720, "vcodec": "avc1", "protocol": "https",
+                         "url": "https://c/720.mp4"}],
+        })
+        slow_ytdlp = [sys.executable, "-c", f"import time; time.sleep(0.4); print({probe_json!r})"]
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        revealed: list[Path] = []
+        with mock.patch("bvd.host.reveal", side_effect=revealed.append):
+            host = Host(c2h_in, h2c_out, ytdlp_cmd=slow_ytdlp, downloads_dir=self.dl, work_dir=work_dir)
+            thread = threading.Thread(target=host.run, daemon=True)
+            thread.start()
+            try:
+                for i in range(1, 7):
+                    write_message(c2h_out, {"id": i, "type": "probe", "url": f"https://example.com/{i}",
+                                            "kind": "site", "headers": {}, "cookies": []})
+                reveal_path = self.dl / "Clip.mp4"
+                reveal_sent = time.monotonic()
+                write_message(c2h_out, {"id": 7, "type": "reveal", "path": str(reveal_path)})
+
+                replies: dict[int, dict] = {}
+                reveal_elapsed = None
+                while len(replies) < 7:
+                    frame = read_message(h2c_in)
+                    self.assertIsNotNone(frame)
+                    replies[frame["id"]] = frame
+                    if frame["id"] == 7:
+                        reveal_elapsed = time.monotonic() - reveal_sent
+
+                self.assertEqual(replies[7], {"id": 7, "ok": True})
+                self.assertEqual(revealed, [reveal_path])
+                self.assertLess(reveal_elapsed, 0.2, f"reveal stalled for {reveal_elapsed:.3f}s behind slow probes")
+                for i in range(1, 7):
+                    self.assertTrue(replies[i]["ok"], f"probe {i} failed: {replies[i]}")
+            finally:
+                c2h_out.close()
+                thread.join(timeout=10)
+                c2h_in.close()
+                h2c_in.close()
+                h2c_out.close()
 
 
 if __name__ == "__main__":

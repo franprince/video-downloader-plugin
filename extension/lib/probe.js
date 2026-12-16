@@ -1,9 +1,12 @@
 // Coordinates stream probing and defers thumbnail/probe work for streams hidden
 // behind a site match until they become visible.
 
+import { isLocalOrPrivateUrl } from "./request.js";
+
 export function requestFields(item) {
   return {
     url: item.url,
+    pageUrl: item.pageUrl,
     kind: item.source,
     streamKind: item.source === "stream" ? item.kind : null,
     extractor: item.extractor,
@@ -30,7 +33,7 @@ export function createProbeController({ tabs, getTab, addThumbnail, collectCooki
 
   async function probe(tabId, item) {
     try {
-      const cookies = await collectCookies([item.pageUrl, item.url]);
+      const cookies = await collectCookies({ targetUrl: item.url, pageUrl: item.pageUrl, tabId });
       const reply = await helper.request("probe", {
         ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null,
       });
@@ -42,6 +45,7 @@ export function createProbeController({ tabs, getTab, addThumbnail, collectCooki
   }
 
   async function onStreamFound(tabId, media, headers) {
+    if (isLocalOrPrivateUrl(media.url)) return;
     const tab = await getTab(tabId).catch(() => null);
     if (!tab) return;
     const item = tabs.addStream(tabId, {
