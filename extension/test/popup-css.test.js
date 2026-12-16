@@ -64,6 +64,12 @@ test(".actions .reveal right-aligns Show in folder", () => {
   assert.match(block, /\bmargin-left\s*:\s*auto\b/i);
 });
 
+test(".error spans full row width by default without a .actions.has-error-details override", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.error\s*\{/);
+  assert.match(block, /\bflex\s*:\s*1\s+1\s+100%\s*(?:;|$)/i);
+  assert.doesNotMatch(css, /\.actions\.has-error-details\b/);
+});
+
 test(".error.expanded removes the two-line clamp inline", () => {
   const block = extractBlock(css, /\.error\.expanded\s*\{/);
   assert.match(block, /\bdisplay\s*:\s*block\b/i);
