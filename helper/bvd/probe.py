@@ -18,6 +18,7 @@ from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary
 from .netguard import is_public_ip, validate_public_url
+from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 from .psl_data import PSL_RULES
 
 log = logging.getLogger(__name__)
@@ -276,7 +277,8 @@ def _parse_probe_stdout(stdout: str) -> dict | None:
     return playlist_info if playlist_info is not None else video_info
 
 
-def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | None = None) -> tuple[dict | None, str]:
+def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | None = None,
+                *, proxy_url: str | None = None) -> tuple[dict | None, str]:
     """Run a probe command. Returns (info, "") on success, (None, output) on failure."""
     if cancel_event and cancel_event.is_set():
         raise _Cancelled
@@ -289,6 +291,7 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
         encoding="utf-8",
         errors="replace",
         start_new_session=True,
+        env=proxy_env(proxy_url) if proxy_url else None,
     )
     deadline = time.monotonic() + timeout
     try:
@@ -327,7 +330,7 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
 
 
 def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",), timeout: float = 30,
-              cancel_event: threading.Event | None = None) -> dict:
+              cancel_event: threading.Event | None = None, *, proxy_url: str | None = None) -> dict:
     if cancel_event and cancel_event.is_set():
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     try:
@@ -337,16 +340,23 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         return {"ok": False, "error": str(e), "drm": False}
     work_dir.mkdir(parents=True, exist_ok=True)
     cookie_path = write_cookie_file(req["cookies"], work_dir) if req.get("cookies") else None
+    ephemeral_proxy = SSRFGuardProxy() if proxy_url is None else None
+    active_proxy_url = proxy_url if proxy_url is not None else ephemeral_proxy.url
     try:
         youtube = (req.get("extractor") or "").startswith("Youtube")
         # yt-dlp warns that account cookies can get a YouTube account flagged, so
         # YouTube goes without them unless the video needs a login.
         use_cookies = cookie_path is not None and not youtube
-        info, output = _ytdlp_json(build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd),
-                                   timeout, cancel_event)
+        info, output = _ytdlp_json(
+            build_probe_cmd(req, cookie_path if use_cookies else None, ytdlp_cmd, proxy_url=active_proxy_url),
+            timeout, cancel_event, proxy_url=active_proxy_url,
+        )
         if info is None and youtube and cookie_path and needs_login(output):
             use_cookies = True
-            info, output = _ytdlp_json(build_probe_cmd(req, cookie_path, ytdlp_cmd), timeout, cancel_event)
+            info, output = _ytdlp_json(
+                build_probe_cmd(req, cookie_path, ytdlp_cmd, proxy_url=active_proxy_url),
+                timeout, cancel_event, proxy_url=active_proxy_url,
+            )
         used = req
         used_addrs = req_addrs
         player_url = vimeo_player_url(req["url"]) if info is None else None
@@ -361,12 +371,15 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
             # but public videos still work through the embed player.
             player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
-            player_info, _ = _ytdlp_json(build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd),
-                                         timeout, cancel_event)
+            player_info, _ = _ytdlp_json(
+                build_probe_cmd(player_req, cookie_path if use_cookies else None, ytdlp_cmd, proxy_url=active_proxy_url),
+                timeout, cancel_event, proxy_url=active_proxy_url,
+            )
             if player_info is not None:
                 info, used, used_addrs = player_info, player_req, player_addrs
         if info is None:
-            return {"ok": False, "error": short_error(output), "drm": is_drm_error(output)}
+            safe_error = short_error(redact_proxy_credentials(output, active_proxy_url))
+            return {"ok": False, "error": safe_error, "drm": is_drm_error(output)}
 
         summary = parse_probe(info, req.get("kind", "site"), req.get("title"))
         summary["useCookies"] = use_cookies
@@ -389,6 +402,8 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
     except _Timeout:
         return {"ok": False, "error": "Timed out while checking this video", "drm": False}
     finally:
+        if ephemeral_proxy is not None:
+            ephemeral_proxy.close()
         if cookie_path:
             cookie_path.unlink(missing_ok=True)
 

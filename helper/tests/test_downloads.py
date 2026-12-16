@@ -283,6 +283,33 @@ class DownloadManagerTest(unittest.TestCase):
         finally:
             manager.cancel_all()
 
+    def test_download_passes_proxy_flag_and_env(self):
+        proxy = "http://bvd:dlsecret@127.0.0.1:45555"
+        manager = DownloadManager(self.events.put, self.dl, self.work, FAKE, proxy_url=proxy)
+        seen_env = {}
+        real_popen = __import__("subprocess").Popen
+
+        def spy_popen(cmd, *args, **kwargs):
+            seen_env.update(kwargs.get("env") or {})
+            return real_popen(cmd, *args, **kwargs)
+
+        try:
+            os.environ["FAKE_YTDLP_MODE"] = "dl-ok"
+            with mock.patch("bvd.downloads.subprocess.Popen", side_effect=spy_popen):
+                manager.start({"downloadId": "d-proxy", "url": "https://vimeo.com/1", "kind": "site",
+                               "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                               "cookies": [], "useCookies": False, "title": "Proxied", "height": None})
+                wait_for(self.events, "done")
+        finally:
+            manager.cancel_all()
+
+        call = self.calls()[0]
+        self.assertIn("--proxy", call)
+        self.assertEqual(call[call.index("--proxy") + 1], proxy)
+        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
+        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertEqual(seen_env.get("NO_PROXY"), "")
+
     def test_rejects_invalid_download_ids_without_touching_external_dirs(self):
         canary_rel = Path(self._tmp.name) / "canary"
         canary_rel.mkdir()
