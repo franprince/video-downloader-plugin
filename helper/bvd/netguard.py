@@ -18,6 +18,7 @@ def is_public_ip(addr: str) -> bool:
         and not ip.is_link_local
         and not ip.is_unspecified
         and not ip.is_reserved
+        and not getattr(ip, "is_site_local", False)
     )
 
 

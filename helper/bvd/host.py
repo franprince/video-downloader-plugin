@@ -20,6 +20,7 @@ from . import matching
 from .probe import run_probe
 from .proxy import SSRFGuardProxy
 from .reveal import reveal
+from .thumbnail import fetch_thumbnail
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ PROTOCOL_VERSION = 1
 PROBE_WORKERS = 4
 MAX_PENDING_PROBES = 8
 REVEAL_WORKERS = 2
+THUMBNAIL_WORKERS = 4
 
 
 class _ProbeJob:
@@ -51,6 +53,7 @@ class Host:
         self._hello_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hello")
         self._match_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="match")
         self._reveal_pool = ThreadPoolExecutor(max_workers=REVEAL_WORKERS, thread_name_prefix="reveal")
+        self._thumbnail_pool = ThreadPoolExecutor(max_workers=THUMBNAIL_WORKERS, thread_name_prefix="thumb")
         self._max_pending_probes = max_pending_probes
         self._probe_cond = threading.Condition()
         self._probe_queue: deque[_ProbeJob] = deque()
@@ -91,6 +94,7 @@ class Host:
             self._manager.cancel_all()
             self._shutdown_probes()
             self._proxy.close()
+            self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             self._match_pool.shutdown(wait=True, cancel_futures=True)
             self._hello_pool.shutdown(wait=True, cancel_futures=True)
@@ -120,6 +124,8 @@ class Host:
             self._submit_probe(msg)
         elif kind == "reveal":
             self._reveal_pool.submit(self._reply, msg, self._reveal)
+        elif kind == "fetch_thumbnail":
+            self._thumbnail_pool.submit(self._reply, msg, self._fetch_thumbnail)
         else:
             self._send({"id": msg.get("id"), "ok": False, "error": f"unknown request type: {kind}"})
 
@@ -259,6 +265,9 @@ class Host:
             raise ValueError("path is not a regular file")
         reveal(resolved)
         return {}
+
+    def _fetch_thumbnail(self, msg: dict) -> dict:
+        return {"dataUrl": fetch_thumbnail(msg.get("url"))}
 
 
 def main() -> int:

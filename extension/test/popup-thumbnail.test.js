@@ -3,9 +3,13 @@ import assert from "node:assert/strict";
 import { mountPopup } from "./helpers/popup-dom.js";
 
 const env = await mountPopup();
-const { safeThumbnailUrl } = env.module;
+const { safeThumbnailDataUrl, safeThumbnailUrl } = env.module;
 
-test("safeThumbnailUrl allows only http and https URLs", () => {
+const SAMPLE_PNG_1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const SAMPLE_PNG_2 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+const SAMPLE_PNG_3 = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+
+test("safeThumbnailUrl allows only public http and https URLs", () => {
   assert.equal(safeThumbnailUrl("https://i.ytimg.com/vi/x/maxres.jpg"), "https://i.ytimg.com/vi/x/maxres.jpg");
   assert.equal(safeThumbnailUrl("http://cdn.example.com/thumb.png"), "http://cdn.example.com/thumb.png");
 
@@ -26,7 +30,23 @@ test("safeThumbnailUrl allows only http and https URLs", () => {
   }
 });
 
-test("popup render omits <img> for unsafe thumbnails and renders <img> for http/https thumbnails", () => {
+test("safeThumbnailDataUrl allows only raster base64 image data URIs", () => {
+  assert.equal(safeThumbnailDataUrl(SAMPLE_PNG_1), SAMPLE_PNG_1);
+  assert.equal(safeThumbnailDataUrl(SAMPLE_PNG_2), SAMPLE_PNG_2);
+  assert.equal(safeThumbnailDataUrl(SAMPLE_PNG_3), SAMPLE_PNG_3);
+  for (const bad of [
+    "https://cdn.example.com/safe.jpg",
+    "http://cdn.example.com/dl.jpg",
+    "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+    "javascript:void(0)",
+    null,
+  ]) {
+    assert.equal(safeThumbnailDataUrl(bad), null, `should reject ${String(bad)}`);
+  }
+});
+
+test("popup never assigns http/https URLs to <img> and fetches safe thumbnails through native helper", () => {
+  const sentBefore = env.sent.length;
   env.emitState({
     items: [
       {
@@ -88,18 +108,58 @@ test("popup render omits <img> for unsafe thumbnails and renders <img> for http/
     ],
   });
 
+  // No direct <img src="http(s):..."> is ever created.
+  assert.equal(env.list.querySelectorAll("img").length, 0);
+
+  // Only safe remote URLs are requested from the helper via background.
+  const thumbReqs = env.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail");
+  assert.deepEqual(
+    thumbReqs.map((m) => m.url).sort(),
+    ["http://cdn.example.com/dl.jpg", "https://cdn.example.com/safe.jpg"],
+  );
+
+  // When helper replies with validated data URIs, <img> elements are patched in-place.
+  env.emitMessage({ type: "thumbnail", url: "https://cdn.example.com/safe.jpg", dataUrl: SAMPLE_PNG_1 });
+  env.emitMessage({ type: "thumbnail", url: "http://cdn.example.com/dl.jpg", dataUrl: SAMPLE_PNG_2 });
+
   const imgs = env.list.querySelectorAll("img");
   const srcs = Array.from(imgs, (img) => img.getAttribute("src"));
-  assert.deepEqual(srcs.sort(), [
-    "http://cdn.example.com/dl.jpg",
-    "https://cdn.example.com/safe.jpg",
-  ]);
+  assert.deepEqual(srcs.sort(), [SAMPLE_PNG_2, SAMPLE_PNG_1].sort());
   for (const img of imgs) {
     assert.equal(img.getAttribute("referrerpolicy"), "no-referrer");
+    assert.ok(img.getAttribute("src").startsWith("data:image/"));
   }
 });
 
-test("safeThumbnailUrl rejects localhost, loopback, link-local, and private network URLs", () => {
+test("popup omits remote thumbnails without direct fetches when helper is unavailable", async () => {
+  const offlineEnv = await mountPopup();
+  const sentBefore = offlineEnv.sent.length;
+  offlineEnv.emitState({
+    helper: { status: "missing", message: "Helper not installed", fix: "./install.sh" },
+    items: [
+      {
+        key: "offline-item",
+        url: "https://example.com/offline",
+        source: "site",
+        kind: null,
+        extractor: "Youtube",
+        status: "ready",
+        title: "Offline Item",
+        thumbnail: "https://cdn.example.com/offline-thumb.jpg",
+        error: null,
+        drm: false,
+        info: { duration: 60, live: false, drm: false, heights: [1080] },
+      },
+    ],
+    downloads: [],
+  });
+
+  assert.equal(offlineEnv.list.querySelectorAll("img").length, 0);
+  const thumbReqs = offlineEnv.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail");
+  assert.deepEqual(thumbReqs, []);
+});
+
+test("safeThumbnailUrl rejects localhost, loopback, link-local, IPv4-compatible IPv6, and private network URLs", () => {
   for (const blocked of [
     "http://127.0.0.1:8080/thumb-canary.png",
     "http://localhost:8080/thumb-canary.png",
@@ -109,6 +169,7 @@ test("safeThumbnailUrl rejects localhost, loopback, link-local, and private netw
     "http://10.0.0.1/thumb-canary.png",
     "http://172.16.0.1/thumb-canary.png",
     "http://[::1]:8080/thumb-canary.png",
+    "http://[::7f00:1]/canary.png",
     "http://[fe80::1]/thumb-canary.png",
     "http://[::ffff:127.0.0.1]/thumb-canary.png",
   ]) {
@@ -116,7 +177,8 @@ test("safeThumbnailUrl rejects localhost, loopback, link-local, and private netw
   }
 });
 
-test("popup render omits <img> for local and private-network thumbnails on items and downloads", () => {
+test("popup render omits <img> and sends zero fetch_thumbnail requests for local and private-network thumbnails", () => {
+  const sentBefore = env.sent.length;
   const privateUrls = [
     "http://127.0.0.1:8080/thumb-canary.png",
     "http://localhost:8080/thumb-canary.png",
@@ -124,6 +186,7 @@ test("popup render omits <img> for local and private-network thumbnails on items
     "http://192.168.1.1/thumb-canary.png",
     "http://10.0.0.1/thumb-canary.png",
     "http://[::1]:8080/thumb-canary.png",
+    "http://[::7f00:1]/canary.png",
   ];
   env.emitState({
     items: privateUrls.map((thumbnail, i) => ({
@@ -156,9 +219,12 @@ test("popup render omits <img> for local and private-network thumbnails on items
   });
 
   assert.equal(env.list.querySelectorAll("img").length, 0);
+  const thumbReqs = env.sent.slice(sentBefore).filter((m) => m.type === "fetch_thumbnail");
+  assert.deepEqual(thumbReqs, []);
 });
 
-test("failed thumbnail removes img, preserves duration, skips re-creating on re-render, and keeps valid thumbnails", () => {
+test("failed thumbnail removes img, preserves duration, skips re-creating on re-render, and keeps valid thumbnails", async () => {
+  const localEnv = await mountPopup();
   const brokenItemThumb = "https://cdn.example.com/expired-item.jpg";
   const brokenDownloadThumb = "https://cdn.example.com/expired-dl.jpg";
   const validThumb = "https://cdn.example.com/valid-thumb.jpg";
@@ -211,9 +277,12 @@ test("failed thumbnail removes img, preserves duration, skips re-creating on re-
     ],
   });
 
-  env.emitState(makeState());
+  localEnv.emitState(makeState());
+  localEnv.emitMessage({ type: "thumbnail", url: brokenItemThumb, dataUrl: SAMPLE_PNG_1 });
+  localEnv.emitMessage({ type: "thumbnail", url: brokenDownloadThumb, dataUrl: SAMPLE_PNG_2 });
+  localEnv.emitMessage({ type: "thumbnail", url: validThumb, dataUrl: SAMPLE_PNG_3 });
 
-  const initialImgs = Array.from(env.list.querySelectorAll("img"));
+  const initialImgs = Array.from(localEnv.list.querySelectorAll("img"));
   assert.equal(initialImgs.length, 3);
   for (const img of initialImgs) {
     assert.equal(img.srcSetAfterErrorListener, true, "error listener must be registered before setting src");
@@ -222,8 +291,8 @@ test("failed thumbnail removes img, preserves duration, skips re-creating on re-
     assert.equal(img.listeners.get("error")?.[0]?.once, true, "error listener should use { once: true }");
   }
 
-  const brokenItemImg = initialImgs.find((img) => img.getAttribute("src") === brokenItemThumb);
-  const brokenDlImg = initialImgs.find((img) => img.getAttribute("src") === brokenDownloadThumb);
+  const brokenItemImg = initialImgs.find((img) => img.getAttribute("src") === SAMPLE_PNG_1);
+  const brokenDlImg = initialImgs.find((img) => img.getAttribute("src") === SAMPLE_PNG_2);
   const brokenItemThumbBox = brokenItemImg.parentNode;
   const brokenDlThumbBox = brokenDlImg.parentNode;
 
@@ -235,27 +304,28 @@ test("failed thumbnail removes img, preserves duration, skips re-creating on re-
   assert.equal(brokenDlThumbBox.querySelector("img"), null);
   assert.equal(brokenDlThumbBox.querySelector(".duration")?.textContent, "5:05");
   assert.deepEqual(
-    Array.from(env.list.querySelectorAll("img"), (img) => img.getAttribute("src")),
-    [validThumb],
+    Array.from(localEnv.list.querySelectorAll("img"), (img) => img.getAttribute("src")),
+    [SAMPLE_PNG_3],
   );
 
   // Subsequent state re-render that rebuilds both cards must not re-create failed <img> elements.
-  env.emitState(makeState({ itemTitle: "Item With Broken Thumb (Updated)", dlTitle: "Finished Download (Updated)" }));
+  localEnv.emitState(makeState({ itemTitle: "Item With Broken Thumb (Updated)", dlTitle: "Finished Download (Updated)" }));
   assert.deepEqual(
-    Array.from(env.list.querySelectorAll("img"), (img) => img.getAttribute("src")),
-    [validThumb],
+    Array.from(localEnv.list.querySelectorAll("img"), (img) => img.getAttribute("src")),
+    [SAMPLE_PNG_3],
   );
-  const thumbs = Array.from(env.list.querySelectorAll(".thumb"));
+  const thumbs = Array.from(localEnv.list.querySelectorAll(".thumb"));
   assert.equal(thumbs.length, 3);
   assert.deepEqual(
     thumbs.map((t) => t.querySelector(".duration")?.textContent),
     ["2:05", "1:30", "5:05"],
   );
 
-  // If a card later receives a different valid thumbnail URL, it renders a new <img>.
-  env.emitState(makeState({ itemTitle: "Item With Fresh Thumb", itemThumb: replacementThumb }));
+  // If a card later receives a different valid thumbnail URL, it fetches and renders a new <img>.
+  localEnv.emitState(makeState({ itemTitle: "Item With Fresh Thumb", itemThumb: replacementThumb }));
+  localEnv.emitMessage({ type: "thumbnail", url: replacementThumb, dataUrl: SAMPLE_PNG_1 });
   assert.deepEqual(
-    Array.from(env.list.querySelectorAll("img"), (img) => img.getAttribute("src")).sort(),
-    [replacementThumb, validThumb],
+    Array.from(localEnv.list.querySelectorAll("img"), (img) => img.getAttribute("src")).sort(),
+    [SAMPLE_PNG_1, SAMPLE_PNG_3].sort(),
   );
 });

@@ -1,6 +1,15 @@
 // Projects internal TabStore and DownloadStore records to the fields read by the
 // popup and filters state broadcasts to subscribed popup ports.
 
+import { isLocalOrPrivateUrl, parseHttpUrl } from "./request.js";
+
+const SAFE_THUMBNAIL_DATA_URL = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+
+export function safeThumbnailDataUrl(value) {
+  if (typeof value !== "string" || !SAFE_THUMBNAIL_DATA_URL.test(value)) return null;
+  return value;
+}
+
 export function projectItem(item) {
   return {
     key: item.key,
@@ -152,5 +161,59 @@ export function handleCancelRequest({ downloads, helper, popups, port, msg, warn
     } catch {
       popups.delete(port);
     }
+  });
+}
+
+export function handleFetchThumbnailRequest({
+  helper,
+  popups,
+  port,
+  msg,
+  cache = null,
+  maxCacheSize = 64,
+}) {
+  const rawUrl = typeof msg?.url === "string" ? msg.url : null;
+  const sendReply = (url, dataUrl) => {
+    if (!popups.has(port)) return;
+    try {
+      port.postMessage({ type: "thumbnail", url, dataUrl });
+    } catch {
+      popups.delete(port);
+    }
+  };
+
+  const parsed = rawUrl ? parseHttpUrl(rawUrl) : null;
+  if (!parsed || isLocalOrPrivateUrl(parsed)) {
+    sendReply(rawUrl, null);
+    return Promise.resolve(null);
+  }
+  const url = parsed.href;
+
+  if (helper.status?.status !== "ok") {
+    sendReply(url, null);
+    return Promise.resolve(null);
+  }
+
+  let promise = cache?.get(url);
+  if (!promise) {
+    promise = Promise.resolve()
+      .then(() => helper.request("fetch_thumbnail", { url }))
+      .then((res) => safeThumbnailDataUrl(res?.dataUrl))
+      .catch(() => {
+        if (cache?.get(url) === promise) cache.delete(url);
+        return null;
+      });
+    if (cache) {
+      cache.set(url, promise);
+      while (cache.size > maxCacheSize) {
+        const oldest = cache.keys().next().value;
+        cache.delete(oldest);
+      }
+    }
+  }
+
+  return promise.then((dataUrl) => {
+    sendReply(url, dataUrl);
+    return dataUrl;
   });
 }
