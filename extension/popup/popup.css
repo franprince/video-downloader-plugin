@@ -120,6 +120,7 @@ main {
   gap: 10px;
   padding: 8px;
   background: var(--card);
+  border: 1px solid transparent;
   border-radius: var(--radius);
 }
 .card:hover { background: var(--card-hover); }
@@ -138,6 +139,7 @@ main {
   right: 4px;
   bottom: 4px;
   padding: 0 4px;
+  border: 1px solid transparent;
   border-radius: 3px;
   background: rgb(0 0 0 / 0.75);
   font-size: 0.6875rem;
@@ -159,6 +161,7 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
   display: inline-block;
   margin-right: 5px;
   padding: 0 5px;
+  border: 1px solid transparent;
   border-radius: 4px;
   background: var(--tag);
   font-size: 0.625rem;
@@ -230,7 +233,7 @@ button {
   font: inherit;
   font-weight: 600;
   color: #fff;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 6px;
   padding: 5px 12px;
   cursor: pointer;
@@ -397,4 +400,46 @@ button:focus-visible {
   clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
+}
+
+@media (forced-colors: active) {
+  .fill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .pct {
+    width: fit-content;
+    margin: 0 auto;
+    padding: 0 4px;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  button:disabled,
+  button[aria-disabled="true"] {
+    opacity: 1;
+    color: GrayText;
+    border-color: GrayText;
+  }
+
+  button:not(:disabled):not([aria-disabled="true"]):hover,
+  .split .caret[aria-expanded="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+}
+
+@media (forced-colors: active) and (prefers-reduced-motion: reduce) {
+  .bar.indeterminate .fill {
+    forced-color-adjust: none;
+    background-image: repeating-linear-gradient(
+      -45deg,
+      Highlight,
+      Highlight 8px,
+      Canvas 8px,
+      Canvas 16px
+    );
+  }
 }
