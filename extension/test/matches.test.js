@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createActiveTabTracker } from "../lib/active-tabs.js";
 import {
   MATCH_PRIORITY,
   MatchScheduler,
@@ -397,15 +398,17 @@ test("createSiteMatcher promotes queued matches on tab activation and demotes pr
     },
   });
 
+  const activeTabs = createActiveTabTracker();
   const matcher = createSiteMatcher({
     scheduler,
     tabs,
     getTab: async (id) => ({ id, url: `https://tab${id}.example/p`, title: `Tab ${id}` }),
     queryTabs: async () => [],
     probe: () => {},
+    activeTabs,
   });
 
-  matcher.onTabActivated({ tabId: 1, windowId: 100 });
+  activeTabs.onTabActivated({ tabId: 1, windowId: 100 });
 
   const pBusy = matcher.checkSite(1, 0, "https://tab1.example/main");
   const pTab1Sub = matcher.checkSite(1, 2, "https://tab1.example/sub");
@@ -413,9 +416,9 @@ test("createSiteMatcher promotes queued matches on tab activation and demotes pr
   const pTab3Main = matcher.checkSite(3, 0, "https://tab3.example/main");
 
   // User switches to tab 3 in window 100: tab 3 promotes to ACTIVE_MAIN and tab 1 demotes to BACKGROUND_SUBFRAME.
-  matcher.onTabActivated({ tabId: 3, windowId: 100 });
-  assert.equal(matcher.isActiveTab(3), true);
-  assert.equal(matcher.isActiveTab(1), false);
+  activeTabs.onTabActivated({ tabId: 3, windowId: 100 });
+  assert.equal(activeTabs.isActiveTab(3), true);
+  assert.equal(activeTabs.isActiveTab(1), false);
 
   pending.get("https://tab1.example/main").resolve(null);
   await tick();
@@ -482,12 +485,14 @@ test("createSiteMatcher filters local/private/non-HTTP URLs and ignores stale re
     },
   });
 
+  const activeTabs = createActiveTabTracker();
   const matcher = createSiteMatcher({
     scheduler,
     tabs,
     getTab: async (tabId) => ({ id: tabId, url: "https://new.example/page", title: "New" }),
     queryTabs: async () => [],
     probe: (tabId, item) => probed.push({ tabId, url: item.url }),
+    activeTabs,
   });
 
   // Private / non-http URLs are ignored with 0 match IPCs.
@@ -500,7 +505,8 @@ test("createSiteMatcher filters local/private/non-HTTP URLs and ignores stale re
   const staleCheck = matcher.checkSite(5, 0, "https://old.example/video");
   assert.deepEqual(started, ["https://old.example/video"]);
 
-  matcher.onTabRemoved(5);
+  activeTabs.onTabRemoved(5);
+  scheduler.cancelTab(5);
   pending.get("https://old.example/video").resolve("Youtube");
   await staleCheck;
 

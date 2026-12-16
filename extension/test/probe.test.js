@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createActiveTabTracker } from "../lib/active-tabs.js";
 import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
 import { classifyRequest } from "../lib/media.js";
 import { createProbeController } from "../lib/probe.js";
@@ -648,9 +649,11 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
     },
   };
 
+  const activeTabs = createActiveTabTracker();
   const controller = createProbeController({
     tabs,
     getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    activeTabs,
     addThumbnail: async () => {},
     collectCookies: async () => [],
     helper,
@@ -668,7 +671,7 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
     }
   }
 
-  controller.onTabActivated({ tabId: 4, windowId: 1 });
+  activeTabs.onTabActivated({ tabId: 4, windowId: 1 });
   tabs.onChange((tabId) => events.push(`change:${tabId}`));
 
   const reprobePromise = controller.reprobeAll();
@@ -698,7 +701,7 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
   assert.equal(started.length, 8);
 });
 
-test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemoved, clear, and manual priority bypass", async () => {
+test("createProbeController coordinates with activeTabs on sync, activation, removal, clear, and manual priority bypass", async () => {
   const tabs = new TabStore();
   const started = [];
   const pending = new Map();
@@ -721,10 +724,13 @@ test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemove
     },
   };
 
+  const activeTabs = createActiveTabTracker({
+    queryTabs: async () => [{ id: 1, windowId: 10, active: true }],
+  });
   const controller = createProbeController({
     tabs,
     getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
-    queryTabs: async () => [{ id: 1, windowId: 10, active: true }],
+    activeTabs,
     addThumbnail: async () => {},
     collectCookies: async () => [],
     helper,
@@ -733,9 +739,9 @@ test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemove
     maxConcurrentGlobal: 4,
   });
 
-  await controller.syncActiveTabs();
-  assert.equal(controller.isActiveTab(1), true);
-  assert.equal(controller.isActiveTab(3), false);
+  await activeTabs.syncActiveTabs();
+  assert.equal(activeTabs.isActiveTab(1), true);
+  assert.equal(activeTabs.isActiveTab(3), false);
 
   // Fill all 4 global slots with tabs 1 and 2, queue tabs 3 and 4.
   for (const tabId of [1, 2, 3, 4]) {
@@ -757,12 +763,13 @@ test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemove
   assert.equal(started[4].priority, true);
 
   // Focus switches to tab 3 in window 10: tab 3 is promoted, tab 1 is demoted.
-  controller.onTabActivated({ tabId: 3, windowId: 10 });
-  assert.equal(controller.isActiveTab(3), true);
-  assert.equal(controller.isActiveTab(1), false);
+  activeTabs.onTabActivated({ tabId: 3, windowId: 10 });
+  assert.equal(activeTabs.isActiveTab(3), true);
+  assert.equal(activeTabs.isActiveTab(1), false);
 
   // Removing tab 1 cancels its 2 active probes and drains tab 3 ahead of tab 4's remaining item.
-  controller.onTabRemoved(1);
+  activeTabs.onTabRemoved(1);
+  controller.cancelTab(1);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(cancelledIds, [1, 2]);
   assert.equal(started[5].url, "https://cdn.example.com/s-3-1.m3u8");
@@ -770,7 +777,7 @@ test("createProbeController forwards syncActiveTabs, onTabActivated, onTabRemove
 
   // clear() drops remaining queued probes on disconnect and preserves active tab 3.
   controller.clear();
-  assert.equal(controller.isActiveTab(3), true);
+  assert.equal(activeTabs.isActiveTab(3), true);
 });
 
 test("onStreamFound invokes getTab once for duplicate live refreshes and zero additional times past MAX_STREAMS_PER_TAB", async () => {

@@ -22,8 +22,8 @@ export function requestFields(item) {
 }
 
 export function createProbeController({
-  tabs, getTab, queryTabs = null, addThumbnail, collectCookies, helper, checkSite,
-  activeTabs = createActiveTabTracker({ queryTabs }),
+  tabs, getTab, addThumbnail, collectCookies, helper, checkSite,
+  activeTabs = createActiveTabTracker(),
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
 }) {
@@ -55,26 +55,6 @@ export function createProbeController({
     onPromote: (tabId) => scheduler.promoteTab(tabId),
     onDemote: (tabId) => scheduler.demoteTab(tabId),
   });
-
-  function isActiveTab(tabId) {
-    return activeTabs.isActiveTab(tabId);
-  }
-
-  function onTabActivated(activeInfo) {
-    activeTabs.onTabActivated(activeInfo);
-  }
-
-  function onTabRemoved(tabId) {
-    activeTabs.onTabRemoved(tabId);
-    if (scheduler.isActiveTab(tabId)) {
-      scheduler.demoteTab(tabId);
-    }
-    cancelTab(tabId);
-  }
-
-  function syncActiveTabs() {
-    return activeTabs.syncActiveTabs();
-  }
 
   function clear() {
     navGenerations.clear();
@@ -166,9 +146,5 @@ export function createProbeController({
     reprobeAll,
     cancelTab,
     clear,
-    isActiveTab,
-    onTabActivated,
-    onTabRemoved,
-    syncActiveTabs,
   };
 }
