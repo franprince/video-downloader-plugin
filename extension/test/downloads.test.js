@@ -84,6 +84,35 @@ test("dismiss removes and persists", async () => {
   assert.deepEqual(storage.data.downloads, []);
 });
 
+test("clearFinished removes done and error downloads, persists empty list, and preserves active downloads", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1: downloading
+  create(); // d2: merging
+  create(); // d3: done
+  create(); // d4: error
+  store.apply({ event: "merging", downloadId: "d2" });
+  store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
+  store.apply({ event: "error", downloadId: "d4", message: "boom" });
+  await flush();
+  assert.equal(storage.data.downloads.length, 2);
+
+  let changes = 0;
+  store.onChange(() => changes++);
+  store.clearFinished();
+  await flush();
+
+  assert.equal(changes, 1);
+  assert.deepEqual(store.list().map((d) => [d.downloadId, d.state]), [
+    ["d2", "merging"],
+    ["d1", "downloading"],
+  ]);
+  assert.deepEqual(storage.data.downloads, []);
+
+  // Calling clearFinished again when no finished downloads exist is a no-op.
+  store.clearFinished();
+  assert.equal(changes, 1);
+});
+
 test("keeps last 20 finished", async () => {
   const { store, storage, create } = setup();
   for (let i = 1; i <= 25; i++) {
