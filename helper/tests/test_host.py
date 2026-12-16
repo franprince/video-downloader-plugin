@@ -375,6 +375,73 @@ class HostTest(unittest.TestCase):
                 h2c_in.close()
                 h2c_out.close()
 
+    def test_slow_hello_does_not_block_cancel_probe_or_reveal(self):
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        hello_started = threading.Event()
+        release_hello = threading.Event()
+        revealed: list[Path] = []
+
+        def slow_find_tools() -> dict:
+            hello_started.set()
+            release_hello.wait(timeout=2.0)
+            return {"ytDlp": "2026.01.01", "ffmpeg": True, "node": True}
+
+        with (
+            mock.patch("bvd.host.find_tools", side_effect=slow_find_tools),
+            mock.patch("bvd.host.reveal", side_effect=revealed.append),
+        ):
+            host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+            thread = threading.Thread(target=host.run, daemon=True)
+            thread.start()
+            try:
+                write_message(c2h_out, {"id": 1, "type": "hello"})
+                self.assertTrue(hello_started.wait(timeout=2.0), "hello handler did not start")
+
+                reveal_path = self.dl / "Clip.mp4"
+                reveal_path.write_bytes(b"video")
+                t_start = time.monotonic()
+                write_message(c2h_out, {"id": 2, "type": "cancel_probe", "requestId": 999})
+                write_message(c2h_out, {"id": 3, "type": "reveal", "path": str(reveal_path)})
+
+                replies: dict[int, dict] = {}
+                while 2 not in replies or 3 not in replies:
+                    frame = read_message(h2c_in)
+                    self.assertIsNotNone(frame)
+                    replies[frame["id"]] = frame
+
+                elapsed = time.monotonic() - t_start
+                self.assertLess(elapsed, 0.3, f"cancel_probe/reveal stalled for {elapsed:.3f}s behind slow hello")
+                self.assertNotIn(1, replies, "hello should still be blocked until released")
+                self.assertEqual(replies[2], {"id": 2, "ok": True})
+                self.assertEqual(replies[3], {"id": 3, "ok": True})
+                self.assertEqual(revealed, [reveal_path.resolve()])
+
+                release_hello.set()
+                frame = read_message(h2c_in)
+                self.assertEqual(frame, {
+                    "id": 1,
+                    "ok": True,
+                    "version": 1,
+                    "ytDlp": "2026.01.01",
+                    "ffmpeg": True,
+                    "node": True,
+                    "downloadDir": str(self.dl),
+                })
+            finally:
+                release_hello.set()
+                c2h_out.close()
+                thread.join(timeout=10)
+                c2h_in.close()
+                h2c_in.close()
+                h2c_out.close()
+
     def test_cancel_does_not_block_host_read_loop(self):
         self.env.update({"FAKE_YTDLP_MODE": "dl-slow-sigterm"})
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
