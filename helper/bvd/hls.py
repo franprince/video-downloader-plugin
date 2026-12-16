@@ -50,7 +50,7 @@ def _connect_pinned(addrs: tuple[str, ...], port: int, timeout, source_address):
     raise last_err
 
 
-class _PinnedHTTPConnection(http.client.HTTPConnection):
+class _PinnedConnectionMixin:
     def __init__(self, host, *args, pinned_addrs: tuple[str, ...], **kwargs):
         self._pinned_addrs = pinned_addrs
         super().__init__(host, *args, **kwargs)
@@ -65,32 +65,29 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
                 raise
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, *args, pinned_addrs: tuple[str, ...], **kwargs):
-        self._pinned_addrs = pinned_addrs
-        super().__init__(host, *args, **kwargs)
+class _PinnedHTTPConnection(_PinnedConnectionMixin, http.client.HTTPConnection):
+    pass
 
+
+class _PinnedHTTPSConnection(_PinnedConnectionMixin, http.client.HTTPSConnection):
     def connect(self):
-        sys.audit("http.client.connect", self, self.host, self.port)
-        self.sock = _connect_pinned(self._pinned_addrs, self.port, self.timeout, self.source_address)
-        try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError as e:
-            if e.errno != errno.ENOPROTOOPT:
-                raise
+        super().connect()
         self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+def _pinned_addrs_for(req) -> tuple[str, ...]:
+    return getattr(req, "_bvd_pinned_addrs", None) or validate_public_url(req.full_url)
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
-        addrs = getattr(req, "_bvd_pinned_addrs", None) or validate_public_url(req.full_url)
-        return self.do_open(_PinnedHTTPConnection, req, pinned_addrs=addrs)
+        return self.do_open(_PinnedHTTPConnection, req, pinned_addrs=_pinned_addrs_for(req))
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
-        addrs = getattr(req, "_bvd_pinned_addrs", None) or validate_public_url(req.full_url)
-        return self.do_open(_PinnedHTTPSConnection, req, context=self._context, pinned_addrs=addrs)
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context,
+                            pinned_addrs=_pinned_addrs_for(req))
 
 
 class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
