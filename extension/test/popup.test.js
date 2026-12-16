@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -765,4 +766,102 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   // 4. Removing all cards falls back to focusing the list container.
   emitState({ downloads: [], items: [] });
   assert.equal(doc.activeElement, list);
+});
+
+test("popup.html defines header h1, single main landmark containing banner/list/empty, and alert banner", () => {
+  const html = readFileSync(new URL("../popup/popup.html", import.meta.url), "utf8");
+
+  const h1Matches = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) || [];
+  assert.equal(h1Matches.length, 1);
+
+  const headerMatch = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/i);
+  assert.ok(headerMatch);
+  assert.match(headerMatch[1], /<h1\b[^>]*>Brave Video Downloader<\/h1>/i);
+
+  const mainMatches = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/gi) || [];
+  assert.equal(mainMatches.length, 1);
+  const mainBody = mainMatches[0];
+  assert.match(mainBody, /id="banner"/);
+  assert.match(mainBody, /id="list"/);
+  assert.match(mainBody, /id="empty"/);
+
+  const bannerTag = mainBody.match(/<section\b[^>]*id="banner"[^>]*>/i);
+  assert.ok(bannerTag);
+  assert.match(bannerTag[0], /\brole="alert"/);
+  assert.match(bannerTag[0], /\baria-live="assertive"/);
+});
+
+test("card buttons and quality menus expose contextual accessible names unique per video title", async () => {
+  const { list, emitState } = await mountPopup();
+
+  function resolveAccessibleName(cardEl, btn) {
+    const ariaLabel = btn.getAttribute("aria-label");
+    if (ariaLabel) return ariaLabel.trim();
+    const labelledBy = btn.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      const byId = new Map();
+      const collect = (node) => {
+        if (node.id) byId.set(node.id, node);
+        for (const child of node.children) collect(child);
+      };
+      collect(cardEl);
+      return labelledBy
+        .split(/\s+/)
+        .map((id) => byId.get(id)?.textContent ?? "")
+        .join(" ")
+        .trim();
+    }
+    return btn.textContent.trim();
+  }
+
+  emitState({
+    downloads: [
+      makeDownload("dl-active", { title: "Ocean Documentary", state: "downloading", percent: 35 }),
+      makeDownload("dl-done", { title: "Alpine Skiing", state: "done", path: "/tmp/alpine.mp4" }),
+      makeDownload("dl-err", { title: "City Walk", state: "error", error: "Network failed" }),
+    ],
+    items: [
+      makeItem("item-ready-1", { title: "Jazz Quartet Live" }),
+      makeItem("item-ready-2", { title: "Desert Timelapse" }),
+      makeItem("item-fail", { title: "Broken Clip", status: "failed", error: "HTTP 403", info: null }),
+    ],
+  });
+
+  const buttonNames = [];
+  for (const cardEl of list.children) {
+    const buttons = cardEl.querySelectorAll("button").filter((b) => b.getAttribute("role") !== "menuitem");
+    for (const btn of buttons) {
+      const name = resolveAccessibleName(cardEl, btn);
+      assert.ok(name.length > 0, "Expected non-empty accessible name");
+      buttonNames.push(name);
+    }
+  }
+
+  assert.equal(new Set(buttonNames).size, buttonNames.length, `Expected unique button names, got: ${JSON.stringify(buttonNames)}`);
+  assert.ok(buttonNames.includes("Cancel Ocean Documentary"));
+  assert.ok(buttonNames.includes("Show in folder Alpine Skiing"));
+  assert.ok(buttonNames.includes("Dismiss Alpine Skiing"));
+  assert.ok(buttonNames.includes("Retry City Walk"));
+  assert.ok(buttonNames.includes("Dismiss City Walk"));
+  assert.ok(buttonNames.includes("Download Jazz Quartet Live"));
+  assert.ok(buttonNames.includes("Other qualities for Jazz Quartet Live"));
+  assert.ok(buttonNames.includes("Download Desert Timelapse"));
+  assert.ok(buttonNames.includes("Other qualities for Desert Timelapse"));
+  assert.ok(buttonNames.includes("Retry Broken Clip"));
+
+  // Quality menus carry contextual aria-label including the video title.
+  const menu1 = list.children[3].querySelector(".menu");
+  const menu2 = list.children[4].querySelector(".menu");
+  assert.equal(menu1.getAttribute("aria-label"), "Other qualities for Jazz Quartet Live");
+  assert.equal(menu2.getAttribute("aria-label"), "Other qualities for Desert Timelapse");
+
+  // Updating title updates menu aria-label on rebuild, and empty title falls back cleanly.
+  emitState({
+    items: [
+      makeItem("item-ready-1", { title: "Jazz Quartet Encore" }),
+      makeItem("item-untitled", { title: "", url: "" }),
+    ],
+  });
+  assert.equal(list.children[0].querySelector(".menu").getAttribute("aria-label"), "Other qualities for Jazz Quartet Encore");
+  assert.equal(list.children[1].querySelector(".menu").getAttribute("aria-label"), "Other qualities");
 });
