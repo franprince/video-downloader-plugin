@@ -1431,7 +1431,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
             # Reading an active failed entry demotes it without touching its LRU position.
             now[0] = 3020.0
             self.assertEqual(
-                _order_connect_candidates(("198.51.100.1", "198.51.100.3"), 443),
+                netguard._order_connect_candidates(("198.51.100.1", "198.51.100.3"), 443),
                 ["198.51.100.3", "198.51.100.1"],
             )
             self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.1", 443), ("198.51.100.2", 443)])
@@ -1439,7 +1439,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
             # Reading an expired entry treats it as healthy and deletes it from the cache.
             now[0] = 3000.0 + netguard._FAILED_ADDR_TTL
             self.assertEqual(
-                _order_connect_candidates(("198.51.100.1", "198.51.100.2"), 443),
+                netguard._order_connect_candidates(("198.51.100.1", "198.51.100.2"), 443),
                 ["198.51.100.1", "198.51.100.2"],
             )
             self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.2", 443)])

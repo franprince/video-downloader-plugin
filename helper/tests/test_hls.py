@@ -302,7 +302,10 @@ class FetchTextTest(unittest.TestCase):
         context.wrap_socket.side_effect = record_wrap
 
         def record_audit(event, *args):
-            events.append(("audit", event, args))
+            # sys.audit is process-wide: keep only the connect event under test, not unrelated
+            # events such as the import audit that mock.patch's target lookup raises.
+            if event == "http.client.connect":
+                events.append(("audit", event, args))
 
         def record_connect(address, timeout=None, source_address=None):
             events.append(("create_connection", address))
