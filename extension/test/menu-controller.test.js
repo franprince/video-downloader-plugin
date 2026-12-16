@@ -563,3 +563,181 @@ test("reattaching via attach during a live render keeps menu open when focusin t
   assert.equal(rebuilt.menu.hidden, true);
   assert.equal(doc.activeElement, outside);
 });
+
+function flushMacrotask() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+test("outside pointerdown defers focusin close until click on a Download button", async () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const downloadBtn = createFakeEl(doc, { tag: "button" });
+  let downloadClicked = 0;
+  downloadBtn.addEventListener("click", () => {
+    downloadClicked++;
+    controller.close({ restoreFocus: false });
+  });
+
+  // Open Card 1 menu.
+  first.caret.focus();
+  first.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  // Pointer press on outside Download button fires pointerdown -> focusin -> pointerup -> click.
+  doc.dispatch("pointerdown", { target: downloadBtn });
+  downloadBtn.focus();
+  doc.dispatch("focusin", { target: downloadBtn });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  doc.dispatch("pointerup", { target: downloadBtn });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  // Click lands on Download button and closes the menu without stealing focus.
+  downloadBtn.dispatch("click");
+  assert.equal(downloadClicked, 1);
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(doc.activeElement, downloadBtn);
+
+  // Trailing macrotask stays a clean no-op and subsequent keyboard focusin still closes immediately.
+  await flushMacrotask();
+  controller.open("video-1");
+  doc.dispatch("focusin", { target: downloadBtn });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+});
+
+test("outside pointerdown on another card caret keeps Card 1 open until click and leaves Card 2 open after macrotask", async () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const second = setupMenu(controller, doc, "video-2");
+
+  first.caret.focus();
+  first.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), true);
+
+  // Pointer press on Card 2's caret defers closing Card 1 during focusin so Card 2 doesn't shift.
+  doc.dispatch("pointerdown", { target: second.caret });
+  second.caret.focus();
+  doc.dispatch("focusin", { target: second.caret });
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  doc.dispatch("pointerup", { target: second.caret });
+  assert.equal(controller.isOpen("video-1"), true);
+
+  // Click on Card 2's caret toggles Card 2 open and closes Card 1.
+  second.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(controller.isOpen("video-2"), true);
+  assert.equal(second.menu.hidden, false);
+
+  // Trailing pointerup macrotask must not close Card 2.
+  await flushMacrotask();
+  assert.equal(controller.isOpen("video-2"), true);
+  assert.equal(second.menu.hidden, false);
+});
+
+test("outside pointerdown on a non-focusable element stays open until click closes it", async () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const outsideDiv = createFakeEl(doc, { tag: "div" });
+
+  first.caret.dispatch("click");
+  assert.equal(controller.isOpen("video-1"), true);
+
+  // Non-focusable element fires pointerdown -> pointerup -> click (no focusin).
+  doc.dispatch("pointerdown", { target: outsideDiv });
+  assert.equal(controller.isOpen("video-1"), true);
+  doc.dispatch("pointerup", { target: outsideDiv });
+  assert.equal(controller.isOpen("video-1"), true);
+
+  doc.dispatch("click", { target: outsideDiv });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+
+  await flushMacrotask();
+  assert.equal(controller.isOpen("video-1"), false);
+});
+
+test("aborted outside drag with pointerup or pointercancel and no click closes menu in trailing macrotask", async () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const downloadBtn = createFakeEl(doc, { tag: "button" });
+
+  // Aborted drag ending in pointerup without click.
+  first.caret.dispatch("click");
+  doc.dispatch("pointerdown", { target: downloadBtn });
+  downloadBtn.focus();
+  doc.dispatch("focusin", { target: downloadBtn });
+  doc.dispatch("pointerup", { target: createFakeEl(doc, { tag: "div" }) });
+
+  assert.equal(controller.isOpen("video-1"), true);
+  assert.equal(first.menu.hidden, false);
+
+  await flushMacrotask();
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(first.caret.getAttribute("aria-expanded"), "false");
+
+  // Aborted drag ending in pointercancel without click.
+  first.caret.dispatch("click");
+  doc.dispatch("pointerdown", { target: downloadBtn });
+  downloadBtn.focus();
+  doc.dispatch("focusin", { target: downloadBtn });
+  doc.dispatch("pointercancel", { target: downloadBtn });
+
+  assert.equal(controller.isOpen("video-1"), true);
+
+  await flushMacrotask();
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+});
+
+test("window blur and capture-phase keydown clear active pointer press state when pointerup never fires", () => {
+  const viewListeners = new Map();
+  const doc = createFakeDoc();
+  doc.defaultView = {
+    addEventListener(type, fn) {
+      if (!viewListeners.has(type)) viewListeners.set(type, []);
+      viewListeners.get(type).push(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of viewListeners.get(type) || []) fn(event);
+    },
+  };
+
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const outside = createFakeEl(doc, { tag: "button" });
+
+  // Release outside popup window: blur clears active pointer flag so next focusin closes immediately.
+  first.caret.dispatch("click");
+  doc.dispatch("pointerdown", { target: outside });
+  doc.dispatch("focusin", { target: outside });
+  assert.equal(controller.isOpen("video-1"), true);
+
+  doc.defaultView.dispatch("blur");
+  doc.dispatch("focusin", { target: outside });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+
+  // Capture-phase keydown (e.g., Tab) clears active pointer flag so subsequent focusin closes immediately.
+  first.caret.dispatch("click");
+  doc.dispatch("pointerdown", { target: outside });
+  doc.dispatch("focusin", { target: outside });
+  assert.equal(controller.isOpen("video-1"), true);
+
+  doc.dispatch("keydown", { key: "Tab", target: outside });
+  doc.dispatch("focusin", { target: outside });
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(first.menu.hidden, true);
+});
