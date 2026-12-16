@@ -77,8 +77,13 @@ class ProbeCmdTest(unittest.TestCase):
             self.assertIn("--ignore-config", command)
             self.assertNotIn("--proxy", command)
             self.assertFalse(any(arg.startswith("--proxy") for arg in command))
+            self.assertIn("--hls-prefer-native", command)
             self.assertTrue(adjacent(command, "--match-filters", ALLOWED_PROTOCOLS_FILTER))
             self.assertTrue(adjacent(command, "--downloader-args", FFMPEG_PROTOCOL_WHITELIST))
+        whitelist_tokens = set(FFMPEG_PROTOCOL_WHITELIST.split()[-1].split(","))
+        self.assertIn("file", whitelist_tokens)
+        for forbidden in ("tcp", "tls", "http", "https", "httpproxy"):
+            self.assertNotIn(forbidden, whitelist_tokens)
 
     def test_protocol_filter_is_valid_ytdlp_syntax_and_filters_protocols(self):
         from yt_dlp.utils import match_filter_func
@@ -94,7 +99,8 @@ class ProbeCmdTest(unittest.TestCase):
                 self.assertFalse(rejected({"protocol": protocol}))
         # Entries without a protocol (flat playlist entries) are not filtered out.
         self.assertFalse(rejected({}))
-        for protocol in ("rtmp", "file", "https+rtmp", "ftp", "mms", "rtsp", "xhttps", "https+"):
+        for protocol in ("m3u8", "m3u8+https", "https+m3u8", "rtmp", "file", "https+rtmp",
+                         "ftp", "mms", "rtsp", "xhttps", "https+"):
             with self.subTest(protocol=protocol):
                 self.assertTrue(rejected({"protocol": protocol}))
 
@@ -285,6 +291,168 @@ class ValidationTest(unittest.TestCase):
         self.assertTrue(adjacent(cmd_none, "-S", "res,fps,vcodec:h264,acodec:aac"))
         cmd_pos = build_download_cmd(site(height=720), None, Path("/tmp/x"), False)
         self.assertTrue(adjacent(cmd_pos, "-S", "res:720,fps,vcodec:h264,acodec:aac"))
+
+
+class FfmpegGuardPluginTest(unittest.TestCase):
+    def setUp(self):
+        from bvd.ytdlp_plugins import load_plugins
+        load_plugins()
+
+    def test_ffmpeg_fd_blocks_network_inputs(self):
+        from unittest import mock
+        from yt_dlp import YoutubeDL
+        from yt_dlp.downloader.external import FFmpegFD
+        from yt_dlp.utils import DownloadError
+
+        cases = (
+            {"url": "https://cdn.example/playlist.m3u8", "protocol": "m3u8_native", "ext": "mp4"},
+            {"url": "http://cdn.example/playlist.m3u8", "protocol": "m3u8", "ext": "mp4"},
+            {"url": "tcp://127.0.0.1:9999/canary", "ext": "mp4"},
+            {"url": "tls://127.0.0.1:9999/canary", "ext": "mp4"},
+            {"url": "crypto:http://127.0.0.1:9999/seg.ts", "ext": "mp4"},
+            {"url": "subfile,,start,0,end,100,,:http://127.0.0.1:9999/seg.ts", "ext": "mp4"},
+            {"url": "file:///etc/passwd", "ext": "mp4"},
+            {"url": "//127.0.0.1/stream.m3u8", "ext": "mp4"},
+            {"url": "/tmp/local.ts", "protocol": "https", "ext": "mp4"},
+            {
+                "url": "/tmp/local.ts",
+                "ext": "mp4",
+                "requested_formats": [
+                    {"url": "/tmp/local.ts"},
+                    {"url": "https://cdn.example/audio.m4a", "protocol": "https"},
+                ],
+            },
+        )
+        with YoutubeDL({"quiet": True}) as ydl:
+            fd = FFmpegFD(ydl, ydl.params)
+            with mock.patch("yt_dlp.downloader.external.Popen", side_effect=AssertionError("ffmpeg spawned")):
+                for info in cases:
+                    with self.subTest(info=info):
+                        with self.assertRaises(DownloadError):
+                            fd.real_download("/tmp/out.mp4", info)
+                        with self.assertRaises(DownloadError):
+                            fd._call_downloader("/tmp/out.mp4.part", info)
+
+    def test_hls_fallback_fails_closed_without_connecting_to_loopback_canary(self):
+        import socket
+        import tempfile
+        import threading
+        from unittest import mock
+        from yt_dlp import YoutubeDL
+        from yt_dlp.downloader.hls import HlsFD
+        from yt_dlp.utils import DownloadError
+
+        canary_hits = []
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        listener.settimeout(0.05)
+        canary_port = listener.getsockname()[1]
+        stop_event = threading.Event()
+
+        def accept_loop():
+            while not stop_event.is_set():
+                try:
+                    conn, addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                canary_hits.append(addr)
+                conn.close()
+
+        thread = threading.Thread(target=accept_loop, daemon=True)
+        thread.start()
+        self.addCleanup(listener.close)
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(stop_event.set)
+
+        manifests = (
+            (
+                "aes128_tcp_key",
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-TARGETDURATION:6\n"
+                f'#EXT-X-KEY:METHOD=AES-128,URI="tcp://127.0.0.1:{canary_port}/canary"\n'
+                "#EXTINF:6.0,\n"
+                "https://cdn.example/seg0.ts\n"
+                "#EXT-X-ENDLIST\n",
+                {"is_live": False},
+            ),
+            (
+                "sample_aes",
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:5\n"
+                "#EXT-X-TARGETDURATION:6\n"
+                f'#EXT-X-KEY:METHOD=SAMPLE-AES,URI="tcp://127.0.0.1:{canary_port}/canary"\n'
+                "#EXTINF:6.0,\n"
+                "https://cdn.example/seg0.ts\n"
+                "#EXT-X-ENDLIST\n",
+                {"is_live": False},
+            ),
+            (
+                "live_hls",
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-TARGETDURATION:6\n"
+                "#EXTINF:6.0,\n"
+                "https://cdn.example/seg0.ts\n",
+                {"is_live": True},
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp, YoutubeDL({"quiet": True, "hls_prefer_native": True}) as ydl:
+            hls_fd = HlsFD(ydl, ydl.params)
+            with mock.patch("yt_dlp.downloader.external.FFmpegFD.available", return_value=True), \
+                 mock.patch("yt_dlp.downloader.external.Popen", side_effect=AssertionError("ffmpeg spawned")):
+                for name, manifest, extra in manifests:
+                    with self.subTest(case=name):
+                        out = str(Path(tmp) / f"{name}.mp4")
+                        if name == "aes128_tcp_key":
+                            # Without hls_media_playlist_data and without pycryptodomex, HlsFD
+                            # delegates AES-128 playlists to FFmpegFD; our guard must fail closed.
+                            info = {
+                                "id": name,
+                                "title": name,
+                                "url": "https://cdn.example/playlist.m3u8",
+                                "protocol": "m3u8_native",
+                                "ext": "mp4",
+                                **extra,
+                            }
+                            fake_resp = mock.Mock()
+                            fake_resp.url = info["url"]
+                            fake_resp.read.return_value = manifest.encode("utf-8")
+                            with mock.patch("yt_dlp.downloader.hls.Cryptodome.AES", None), \
+                                 mock.patch.object(ydl, "urlopen", return_value=fake_resp):
+                                with self.assertRaisesRegex(DownloadError, "Refusing to download network media with ffmpeg"):
+                                    hls_fd.real_download(out, info)
+                        else:
+                            info = {
+                                "id": name,
+                                "title": name,
+                                "url": "https://cdn.example/playlist.m3u8",
+                                "protocol": "m3u8_native",
+                                "ext": "mp4",
+                                "hls_media_playlist_data": manifest,
+                                **extra,
+                            }
+                            with self.assertRaisesRegex(DownloadError, "Refusing to download network media with ffmpeg"):
+                                hls_fd.real_download(out, info)
+
+        self.assertEqual(canary_hits, [])
+
+    def test_ffmpeg_guard_allows_local_pipe_and_path_inputs(self):
+        from yt_dlp_plugins.postprocessor import ffmpeg_guard
+
+        for info in (
+            {"url": "-"},
+            {"url": "pipe:"},
+            {"url": "pipe:0"},
+            {"url": "/tmp/work/video.ts"},
+        ):
+            with self.subTest(info=info):
+                ffmpeg_guard._reject_network_inputs(info)
 
 
 if __name__ == "__main__":

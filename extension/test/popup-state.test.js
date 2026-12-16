@@ -6,9 +6,11 @@ import {
   buildPopupState,
   createBadgeUpdater,
   handleCancelRequest,
+  handleFetchThumbnailRequest,
   handleRevealRequest,
   projectDownload,
   projectItem,
+  safeThumbnailDataUrl,
 } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { qualityLabel, typeTag } from "../lib/format.js";
@@ -830,4 +832,112 @@ test("createBadgeUpdater clears cache on rejection without clobbering newer upda
     { tabId: 2, text: "3" },
     { tabId: 2, text: "3" },
   ]);
+});
+
+test("safeThumbnailDataUrl allows only raster base64 data URIs and rejects SVG and remote URLs", () => {
+  for (const ok of [
+    "data:image/jpeg;base64,/9j/4AAQ",
+    "data:image/png;base64,iVBORw0KGgo=",
+    "data:image/webp;base64,UklGRh4AAABXRUJQ",
+    "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+  ]) {
+    assert.equal(safeThumbnailDataUrl(ok), ok);
+  }
+  for (const bad of [
+    "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+    "data:image/svg+xml,<svg/>",
+    "data:text/html;base64,PGh0bWw+",
+    "data:image/png,raw",
+    "https://cdn.example.com/thumb.png",
+    "http://127.0.0.1/thumb.png",
+    "javascript:alert(1)",
+    "",
+    null,
+    undefined,
+  ]) {
+    assert.equal(safeThumbnailDataUrl(bad), null, `should reject ${String(bad)}`);
+  }
+});
+
+test("handleFetchThumbnailRequest validates URL, checks helper status, caches, and filters SVG replies", async () => {
+  const sampleData = "data:image/png;base64,iVBORw0KGgo=";
+  const cache = new Map();
+  const helperCalls = [];
+  const helper = {
+    status: { status: "ok" },
+    request(type, fields) {
+      helperCalls.push({ type, fields });
+      if (fields.url.includes("svg")) {
+        return Promise.resolve({ ok: true, dataUrl: "data:image/svg+xml;base64,PHN2Zz4=" });
+      }
+      if (fields.url.includes("fail")) {
+        return Promise.reject(new Error("blocked"));
+      }
+      return Promise.resolve({ ok: true, dataUrl: sampleData });
+    },
+  };
+
+  const received = [];
+  const port = { postMessage: (m) => received.push(m) };
+  const popups = new Map([[port, 1]]);
+
+  // Non-public / invalid URLs are rejected without calling helper.
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "http://[::7f00:1]/canary.png" },
+  });
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "http://127.0.0.1:8080/internal" },
+  });
+  assert.equal(helperCalls.length, 0);
+  assert.deepEqual(received, [
+    { type: "thumbnail", url: "http://[::7f00:1]/canary.png", dataUrl: null },
+    { type: "thumbnail", url: "http://127.0.0.1:8080/internal", dataUrl: null },
+  ]);
+
+  // Valid public URL calls helper once and caches the result.
+  received.length = 0;
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/a.png" },
+  });
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/a.png" },
+  });
+  assert.deepEqual(helperCalls, [{ type: "fetch_thumbnail", fields: { url: "https://cdn.example.com/a.png" } }]);
+  assert.deepEqual(received, [
+    { type: "thumbnail", url: "https://cdn.example.com/a.png", dataUrl: sampleData },
+    { type: "thumbnail", url: "https://cdn.example.com/a.png", dataUrl: sampleData },
+  ]);
+
+  // SVG data URI returned by helper is rejected.
+  received.length = 0;
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/svg.png" },
+  });
+  assert.deepEqual(received, [{ type: "thumbnail", url: "https://cdn.example.com/svg.png", dataUrl: null }]);
+
+  // Helper rejection replies with null and does not stick in cache.
+  received.length = 0;
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/fail.png" },
+  });
+  assert.deepEqual(received, [{ type: "thumbnail", url: "https://cdn.example.com/fail.png", dataUrl: null }]);
+  assert.equal(cache.has("https://cdn.example.com/fail.png"), false);
+
+  // When helper is unavailable, omit remote fetch without caching.
+  received.length = 0;
+  helperCalls.length = 0;
+  helper.status = { status: "missing" };
+  await handleFetchThumbnailRequest({
+    helper, popups, port, cache,
+    msg: { type: "fetch_thumbnail", url: "https://cdn.example.com/offline.png" },
+  });
+  assert.equal(helperCalls.length, 0);
+  assert.deepEqual(received, [{ type: "thumbnail", url: "https://cdn.example.com/offline.png", dataUrl: null }]);
+  assert.equal(cache.has("https://cdn.example.com/offline.png"), false);
 });

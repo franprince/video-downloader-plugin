@@ -93,7 +93,14 @@ test("readPageMeta rejects localhost, loopback, link-local, and private network 
     "http://10.0.0.1/thumb-canary.png",
     "http://172.16.0.1/thumb-canary.png",
     "http://[::1]:8080/thumb-canary.png",
+    "http://[::7f00:1]/canary.png",
+    "http://[::127.0.0.1]/canary.png",
+    "http://[64:ff9b::127.0.0.1]/canary.png",
+    "http://[100::1]/canary.png",
     "http://[fe80::1]/thumb-canary.png",
+    "http://[fec0::1]/thumb-canary.png",
+    "http://[2001:db8::1]/thumb-canary.png",
+    "http://[2002:7f00:1::1]/thumb-canary.png",
     "http://[::ffff:127.0.0.1]/thumb-canary.png",
   ];
 

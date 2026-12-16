@@ -12,6 +12,7 @@ import {
   buildPopupState,
   createBadgeUpdater,
   handleCancelRequest,
+  handleFetchThumbnailRequest,
   handleRevealRequest,
 } from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
@@ -19,7 +20,7 @@ import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHead
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
-const BADGE_COLOR = "#e5533d";
+const BADGE_COLOR = "#c23314";
 const MAX_TRACKED_REQUESTS = 2000;
 const STREAM_REQUEST_FILTER = {
   urls: ["http://*/*", "https://*/*"],
@@ -260,6 +261,7 @@ downloads.onChange((change) => {
 // ---------------------------------------------------------------- popup
 
 const popups = new Map(); // port -> subscribed tabId
+const fetchedThumbnails = new Map(); // normalized http(s) url -> Promise<dataUrl | null>
 
 function stateFor(tabId, items = tabs.items(tabId)) {
   return buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
@@ -296,6 +298,9 @@ function handlePopup(port, msg) {
     }
     case "reveal":
       handleRevealRequest({ helper, downloads, popups, port, msg });
+      break;
+    case "fetch_thumbnail":
+      handleFetchThumbnailRequest({ helper, popups, port, msg, cache: fetchedThumbnails });
       break;
     case "dismiss":
       downloads.dismiss(msg.downloadId);

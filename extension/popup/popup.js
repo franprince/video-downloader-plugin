@@ -9,9 +9,12 @@ import {
   formatBannerMessage,
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
+import { safeThumbnailDataUrl } from "../lib/popup-state.js";
 import { isLocalOrPrivateUrl } from "../lib/request.js";
 import { buildSections } from "../lib/rows.js";
 import { createMenuController } from "./menu-controller.js";
+
+export { safeThumbnailDataUrl };
 
 const list = document.getElementById("list");
 const empty = document.getElementById("empty");
@@ -37,6 +40,8 @@ const expandedErrors = new Set(); // row keys with inline expanded error details
 const revealErrors = new Map(); // downloadId -> transient reveal failure message
 const cancelErrors = new Map(); // downloadId -> transient cancel failure message
 const failedThumbnails = new Set(); // thumbnail URLs that failed to load during this popup session
+const resolvedThumbnails = new Map(); // normalized http(s) thumbnail URL -> validated data:image/... URI
+const pendingThumbnails = new Set(); // normalized http(s) thumbnail URLs currently requested from helper
 
 function send(msg) {
   port.postMessage(msg);
@@ -84,23 +89,61 @@ export function safeThumbnailUrl(value) {
   }
 }
 
-function thumbnailImg(src) {
+function thumbnailImg(dataUrl, sourceUrl) {
+  const safeData = safeThumbnailDataUrl(dataUrl);
+  if (!safeData) return null;
   const img = el("img", { alt: "", referrerpolicy: "no-referrer" });
   img.addEventListener("error", () => {
-    failedThumbnails.add(src);
+    if (sourceUrl) {
+      failedThumbnails.add(sourceUrl);
+      resolvedThumbnails.delete(sourceUrl);
+    }
     img.remove();
   }, { once: true });
-  img.setAttribute("src", src);
+  img.setAttribute("src", safeData);
   return img;
 }
 
-function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
+function requestThumbnail(safeThumb, helperReady) {
+  if (!safeThumb || !helperReady) return null;
+  if (failedThumbnails.has(safeThumb)) return null;
+  const cached = resolvedThumbnails.get(safeThumb);
+  if (cached) return thumbnailImg(cached, safeThumb);
+  if (!pendingThumbnails.has(safeThumb) && port) {
+    pendingThumbnails.add(safeThumb);
+    send({ type: "fetch_thumbnail", url: safeThumb });
+  }
+  return null;
+}
+
+function handleThumbnailResponse({ url, dataUrl }) {
+  if (typeof url !== "string" || !url) return;
+  pendingThumbnails.delete(url);
+  const safeData = safeThumbnailDataUrl(dataUrl);
+  if (!safeData) {
+    failedThumbnails.add(url);
+    resolvedThumbnails.delete(url);
+    return;
+  }
+  if (failedThumbnails.has(url)) return;
+  resolvedThumbnails.set(url, safeData);
+  for (const entry of rendered.values()) {
+    if (entry.thumbUrl !== url) continue;
+    const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
+    if (!thumbBox || thumbBox.querySelector("img")) continue;
+    const img = thumbnailImg(safeData, url);
+    if (img) thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+  }
+}
+
+function card({ titleId, dismissId = null, thumbnail, helperReady = true, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
-  return el("li", { className: "card" },
-    el("div", { className: "thumb" },
-      safeThumb && !failedThumbnails.has(safeThumb) ? thumbnailImg(safeThumb) : null,
-      duration ? el("span", { className: "duration" }, formatDuration(duration)) : null),
+  const thumbBox = el("div", { className: "thumb" },
+    requestThumbnail(safeThumb, helperReady),
+    duration ? el("span", { className: "duration" }, formatDuration(duration)) : null);
+  const element = el("li", { className: "card" },
+    thumbBox,
     el("div", { className: "body" },
       el("h3", { className: "title", title },
         live ? el("span", { className: "tag live" }, "LIVE") : null,
@@ -108,7 +151,8 @@ function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, titl
         qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
       el("div", { className: actionsClass }, actions)),
-    onDismiss ? button("×", "dismiss", onDismiss, { title: "Dismiss", "aria-label": dismissLabel }) : null);
+    onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
+  return { element, thumbBox, thumbUrl: safeThumb };
 }
 
 const errorText = (message, attrs = {}) => el("span", { className: "error", title: message, ...attrs }, message);
@@ -299,16 +343,27 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
   let menu = null;
   if (heights.length > 1) {
     caret = button("▾", "primary caret", null, {
+      id: `${idPrefix}-caret`,
       title: helperReady ? "Other qualities" : helperDisabledTitle,
       "aria-label": qualitiesLabel,
       disabled: !helperReady,
     });
+    const seenHeights = new Map();
     menu = el("div", { className: "menu", role: "menu", hidden: true },
-      heights.map((h) => button(qualityLabel(h), "", helperReady ? () => download(h) : null, {
-        role: "menuitem",
-        tabindex: "-1",
-        disabled: !helperReady,
-      })));
+      heights.map((h, index) => {
+        const keyPart = typeof h === "number" && Number.isFinite(h) ? String(h) : `idx-${index}`;
+        const count = seenHeights.get(keyPart) || 0;
+        seenHeights.set(keyPart, count + 1);
+        const itemId = count === 0
+          ? `${idPrefix}-quality-${keyPart}`
+          : `${idPrefix}-quality-${keyPart}-${count}`;
+        return button(qualityLabel(h), "", helperReady ? () => download(h) : null, {
+          id: itemId,
+          role: "menuitem",
+          tabindex: "-1",
+          disabled: !helperReady,
+        });
+      }));
   }
 
   return {
@@ -520,17 +575,20 @@ function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   const idPrefix = rowIdPrefix(key);
   const titleId = `${idPrefix}-title`;
   const { actions, actionsClass, refs } = buildActions({ idPrefix, titleId });
-  const element = card({
+  const { element, thumbBox, thumbUrl } = card({
     ...cardProps,
     titleId,
+    dismissId: `${idPrefix}-dismiss`,
     actions,
     actionsClass,
   });
+  refs.thumbBox = thumbBox;
   if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
   return {
     snapshot,
     element,
     refs,
+    thumbUrl,
     overflowChecked: false,
     ...extra,
   };
@@ -560,6 +618,7 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
             downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle }),
           cardProps: {
             thumbnail: d.thumbnail,
+            helperReady,
             duration: d.duration,
             tag: downloadTag(d),
             qualityTag: qualityLabel(d.height),
@@ -595,6 +654,7 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
           itemActions(item, { key, title, idPrefix, titleId, helperReady, helperDisabledTitle }),
         cardProps: {
           thumbnail: item.thumbnail,
+          helperReady,
           duration: item.info?.duration,
           tag: typeTag(item),
           live: item.info?.live,
@@ -690,6 +750,7 @@ function captureFocusContext() {
                 region: "list",
                 active,
                 activeId: active.id || null,
+                isMenuItem: active.getAttribute("role") === "menuitem",
                 key,
                 index: cardIndex,
                 itemKey: entry.itemKey ?? null,
@@ -755,8 +816,15 @@ function restoreFocusAfterRender(focusCtx, views) {
       : null;
     if (isFocusableButton(sameControl)) {
       sameControl.focus();
+      if (focusCtx.isMenuItem && focusCtx.itemKey) {
+        menuController.syncActiveItem(focusCtx.itemKey, sameControl);
+      }
       return;
     }
+  }
+
+  if (focusCtx.isMenuItem && focusCtx.itemKey && menuController.isOpen(focusCtx.itemKey)) {
+    if (menuController.focusActiveItem(focusCtx.itemKey)) return;
   }
 
   if (focusRenderedKey(focusCtx.key)) return;
@@ -852,7 +920,10 @@ function render(state) {
   const helperDisabledTitle = helperReady
     ? null
     : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable");
-  if (!helperReady) menuController.close();
+  if (!helperReady) {
+    menuController.close();
+    pendingThumbnails.clear();
+  }
   const sectionPlans = buildSections(state.items, state.downloads).map((section) => ({
     section,
     view: sectionView(section),
@@ -991,6 +1062,8 @@ async function init() {
       handleRevealError(msg);
     } else if (msg.type === "cancel_error") {
       handleCancelError(msg);
+    } else if (msg.type === "thumbnail") {
+      handleThumbnailResponse(msg);
     }
   });
   send({ type: "subscribe", tabId });

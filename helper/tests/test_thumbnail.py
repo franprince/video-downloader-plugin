@@ -1,0 +1,364 @@
+import base64
+import http.server
+import socket
+import threading
+import unittest
+from unittest import mock
+
+from bvd.netguard import clear_dns_cache
+from bvd.thumbnail import MAX_REDIRECTS, MAX_THUMBNAIL_BYTES, fetch_thumbnail
+
+PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _start_server(handler_cls):
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+class FetchThumbnailTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
+
+    def _route_public_ip_to_local(self, port_map: dict[tuple[str, int], int]):
+        real_create_connection = socket.create_connection
+
+        def fake_create_connection(address, *args, **kwargs):
+            if address in port_map:
+                return real_create_connection(("127.0.0.1", port_map[address]), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        return fake_create_connection
+
+    def test_fetches_valid_image_types_and_returns_data_uri(self):
+        cases = (
+            ("image/png", "image/png"),
+            ("image/jpeg; charset=binary", "image/jpeg"),
+            ("image/jpg", "image/jpeg"),
+            ("image/webp", "image/webp"),
+            ("image/gif", "image/gif"),
+        )
+        state = {"ct": "image/png"}
+        seen_headers = []
+
+        class ImageHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_headers.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.send_header("Content-Type", state["ct"])
+                self.send_header("Content-Length", str(len(PNG_1X1)))
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(ImageHandler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            for header_ct, expected_ct in cases:
+                state["ct"] = header_ct
+                with self.subTest(content_type=header_ct):
+                    data_url = fetch_thumbnail(
+                        f"http://cdn.example:{port}/thumb.img",
+                        pinned_addrs=("93.184.216.34",),
+                    )
+                    self.assertEqual(
+                        data_url,
+                        f"data:{expected_ct};base64,{base64.b64encode(PNG_1X1).decode('ascii')}",
+                    )
+
+        for hdrs in seen_headers:
+            lower = {k.lower(): v for k, v in hdrs.items()}
+            self.assertNotIn("cookie", lower)
+            self.assertNotIn("authorization", lower)
+            self.assertNotIn("referer", lower)
+            self.assertEqual(lower.get("host"), f"cdn.example:{port}")
+
+    def test_rejects_disallowed_content_types_including_svg(self):
+        state = {"ct": "image/svg+xml"}
+
+        class BadTypeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                if state["ct"] is not None:
+                    self.send_header("Content-Type", state["ct"])
+                self.end_headers()
+                self.wfile.write(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(BadTypeHandler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            for bad_ct in ("image/svg+xml", "text/html", "application/octet-stream", "text/plain", "", None):
+                state["ct"] = bad_ct
+                with self.subTest(content_type=bad_ct), self.assertRaises(ValueError):
+                    fetch_thumbnail(
+                        f"http://cdn.example:{port}/bad",
+                        pinned_addrs=("93.184.216.34",),
+                    )
+
+    def test_enforces_size_cap_and_rejects_empty_body(self):
+        state = {"mode": "declared-large"}
+
+        class SizeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                if state["mode"] == "declared-large":
+                    self.send_header("Content-Length", str(MAX_THUMBNAIL_BYTES + 1))
+                    self.end_headers()
+                elif state["mode"] == "streamed-large":
+                    self.end_headers()
+                    self.wfile.write(b"x" * 2048)
+                elif state["mode"] == "empty":
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(SizeHandler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            state["mode"] = "declared-large"
+            with self.assertRaises(ValueError):
+                fetch_thumbnail(f"http://cdn.example:{port}/big", pinned_addrs=("93.184.216.34",))
+
+            state["mode"] = "streamed-large"
+            with self.assertRaises(ValueError):
+                fetch_thumbnail(f"http://cdn.example:{port}/stream", max_bytes=1024, pinned_addrs=("93.184.216.34",))
+
+            state["mode"] = "empty"
+            with self.assertRaises(ValueError):
+                fetch_thumbnail(f"http://cdn.example:{port}/empty", pinned_addrs=("93.184.216.34",))
+
+    def test_pins_validated_ip_against_dns_rebinding(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(OkHandler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_getaddrinfo = socket.getaddrinfo
+        getaddrinfo_calls = []
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "rebind.example":
+                getaddrinfo_calls.append(host)
+                ip = "93.184.216.34" if len(getaddrinfo_calls) == 1 else "127.0.0.1"
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch(
+                 "bvd.hls.socket.create_connection",
+                 side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+             ):
+            data_url = fetch_thumbnail(f"http://rebind.example:{port}/thumb.png")
+
+        self.assertTrue(data_url.startswith("data:image/png;base64,"))
+        self.assertEqual(getaddrinfo_calls, ["rebind.example"])
+
+    def test_blocks_non_public_dns_and_literals_without_connecting(self):
+        connect_calls = []
+
+        def fail_connect(*args, **kwargs):
+            connect_calls.append(args)
+            raise AssertionError("socket.create_connection must not be called")
+
+        with mock.patch("bvd.hls.socket.create_connection", side_effect=fail_connect):
+            for bad_url in (
+                "http://127.0.0.1/canary.png",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/canary.png",
+                "http://192.168.1.1/canary.png",
+                "http://[::1]/canary.png",
+                "http://[::7f00:1]/canary.png",
+                "http://[fec0::1]/canary.png",
+                "file:///etc/passwd",
+            ):
+                with self.subTest(url=bad_url), self.assertRaises(ValueError):
+                    fetch_thumbnail(bad_url)
+
+            for resolved_ip in ("127.0.0.1", "169.254.169.254", "10.0.0.5", "192.168.1.5", "::1", "::7f00:1"):
+                with self.subTest(resolved_ip=resolved_ip):
+                    family = socket.AF_INET6 if ":" in resolved_ip else socket.AF_INET
+                    sockaddr = (resolved_ip, 80, 0, 0) if family == socket.AF_INET6 else (resolved_ip, 80)
+                    with mock.patch(
+                        "bvd.netguard.socket.getaddrinfo",
+                        return_value=[(family, socket.SOCK_STREAM, 6, "", sockaddr)],
+                    ):
+                        with self.assertRaises(ValueError):
+                            fetch_thumbnail("http://evil-dns.example/thumb.png")
+
+        self.assertEqual(connect_calls, [])
+
+    def test_blocks_redirects_to_loopback_and_never_forwards_cookies(self):
+        canary_hits = []
+
+        class CanaryHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                canary_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        canary, canary_port = _start_server(CanaryHandler)
+        self.addCleanup(canary.shutdown)
+        self.addCleanup(canary.server_close)
+
+        status_holder = {"code": 302}
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status_holder["code"])
+                self.send_header("Set-Cookie", "session=secret; Path=/")
+                self.send_header("Location", f"http://127.0.0.1:{canary_port}/internal-canary")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        redirector, redir_port = _start_server(RedirectHandler)
+        self.addCleanup(redirector.shutdown)
+        self.addCleanup(redirector.server_close)
+
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", redir_port): redir_port}),
+        ):
+            for code in (301, 302, 307, 308):
+                status_holder["code"] = code
+                with self.subTest(status=code), self.assertRaises(ValueError):
+                    fetch_thumbnail(
+                        f"http://public.example:{redir_port}/thumb-redirect.png",
+                        pinned_addrs=("93.184.216.34",),
+                    )
+
+        self.assertEqual(canary_hits, [])
+
+    def test_enforces_redirect_hop_limit_and_drops_set_cookie(self):
+        seen_cookies = []
+
+        class ChainHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_cookies.append(self.headers.get("Cookie"))
+                step = int(self.path.rsplit("/", 1)[-1])
+                if step > 0:
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", f"hop={step}; Path=/")
+                    self.send_header("Location", f"http://public.example:{port}/{step - 1}")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(ChainHandler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "public.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch(
+                 "bvd.hls.socket.create_connection",
+                 side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+             ):
+            # Exactly MAX_REDIRECTS (3) hops succeeds without carrying cookies.
+            data_url = fetch_thumbnail(f"http://public.example:{port}/{MAX_REDIRECTS}")
+            self.assertTrue(data_url.startswith("data:image/png;base64,"))
+            self.assertEqual(seen_cookies, [None] * (MAX_REDIRECTS + 1))
+
+            # MAX_REDIRECTS + 1 (4) hops is rejected.
+            with self.assertRaises(ValueError):
+                fetch_thumbnail(f"http://public.example:{port}/{MAX_REDIRECTS + 1}")
+
+    def test_enforces_short_timeout(self):
+        release = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def stall():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                release.wait(timeout=5.0)
+
+        threading.Thread(target=stall, daemon=True).start()
+        self.addCleanup(release.set)
+        self.addCleanup(srv.close)
+
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            with self.assertRaises(OSError):
+                fetch_thumbnail(
+                    f"http://slow.example:{port}/thumb.png",
+                    timeout=0.15,
+                    pinned_addrs=("93.184.216.34",),
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ThumbnailUserAgentTest(unittest.TestCase):
+    def test_opener_sends_a_browser_user_agent(self):
+        from bvd import thumbnail
+        agents = [value for name, value in thumbnail._THUMBNAIL_OPENER.addheaders if name.lower() == "user-agent"]
+        self.assertEqual(len(agents), 1)
+        self.assertTrue(agents[0].startswith("Mozilla/"))
+        self.assertNotIn("Python-urllib", agents[0])
