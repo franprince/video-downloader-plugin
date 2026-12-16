@@ -294,7 +294,7 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
 
-    def test_probe_passes_proxy_flag_and_env(self):
+    def test_probe_passes_proxy_only_via_env(self):
         proxy = "http://bvd:testsecret@127.0.0.1:44444"
         seen_env = {}
         real_popen = __import__("subprocess").Popen
@@ -307,11 +307,13 @@ class RunProbeTest(unittest.TestCase):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"), proxy_url=proxy)
         self.assertTrue(reply["ok"])
         call = self.calls()[0]
-        self.assertIn("--proxy", call)
-        self.assertEqual(call[call.index("--proxy") + 1], proxy)
-        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
-        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertIn("--ignore-config", call)
+        self.assertNotIn("--proxy", call)
+        self.assertFalse(any("testsecret" in arg or proxy in arg for arg in call))
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            self.assertEqual(seen_env.get(key), proxy)
         self.assertEqual(seen_env.get("NO_PROXY"), "")
+        self.assertEqual(seen_env.get("no_proxy"), "")
 
     def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
         class OkHandler(http.server.BaseHTTPRequestHandler):
