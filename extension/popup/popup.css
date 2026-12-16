@@ -57,6 +57,20 @@ main {
   gap: 8px;
 }
 
+.sections {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sections[hidden] { display: none; }
+
+.card-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card-section:not(:first-child) { margin-top: 6px; }
+
 .card-list {
   list-style: none;
   margin: 0;
@@ -79,7 +93,6 @@ main {
   gap: 8px;
   padding: 0 2px;
 }
-.section-header:not(:first-child) { margin-top: 6px; }
 .section-title {
   margin: 0;
   font-size: 11px;
