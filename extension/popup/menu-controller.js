@@ -3,7 +3,7 @@
 export function createMenuController({ doc = typeof document !== "undefined" ? document : null } = {}) {
   let openKey = null;
   let nextId = 0;
-  const menus = new Map(); // item key -> { caret, menu, menuId }
+  const menus = new Map(); // item key -> { caret, menu, menuId, lastOpen }
 
   function getItems(menu) {
     return Array.from(menu.querySelectorAll('[role="menuitem"]'));
@@ -19,8 +19,18 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     const entry = menus.get(key);
     if (!entry) return;
     const isOpen = openKey === key;
-    entry.menu.hidden = !isOpen;
-    entry.caret.setAttribute("aria-expanded", String(isOpen));
+    const expectedHidden = !isOpen;
+    const expectedExpanded = String(isOpen);
+    if (
+      entry.lastOpen === isOpen &&
+      entry.menu.hidden === expectedHidden &&
+      entry.caret.getAttribute("aria-expanded") === expectedExpanded
+    ) {
+      return;
+    }
+    entry.lastOpen = isOpen;
+    entry.menu.hidden = expectedHidden;
+    entry.caret.setAttribute("aria-expanded", expectedExpanded);
     if (!isOpen) {
       setActiveIndex(getItems(entry.menu), -1);
     }
@@ -69,7 +79,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     caret.setAttribute("aria-haspopup", "menu");
     caret.setAttribute("aria-controls", menuId);
 
-    menus.set(key, { caret, menu, menuId });
+    menus.set(key, { caret, menu, menuId, lastOpen: null });
     applyState(key);
     if (openKey === key) {
       const items = getItems(menu);

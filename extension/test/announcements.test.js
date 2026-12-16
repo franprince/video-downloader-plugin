@@ -293,6 +293,24 @@ test("suppresses Waiting for media… announcement when helper banner is active"
   assert.deepEqual(diffAnnouncements(nonEmpty, emptyConnecting), []);
 });
 
+test("empty-state transition handles items-only, items+downloads, and hidden-item states consistently", () => {
+  const itemsOnly = makeState({ items: [makeItem({ status: "ready" })], downloads: [] });
+  const both = makeState({
+    items: [makeItem({ key: "k1", status: "ready" })],
+    downloads: [makeDownload({ itemKey: "k1", state: "downloading" })],
+  });
+  const empty = makeState({ items: [], downloads: [] });
+
+  assert.deepEqual(diffAnnouncements(itemsOnly, empty), [
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
+  assert.deepEqual(diffAnnouncements(both, empty), [
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
+  // Transitioning from item-only to item+active download (item hidden by download) stays non-empty.
+  assert.deepEqual(diffAnnouncements(itemsOnly, both), []);
+});
+
 // --------------------------------------------------------------- createLiveAnnouncer
 
 test("createLiveAnnouncer routes polite and assertive events and joins same-channel batches", () => {

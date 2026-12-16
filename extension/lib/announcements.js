@@ -2,7 +2,6 @@
 // for WCAG 2.2 SC 4.1.3 (Status Messages) via ARIA19 and ARIA22.
 
 import { qualityLabel } from "./format.js";
-import { buildRows } from "./rows.js";
 
 export const DRM_MESSAGE = "DRM-protected — can't be downloaded";
 export const LIVE_MESSAGE = "Live now — download once the archive is up";
@@ -127,9 +126,9 @@ export function diffAnnouncements(prevState, nextState) {
   const helperBlocking = Boolean(
     nextHelper && (HELPER_ERROR_STATUSES.has(nextHelper.status) || nextHelper.status === "connecting"),
   );
-  const prevRows = buildRows(prevState.items || [], prevState.downloads || []);
-  const nextRows = buildRows(nextItems, nextDownloads);
-  if (!helperBlocking && prevRows.length > 0 && nextRows.length === 0) {
+  const prevHasRows = (prevState.items?.length || 0) > 0 || (prevState.downloads?.length || 0) > 0;
+  const nextHasRows = nextItems.length > 0 || nextDownloads.length > 0;
+  if (!helperBlocking && prevHasRows && !nextHasRows) {
     events.push({ politeness: "polite", text: EMPTY_MESSAGE });
   }
 
