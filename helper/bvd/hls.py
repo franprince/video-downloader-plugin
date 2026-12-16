@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .http_fetch import FetchCancelled, build_pinned_opener
-from .netguard import abort_socket, validate_public_url
+from .netguard import UnresolvableHostError, abort_socket, validate_public_url
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +25,8 @@ _METHOD = re.compile(r"METHOD=([A-Z0-9-]+)")
 _KEYFORMAT = re.compile(r'KEYFORMAT="([^"]*)"')
 _QUOTED = re.compile(r'"[^"]*"')
 _RESOLUTION = re.compile(r"(?:^|,)RESOLUTION=(\d+)[xX](\d+)(?:,|$)")
+_MEDIA_TYPE = re.compile(r"(?:^|,)TYPE=(AUDIO|VIDEO)(?:,|$)")
+_MEDIA_URI = re.compile(r'(?:^|,)URI="([^"]*)"')
 
 
 class _FetchCancelState:
@@ -122,12 +124,22 @@ def _resolution_height(attributes: str) -> int | None:
 def parse_master_playlist(text: str, base_url: str) -> dict:
     """Parse an #EXTM3U master playlist and resolve variant URLs against base_url."""
     variants: list[tuple[str, int | None]] = []
+    # Alternate audio/video renditions are separate media playlists the master owns. yt-dlp lists
+    # them as m3u8 formats, so they belong in childUrls (which hides them in the popup), though
+    # they are not candidates for heights or bestUrl.
+    renditions: list[str] = []
     pending_height: int | None = None
     expecting_uri = False
 
     for raw_line in text.lstrip("\ufeff").splitlines():
         line = raw_line.strip()
         if not line:
+            continue
+        if line.startswith("#EXT-X-MEDIA:"):
+            attributes = line[len("#EXT-X-MEDIA:"):]
+            uri = _MEDIA_URI.search(attributes)
+            if uri and uri.group(1) and _MEDIA_TYPE.search(_QUOTED.sub('""', attributes)):
+                renditions.append(urllib.parse.urljoin(base_url, uri.group(1)))
             continue
         if line.startswith("#EXT-X-STREAM-INF:"):
             pending_height = _resolution_height(line[len("#EXT-X-STREAM-INF:"):])
@@ -142,12 +154,13 @@ def parse_master_playlist(text: str, base_url: str) -> dict:
             expecting_uri = False
 
     heights = sorted({h for _, h in variants if h is not None}, reverse=True)
-    child_urls = list(dict.fromkeys(u for u, _ in variants))
+    variant_urls = list(dict.fromkeys(u for u, _ in variants))
+    child_urls = list(dict.fromkeys([*variant_urls, *renditions]))
     video_variants = [(u, h) for u, h in variants if h is not None]
     if video_variants:
         best_url: str | None = max(video_variants, key=lambda item: item[1])[0]
-    elif child_urls:
-        best_url = child_urls[0]
+    elif variant_urls:
+        best_url = variant_urls[0]
     else:
         best_url = None
     drm = any(_is_drm_key(attributes) for attributes in _KEY.findall(text))
@@ -311,7 +324,15 @@ def probe_hls(
     if remaining <= 0:
         raise TimeoutError("HLS probe timed out")
 
-    variant_addrs = pinned_addrs if (pinned_addrs is not None and best_url == url) else validate_public_url(best_url)
+    try:
+        variant_addrs = (
+            pinned_addrs if (pinned_addrs is not None and best_url == url) else validate_public_url(best_url)
+        )
+    except UnresolvableHostError as e:
+        # A variant host that doesn't resolve isn't fatal: yt-dlp only needs the master to list the
+        # stream. A refused (non-public) variant still raises, since that playlist is hostile.
+        log.debug("in-process HLS variant host unresolvable for %s: %s", best_url, e)
+        return None
     variant_cookies = (
         cookie_path
         if (cookie_path is not None and same_site is not None and same_site(url, best_url))
@@ -327,6 +348,9 @@ def probe_hls(
             pinned_addrs=variant_addrs,
             cancel_event=cancel_event,
         )
+    except UnresolvableHostError as e:
+        log.debug("in-process HLS variant host unresolvable for %s: %s", best_url, e)
+        return None
     except (FetchCancelled, ValueError):
         raise
     except Exception as e:

@@ -15,7 +15,13 @@ from bvd.hls import (
     parse_master_playlist,
     probe_hls,
 )
-from bvd.netguard import _FAILED_ADDRS, clear_dns_cache, clear_failed_addr_cache, validate_public_url
+from bvd.netguard import (
+    _FAILED_ADDRS,
+    UnresolvableHostError,
+    clear_dns_cache,
+    clear_failed_addr_cache,
+    validate_public_url,
+)
 
 MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n#EXTINF:6.0,\nc.ts\n#EXTINF:4.5,\nd.ts\n"
 
@@ -732,6 +738,28 @@ class ParseMasterPlaylistTest(unittest.TestCase):
         )
         self.assertFalse(parse_master_playlist(aes128, "https://cdn.example/m.m3u8")["drm"])
 
+    def test_audio_and_video_renditions_are_children_but_not_variants(self):
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="a1/prog.m3u8"\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Commentary",DEFAULT=NO\n'
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="sub",NAME="TYPE=AUDIO",URI="s1/prog.m3u8"\n'
+            '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="cam",NAME="Angle 2",URI="https://alt.example/cam2.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720,AUDIO="aud"\n'
+            "v720/prog.m3u8\n"
+        )
+        parsed = parse_master_playlist(master, "https://cdn.example/m/master.m3u8")
+        self.assertEqual(parsed["childUrls"], [
+            "https://cdn.example/m/v720/prog.m3u8",
+            "https://cdn.example/m/a1/prog.m3u8",
+            "https://alt.example/cam2.m3u8",
+        ])
+        self.assertEqual(parsed["heights"], [720])
+        self.assertEqual(parsed["bestUrl"], "https://cdn.example/m/v720/prog.m3u8")
+
+        audio_only = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="x",URI="a.m3u8"\n'
+        self.assertIsNone(parse_master_playlist(audio_only, "https://cdn.example/m.m3u8")["bestUrl"])
+
     def test_master_without_variant_uri_returns_none_best_url(self):
         master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
         parsed = parse_master_playlist(master, "https://cdn.example/m.m3u8")
@@ -872,13 +900,37 @@ class ProbeHlsTest(unittest.TestCase):
         routes = {"/evil.m3u8": (200, {}, evil_master)}
         port, _hits = self._start_server(routes)
         with self._patch_loopback_connect(port):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as cm:
                 probe_hls(
                     f"http://93.184.216.34:{port}/evil.m3u8",
                     {},
                     None,
                     pinned_addrs=("93.184.216.34",),
                 )
+        self.assertNotIsInstance(cm.exception, UnresolvableHostError)
+
+    def test_unresolvable_variant_host_falls_back_without_fetching_it(self):
+        # yt-dlp only needs the master to list the stream, so a variant host that doesn't resolve
+        # hands the probe to it (None) instead of failing it, as before in-process probing.
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            "http://unresolvable.invalid/v.m3u8\n"
+        ).encode()
+        routes = {"/m.m3u8": (200, {}, master)}
+        port, hits = self._start_server(routes)
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, *args, **kwargs):
+            if host == "unresolvable.invalid":
+                raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+            return real_getaddrinfo(host, *args, **kwargs)
+
+        with self._patch_loopback_connect(port), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            res = probe_hls(f"http://93.184.216.34:{port}/m.m3u8", {}, None, pinned_addrs=("93.184.216.34",))
+        self.assertIsNone(res)
+        self.assertEqual(hits, ["/m.m3u8"])
 
     def test_cookie_isolation_with_same_site_callback(self):
         master = (
