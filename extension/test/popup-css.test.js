@@ -49,7 +49,8 @@ test("prefers-reduced-motion disables .fill transitions and indeterminate slide 
   assert.match(indeterminateBlock, /\banimation\s*:\s*none\b/i);
   assert.match(indeterminateBlock, /\bleft\s*:\s*0\b/i);
   assert.match(indeterminateBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
-  assert.match(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
+  assert.match(indeterminateBlock, /\bbackground-image\s*:\s*repeating-linear-gradient\(/i);
+  assert.doesNotMatch(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
 });
 
 test(".banner.connecting uses calm card styling without an error border", () => {
