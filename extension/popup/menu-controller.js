@@ -4,7 +4,41 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
   let openKey = null;
   let openActiveIndex = -1;
   let nextId = 0;
+  let outsidePointerDown = false;
+  let deferredFocusClose = false;
+  let pointerCleanupTimer = null;
   const menus = new Map(); // item key -> { caret, menu, menuId, lastOpen }
+
+  function clearPointerCleanupTimer() {
+    if (pointerCleanupTimer !== null) {
+      clearTimeout(pointerCleanupTimer);
+      pointerCleanupTimer = null;
+    }
+  }
+
+  function clearDeferredClose() {
+    deferredFocusClose = false;
+    clearPointerCleanupTimer();
+  }
+
+  function resetPointerState() {
+    outsidePointerDown = false;
+    clearDeferredClose();
+  }
+
+  function schedulePointerCleanup() {
+    if (!outsidePointerDown) return;
+    clearPointerCleanupTimer();
+    pointerCleanupTimer = setTimeout(() => {
+      pointerCleanupTimer = null;
+      const shouldClose = deferredFocusClose;
+      outsidePointerDown = false;
+      deferredFocusClose = false;
+      if (shouldClose && openKey !== null) {
+        close();
+      }
+    }, 0);
+  }
 
   function getItems(menu) {
     return Array.from(menu.querySelectorAll('[role="menuitem"]'));
@@ -51,6 +85,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
   }
 
   function close({ restoreFocus = false } = {}) {
+    resetPointerState();
     if (openKey === null) return;
     const key = openKey;
     const entry = menus.get(key);
@@ -85,6 +120,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     const entry = menus.get(key);
     if (!entry || entry.caret.getAttribute("disabled") !== null) return;
     if (openKey !== null && openKey !== key) close();
+    resetPointerState();
     openKey = key;
     applyState(key);
     const scrolled = scrollMenuIntoView(entry.menu);
@@ -240,6 +276,7 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     if (openKey === key) {
       openKey = null;
       openActiveIndex = -1;
+      resetPointerState();
     }
     menus.delete(key);
   }
@@ -252,15 +289,38 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     return Boolean(entry && target && (entry.caret.contains?.(target) || entry.menu.contains?.(target)));
   }
 
-  function handleOutsideInteraction(e) {
-    if (openKey === null) return;
-    if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
-    close();
-  }
-
   if (doc) {
-    doc.addEventListener("click", handleOutsideInteraction);
-    doc.addEventListener("focusin", handleOutsideInteraction);
+    doc.addEventListener("pointerdown", (e) => {
+      if (openKey !== null && !isTargetInsideEntry(menus.get(openKey), e?.target)) {
+        outsidePointerDown = true;
+        clearDeferredClose();
+      } else {
+        resetPointerState();
+      }
+    }, true);
+
+    doc.addEventListener("pointerup", schedulePointerCleanup, true);
+    doc.addEventListener("pointercancel", schedulePointerCleanup, true);
+
+    doc.addEventListener("click", (e) => {
+      if (openKey === null) return;
+      if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
+      close();
+    });
+
+    doc.addEventListener("focusin", (e) => {
+      if (openKey === null) return;
+      if (isTargetInsideEntry(menus.get(openKey), e?.target)) return;
+      if (outsidePointerDown) {
+        deferredFocusClose = true;
+        return;
+      }
+      close();
+    });
+
+    doc.addEventListener("keydown", () => {
+      outsidePointerDown = false;
+    }, true);
 
     doc.addEventListener("keydown", (e) => {
       if (e?.key !== "Escape" || openKey === null) return;
@@ -268,6 +328,10 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
       e.preventDefault?.();
       e.stopPropagation?.();
       close({ restoreFocus: focusInside });
+    });
+
+    doc.defaultView?.addEventListener?.("blur", () => {
+      outsidePointerDown = false;
     });
   }
 
