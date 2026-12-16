@@ -257,39 +257,22 @@ export function createSiteMatcher({
   getTab,
   queryTabs,
   probe,
-  activeTabs = createActiveTabTracker({ queryTabs }),
+  activeTabs = createActiveTabTracker(),
 }) {
   activeTabs.subscribe({
     onPromote: (tabId) => scheduler.promoteTab(tabId),
     onDemote: (tabId) => scheduler.demoteTab(tabId),
   });
 
-  function isActiveTab(tabId) {
-    return activeTabs.isActiveTab(tabId);
-  }
-
-  function onTabActivated(activeInfo) {
-    activeTabs.onTabActivated(activeInfo);
-  }
-
-  function onTabRemoved(tabId) {
-    activeTabs.onTabRemoved(tabId);
-    scheduler.cancelTab(tabId);
-  }
-
   function onHelperDisconnected(reason) {
     scheduler.clear(reason);
-  }
-
-  function syncActiveTabs() {
-    return activeTabs.syncActiveTabs();
   }
 
   async function checkSite(tabId, frameId, url, { active } = {}) {
     if (!/^https?:/.test(url) || isLocalOrPrivateUrl(url)) return;
     const gen = scheduler.generation(tabId);
     const priority = matchPriority({
-      active: active !== undefined ? !!active : isActiveTab(tabId),
+      active: active !== undefined ? !!active : activeTabs.isActiveTab(tabId),
       frameId,
     });
     let extractor;
@@ -338,11 +321,7 @@ export function createSiteMatcher({
   }
 
   return {
-    isActiveTab,
-    onTabActivated,
-    onTabRemoved,
     onHelperDisconnected,
-    syncActiveTabs,
     checkSite,
     checkOpenTabs,
   };

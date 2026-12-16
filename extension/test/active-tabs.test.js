@@ -251,18 +251,14 @@ test("shared active tab tracker synchronizes siteMatcher and probeController wit
   // One startup syncActiveTabs call updates both controllers.
   await activeTabs.syncActiveTabs();
   assert.deepEqual(queryCalls, [{ active: true }]);
-  assert.equal(siteMatcher.isActiveTab(1), true);
-  assert.equal(probeController.isActiveTab(1), true);
-  assert.equal(siteMatcher.isActiveTab(2), false);
-  assert.equal(probeController.isActiveTab(2), false);
+  assert.equal(activeTabs.isActiveTab(1), true);
+  assert.equal(activeTabs.isActiveTab(2), false);
 
   // checkOpenTabs refreshes the shared tracker for both controllers.
   const openTabsPromise = siteMatcher.checkOpenTabs();
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(siteMatcher.isActiveTab(2), true);
-  assert.equal(probeController.isActiveTab(2), true);
-  assert.equal(siteMatcher.isActiveTab(1), false);
-  assert.equal(probeController.isActiveTab(1), false);
+  assert.equal(activeTabs.isActiveTab(2), true);
+  assert.equal(activeTabs.isActiveTab(1), false);
 
   matchPending.get("https://active.example/v").resolve(null);
   await new Promise((r) => setTimeout(r, 0));
@@ -280,10 +276,8 @@ test("shared active tab tracker synchronizes siteMatcher and probeController wit
   assert.deepEqual(probeStarted, ["https://cdn.example/1.m3u8"]);
 
   activeTabs.onTabActivated({ tabId: 3, windowId: 10 });
-  assert.equal(siteMatcher.isActiveTab(3), true);
-  assert.equal(probeController.isActiveTab(3), true);
-  assert.equal(siteMatcher.isActiveTab(2), false);
-  assert.equal(probeController.isActiveTab(2), false);
+  assert.equal(activeTabs.isActiveTab(3), true);
+  assert.equal(activeTabs.isActiveTab(2), false);
 
   // Removing tab 1 cancels its active probe and drains promoted tab 3 ahead of demoted tab 2.
   activeTabs.onTabRemoved(1);
