@@ -213,10 +213,6 @@ export class TabStore {
     return visibleItems([...(this._tabs.get(tabId)?.items.values() ?? [])]);
   }
 
-  count(tabId) {
-    return this.items(tabId).length;
-  }
-
   visibleAllItems() {
     return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
   }

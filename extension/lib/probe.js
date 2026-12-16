@@ -61,14 +61,6 @@ export function createProbeController({
     return scheduler.isActiveTab(tabId);
   }
 
-  function promoteTab(tabId) {
-    scheduler.promoteTab(tabId);
-  }
-
-  function demoteTab(tabId) {
-    scheduler.demoteTab(tabId);
-  }
-
   function onTabActivated({ tabId, windowId = 0 }) {
     const prevTabId = activeByWindow.get(windowId);
     if (prevTabId !== undefined && prevTabId !== tabId) {
@@ -206,8 +198,6 @@ export function createProbeController({
     cancelTab,
     clear,
     isActiveTab,
-    promoteTab,
-    demoteTab,
     onTabActivated,
     onTabRemoved,
     syncActiveTabs,

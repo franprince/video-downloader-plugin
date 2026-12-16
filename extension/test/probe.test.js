@@ -94,7 +94,7 @@ test("onStreamFound ignores local or private stream URLs", async () => {
 
   await controller.onStreamFound(1, { kind: "hls", url: "http://127.0.0.1:8080/live.m3u8", size: null }, {});
 
-  assert.equal(tabs.count(1), 0);
+  assert.equal(tabs.items(1).length, 0);
   assert.equal(tabs.get(1, "http://127.0.0.1:8080/live.m3u8"), undefined);
   assert.equal(thumbnails.length, 0);
   assert.equal(cookieCalls.length, 0);
@@ -124,12 +124,12 @@ test("onStreamFound skips duplicate URL check only when urlValidated is true", a
       { urlValidated: false },
     );
     assert.equal(parses, 1);
-    assert.equal(tabs.count(1), 1);
+    assert.equal(tabs.items(1).length, 1);
     assert.equal(tabs.get(1, "http://127.0.0.1:8080/live.m3u8"), undefined);
 
     await controller.onStreamFound(1, { kind: "hls", url: "http://localhost/live.m3u8", size: null }, {});
     assert.equal(parses, 2);
-    assert.equal(tabs.count(1), 1);
+    assert.equal(tabs.items(1).length, 1);
     assert.equal(tabs.get(1, "http://localhost/live.m3u8"), undefined);
   } finally {
     globalThis.URL = OriginalURL;
