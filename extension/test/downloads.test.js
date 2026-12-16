@@ -201,6 +201,47 @@ test("onChange fires", () => {
   assert.equal(calls, 2);
 });
 
+test("onChange passes progress metadata only on steady-state downloading ticks", () => {
+  const { store, create } = setup();
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  create();
+  store.apply({ event: "progress", downloadId: "d1", percent: 25.5, speed: 1_500_000, eta: 10 });
+  store.apply({ event: "progress", downloadId: "d1", percent: 50, speed: null });
+  store.apply({ event: "merging", downloadId: "d1" });
+  // Out-of-order progress after merging transitions state back to downloading -> full change.
+  store.apply({ event: "progress", downloadId: "d1", percent: 60, speed: 900_000 });
+  // Subsequent steady-state progress tick emits progress metadata again.
+  store.apply({ event: "progress", downloadId: "d1", percent: 75, speed: 1_200_000 });
+  store.apply({ event: "done", downloadId: "d1", path: "/x.mp4" });
+  store.dismiss("d1");
+
+  create();
+  store.apply({ event: "error", downloadId: "d2", message: "boom" });
+  create();
+  store.apply({ event: "cancelled", downloadId: "d3" });
+  create();
+  store.failActive("helper stopped");
+
+  assert.deepEqual(changes, [
+    undefined, // create d1
+    { type: "progress", downloadId: "d1", percent: 25.5, speed: 1_500_000 },
+    { type: "progress", downloadId: "d1", percent: 50, speed: null },
+    undefined, // merging
+    undefined, // out-of-order progress from merging -> downloading
+    { type: "progress", downloadId: "d1", percent: 75, speed: 1_200_000 },
+    undefined, // done
+    undefined, // dismiss
+    undefined, // create d2
+    undefined, // error
+    undefined, // create d3
+    undefined, // cancelled
+    undefined, // create d4
+    undefined, // failActive
+  ]);
+});
+
 test("cookies are never kept in the stored request", async () => {
   const { storage, create } = setup();
   const d = create({ cookies: [{ name: "sid", value: "secret" }] });

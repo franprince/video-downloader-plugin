@@ -291,11 +291,16 @@ async function mountPopup() {
     for (const fn of messageListeners) fn(msg);
   }
 
+  function emitProgress({ downloadId, percent, speed }) {
+    const msg = { type: "progress", downloadId, percent, speed };
+    for (const fn of messageListeners) fn(msg);
+  }
+
   function emitMessage(msg) {
     for (const fn of messageListeners) fn(msg);
   }
 
-  return { ...dom, sent, emitState, emitMessage };
+  return { ...dom, sent, emitState, emitProgress, emitMessage };
 }
 
 function makeDownload(id, extra = {}) {
@@ -792,6 +797,101 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   // 4. Removing all cards falls back to focusing the list container.
   emitState({ downloads: [], items: [] });
   assert.equal(doc.activeElement, list);
+});
+
+test("progress delta messages patch bar, fill, pct, and speed in place with zero DOM rebuilds", async () => {
+  const { list, counts, resetCounts, emitState, emitProgress } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("d1", { percent: 12.4, speed: 1_500_000 }),
+      makeDownload("d2", { percent: 50, speed: 4_000_000 }),
+    ],
+    items: [makeItem("v1")],
+  });
+
+  const card1 = list.children[1];
+  const img1 = card1.querySelector("img");
+  const cancel1 = card1.querySelector("button.danger");
+  const bar1 = card1.querySelector(".bar");
+  const fill1 = card1.querySelector(".fill");
+  const pct1 = card1.querySelector(".pct");
+  const speed1 = card1.querySelector(".speed");
+
+  const card2 = list.children[2];
+  const bar2 = card2.querySelector(".bar");
+  const bar2WritesBefore = bar2.writeCounts.setAttribute;
+
+  resetCounts();
+
+  emitProgress({ downloadId: "d1", percent: 67.8, speed: 3_400_000 });
+
+  assert.equal(list.children[1], card1);
+  assert.equal(card1.querySelector("img"), img1);
+  assert.equal(card1.querySelector("button.danger"), cancel1);
+  assert.equal(bar1.getAttribute("aria-valuenow"), "67");
+  assert.equal(fill1.getAttribute("style"), "width: 67.8%");
+  assert.equal(pct1.textContent, "67%");
+  assert.equal(speed1.textContent, "3.4 MB/s");
+  assert.equal(bar2.writeCounts.setAttribute, bar2WritesBefore);
+
+  // Unchanged progress delta skips redundant DOM writes.
+  const bar1Writes = bar1.writeCounts.setAttribute;
+  const fill1Writes = fill1.writeCounts.setAttribute;
+  const pct1Writes = pct1.writeCounts.textContent;
+  const speed1Writes = speed1.writeCounts.textContent;
+  emitProgress({ downloadId: "d1", percent: 67.8, speed: 3_400_000 });
+  assert.equal(bar1.writeCounts.setAttribute, bar1Writes);
+  assert.equal(fill1.writeCounts.setAttribute, fill1Writes);
+  assert.equal(pct1.writeCounts.textContent, pct1Writes);
+  assert.equal(speed1.writeCounts.textContent, speed1Writes);
+
+  // Clamping and null speed work identically to state patches.
+  emitProgress({ downloadId: "d1", percent: 150, speed: null });
+  assert.equal(bar1.getAttribute("aria-valuenow"), "100");
+  assert.equal(fill1.getAttribute("style"), "width: 100%");
+  assert.equal(pct1.textContent, "100%");
+  assert.equal(speed1.textContent, "");
+
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
+  assert.equal(counts.listAppend, 0);
+  assert.equal(counts.listInsertBefore, 0);
+});
+
+test("progress delta messages ignore pre-state ticks, unknown IDs, and non-downloading cards", async () => {
+  const { list, counts, resetCounts, emitState, emitProgress } = await mountPopup();
+
+  // Before initial state arrives.
+  resetCounts();
+  assert.doesNotThrow(() => emitProgress({ downloadId: "d1", percent: 10, speed: 1_000_000 }));
+  assert.equal(list.children.length, 0);
+  assert.equal(counts.createElement, 0);
+
+  emitState({
+    downloads: [
+      makeDownload("m1", { state: "merging" }),
+      makeDownload("done1", { state: "done", path: "/tmp/out.mp4" }),
+      makeDownload("err1", { state: "error", error: "Network failed" }),
+    ],
+  });
+
+  const mergingPct = list.children[1].querySelector(".pct");
+  const mergingBar = list.children[1].querySelector(".bar");
+  const mergingPctWrites = mergingPct.writeCounts.textContent;
+  const mergingBarWrites = mergingBar.writeCounts.setAttribute;
+
+  resetCounts();
+  assert.doesNotThrow(() => emitProgress({ downloadId: "unknown", percent: 20, speed: 500_000 }));
+  assert.doesNotThrow(() => emitProgress({ downloadId: "m1", percent: 55, speed: 500_000 }));
+  assert.doesNotThrow(() => emitProgress({ downloadId: "done1", percent: 80, speed: 500_000 }));
+  assert.doesNotThrow(() => emitProgress({ downloadId: "err1", percent: 90, speed: 500_000 }));
+
+  assert.equal(mergingPct.textContent, "Merging…");
+  assert.equal(mergingPct.writeCounts.textContent, mergingPctWrites);
+  assert.equal(mergingBar.writeCounts.setAttribute, mergingBarWrites);
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
 });
 
 test("renders grouped section headers, Clear finished action, and restores focus after clearing", async () => {
