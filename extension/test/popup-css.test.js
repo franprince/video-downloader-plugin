@@ -45,3 +45,21 @@ test("prefers-reduced-motion disables .fill transitions and indeterminate slide 
   assert.match(indeterminateBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
   assert.match(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
 });
+
+test(".banner.connecting uses calm card styling without an error border", () => {
+  const block = extractBlock(css, /\.banner\.connecting\s*\{/);
+  assert.match(block, /\bbackground\s*:\s*var\(--card\)/i);
+  assert.match(block, /\bborder-color\s*:\s*transparent\b/i);
+});
+
+test(".actions .reveal right-aligns Show in folder", () => {
+  const block = extractBlock(css, /\.actions\s+\.reveal\s*\{/);
+  assert.match(block, /\bmargin-left\s*:\s*auto\b/i);
+});
+
+test(".error.expanded removes the two-line clamp inline", () => {
+  const block = extractBlock(css, /\.error\.expanded\s*\{/);
+  assert.match(block, /\bdisplay\s*:\s*block\b/i);
+  assert.match(block, /-webkit-line-clamp\s*:\s*unset\b/i);
+  assert.match(block, /\boverflow\s*:\s*visible\b/i);
+});
