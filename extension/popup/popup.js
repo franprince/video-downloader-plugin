@@ -10,7 +10,7 @@ import {
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
 import { safeThumbnailDataUrl } from "../lib/popup-state.js";
-import { isLocalOrPrivateUrl } from "../lib/request.js";
+import { isLocalOrPrivateUrl, parseHttpUrl } from "../lib/request.js";
 import { buildSections } from "../lib/rows.js";
 import { createMenuController } from "./menu-controller.js";
 
@@ -83,14 +83,8 @@ function scopedButton(label, className, onclick, id, titleId, attrs = {}) {
 }
 
 export function safeThumbnailUrl(value) {
-  if (typeof value !== "string" || !value.trim()) return null;
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return isLocalOrPrivateUrl(parsed) ? null : parsed.href;
-  } catch {
-    return null;
-  }
+  const parsed = parseHttpUrl(value);
+  return parsed && !isLocalOrPrivateUrl(parsed) ? parsed.href : null;
 }
 
 function thumbnailImg(dataUrl, sourceUrl) {
@@ -141,6 +135,15 @@ function clearThumbnailObservations() {
   observedThumbnails.clear();
 }
 
+function ensureThumbnailMounted(entry, createImg, element = entry.element) {
+  const thumbBox = entry.refs?.thumbBox || element?.querySelector(".thumb");
+  if (!thumbBox || thumbBox.querySelector("img")) return true;
+  const img = createImg();
+  if (!img) return false;
+  thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+  return true;
+}
+
 function getThumbnailObserver() {
   if (thumbnailObserver) return thumbnailObserver;
   if (typeof IntersectionObserver !== "function") return null;
@@ -152,10 +155,7 @@ function getThumbnailObserver() {
         const rowEntry = observedThumbnails.get(ioEntry.target);
         if (!rowEntry || !currentHelperReady) continue;
         unobserveThumbnail(ioEntry.target);
-        const thumbBox = rowEntry.refs?.thumbBox || ioEntry.target.querySelector(".thumb");
-        if (!thumbBox || thumbBox.querySelector("img")) continue;
-        const img = requestThumbnail(rowEntry.thumbUrl, currentHelperReady);
-        if (img) thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+        ensureThumbnailMounted(rowEntry, () => requestThumbnail(rowEntry.thumbUrl, currentHelperReady), ioEntry.target);
       }
     },
     { root, rootMargin: THUMBNAIL_ROOT_MARGIN, threshold: 0 },
@@ -170,14 +170,7 @@ function scheduleThumbnail(entry, helperReady) {
     unobserveThumbnail(entry.element);
     return;
   }
-  const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
-  if (!thumbBox || thumbBox.querySelector("img")) {
-    unobserveThumbnail(entry.element);
-    return;
-  }
-  const cachedImg = cachedThumbnailImg(safeThumb);
-  if (cachedImg) {
-    thumbBox.insertBefore(cachedImg, thumbBox.childNodes[0] ?? null);
+  if (ensureThumbnailMounted(entry, () => cachedThumbnailImg(safeThumb))) {
     unobserveThumbnail(entry.element);
     return;
   }
@@ -213,10 +206,7 @@ function handleThumbnailResponse({ url, dataUrl }) {
   for (const entry of rendered.values()) {
     if (entry.thumbUrl !== url) continue;
     unobserveThumbnail(entry.element);
-    const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
-    if (!thumbBox || thumbBox.querySelector("img")) continue;
-    const img = thumbnailImg(safeData, url);
-    if (img) thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+    ensureThumbnailMounted(entry, () => thumbnailImg(safeData, url));
   }
 }
 
@@ -1088,24 +1078,10 @@ function render(state) {
   liveAnnouncer.announce(announcements);
 }
 
-function handleRevealError({ downloadId, message }) {
+function handleTransientDownloadError({ downloadId, message }, errorMap, fallbackMessage) {
   if (!downloadId) return;
-  const text = (typeof message === "string" && message.trim()) || "Could not open folder";
-  revealErrors.set(downloadId, text);
-  if (prevState) {
-    render(prevState);
-    const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
-    const title = download?.title || download?.request?.url || "Download";
-    liveAnnouncer.announce([{ politeness: "assertive", text: `${title}: ${text}` }]);
-  } else {
-    liveAnnouncer.announce([{ politeness: "assertive", text }]);
-  }
-}
-
-function handleCancelError({ downloadId, message }) {
-  if (!downloadId) return;
-  const text = (typeof message === "string" && message.trim()) || "Could not cancel download";
-  cancelErrors.set(downloadId, text);
+  const text = (typeof message === "string" && message.trim()) || fallbackMessage;
+  errorMap.set(downloadId, text);
   if (prevState) {
     render(prevState);
     const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
@@ -1152,9 +1128,9 @@ async function init() {
       const entry = rendered.get(`download:${msg.downloadId}`);
       if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
     } else if (msg.type === "reveal_error") {
-      handleRevealError(msg);
+      handleTransientDownloadError(msg, revealErrors, "Could not open folder");
     } else if (msg.type === "cancel_error") {
-      handleCancelError(msg);
+      handleTransientDownloadError(msg, cancelErrors, "Could not cancel download");
     } else if (msg.type === "thumbnail") {
       handleThumbnailResponse(msg);
     }
