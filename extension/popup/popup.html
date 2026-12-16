@@ -9,19 +9,21 @@
 <body>
   <header>
     <img src="../icons/icon32.png" alt="" width="18" height="18">
-    <span>Brave Video Downloader</span>
+    <h1>Brave Video Downloader</h1>
   </header>
-  <section id="banner" class="banner" hidden>
-    <p class="banner-message"></p>
-    <p class="banner-fix"><code></code></p>
-    <button type="button" class="secondary" id="reconnect">Try again</button>
-  </section>
-  <main id="list"></main>
-  <section id="empty" class="empty" hidden>
-    <img src="../icons/logo.svg" alt="" width="72" height="72">
-    <p>Waiting for media…</p>
-  </section>
-  <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-  <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  <main>
+    <section id="banner" class="banner" aria-label="Helper status" hidden>
+      <p class="banner-message"></p>
+      <p class="banner-fix"><code></code></p>
+      <button type="button" class="secondary" id="reconnect">Try again</button>
+    </section>
+    <ul id="list" class="card-list" role="list"></ul>
+    <section id="empty" class="empty" hidden>
+      <img src="../icons/logo.svg" alt="" width="72" height="72">
+      <p>Waiting for media…</p>
+    </section>
+    <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </main>
 </body>
 </html>
