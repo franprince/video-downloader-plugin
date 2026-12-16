@@ -170,10 +170,6 @@ export class TabStore {
     return this.items(tabId).length;
   }
 
-  allItems() {
-    return [...this._tabs].flatMap(([tabId, tab]) => [...tab.items.values()].map((item) => [tabId, item]));
-  }
-
   visibleAllItems() {
     return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
   }
