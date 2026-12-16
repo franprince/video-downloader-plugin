@@ -2,32 +2,46 @@
 
 import base64
 import binascii
-import errno
 import hmac
 import http.client
 import http.server
 import io
+import os
 import secrets
 import selectors
 import socket
 import threading
 import urllib.parse
-from collections import OrderedDict
 from collections.abc import Mapping
-import os
-import time
 
 from . import netguard
 
-_CONNECT_TIMEOUT = 15.0
-_CONNECT_STAGGER_DELAY = 0.25
-_FAILED_ADDR_TTL = 60.0
-_FAILED_ADDR_MAX_ENTRIES = 512
+_CONNECT_TIMEOUT = netguard._CONNECT_TIMEOUT
+_CONNECT_STAGGER_DELAY = netguard._CONNECT_STAGGER_DELAY
 _CLIENT_HEADER_TIMEOUT = 30.0  # a client that connects must send its request promptly
 _UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is established
 _TUNNEL_IDLE_TIMEOUT = 300.0
 _RELAY_CHUNK_BYTES = 64 * 1024
 _SERVER_POLL_INTERVAL = 0.05
+# Every probe and download shares this proxy, and each download opens up to 8 connections
+# (-N 8), so 64 refused fragments once ~8 downloads ran at once. 256 leaves room for ~30.
+_MAX_CONCURRENT_CONNECTIONS = 256
+_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
+_MAX_CHUNK_LINE_BYTES = 64 * 1024
+
+_OVERLOADED_BODY = b"Too many concurrent connections"
+_OVERLOADED_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n"
+    b"Content-Length: " + str(len(_OVERLOADED_BODY)).encode("ascii") + b"\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+    + _OVERLOADED_BODY
+)
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds _MAX_REQUEST_BODY_BYTES."""
 
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
@@ -68,192 +82,19 @@ def redact_proxy_credentials(text: str, proxy_url: str | None) -> str:
     return redacted
 
 
-def _abort_socket(sock: socket.socket) -> None:
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
-
-
-_FAILED_ADDRS_LOCK = threading.Lock()
-_FAILED_ADDRS: OrderedDict[tuple[str, int], float] = OrderedDict()
-
-
-def clear_failed_addr_cache() -> None:
-    """Clear short-lived connect failure memory (primarily for test isolation)."""
-    with _FAILED_ADDRS_LOCK:
-        _FAILED_ADDRS.clear()
-
-
-def _record_connect_failure(addr: str, port: int) -> None:
-    key = (addr, port)
-    now = time.monotonic()
-    with _FAILED_ADDRS_LOCK:
-        if len(_FAILED_ADDRS) >= _FAILED_ADDR_MAX_ENTRIES and key not in _FAILED_ADDRS:
-            expired = [k for k, exp in _FAILED_ADDRS.items() if exp <= now]
-            for k in expired:
-                del _FAILED_ADDRS[k]
-            while len(_FAILED_ADDRS) >= _FAILED_ADDR_MAX_ENTRIES:
-                _FAILED_ADDRS.popitem(last=False)
-        _FAILED_ADDRS[key] = now + _FAILED_ADDR_TTL
-        _FAILED_ADDRS.move_to_end(key)
-
-
-def _clear_connect_failure(addr: str, port: int) -> None:
-    with _FAILED_ADDRS_LOCK:
-        _FAILED_ADDRS.pop((addr, port), None)
-
-
-def _order_connect_candidates(addrs: tuple[str, ...], port: int) -> list[str]:
-    v6 = [addr for addr in addrs if ":" in addr]
-    v4 = [addr for addr in addrs if ":" not in addr]
-    interleaved: list[str] = []
-    i = 0
-    while i < len(v6) or i < len(v4):
-        if i < len(v6):
-            interleaved.append(v6[i])
-        if i < len(v4):
-            interleaved.append(v4[i])
-        i += 1
-
-    now = time.monotonic()
-    healthy: list[str] = []
-    failed: list[str] = []
-    with _FAILED_ADDRS_LOCK:
-        for addr in interleaved:
-            key = (addr, port)
-            exp = _FAILED_ADDRS.get(key)
-            if exp is not None:
-                if exp > now:
-                    failed.append(addr)
-                    continue
-                del _FAILED_ADDRS[key]
-            healthy.append(addr)
-    return healthy + failed
-
-
-def _apply_tcp_nodelay(sock: socket.socket) -> None:
-    try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError as e:
-        if e.errno != errno.ENOPROTOOPT:
-            _abort_socket(sock)
-            raise
+_abort_socket = netguard._abort_socket
+clear_failed_addr_cache = netguard.clear_failed_addr_cache
+_order_connect_candidates = netguard._order_connect_candidates
 
 
 def _connect_pinned(addrs: tuple[str, ...], port: int, timeout: float = _CONNECT_TIMEOUT) -> socket.socket:
     """Open a TCP socket directly to one of the already-validated public IP addresses."""
-    if not addrs:
-        raise OSError("no addresses to connect")
-
-    if len(addrs) == 1:
-        addr = addrs[0]
-        try:
-            sock = socket.create_connection((addr, port), timeout=timeout)
-            _apply_tcp_nodelay(sock)
-            _clear_connect_failure(addr, port)
-            return sock
-        except OSError:
-            _record_connect_failure(addr, port)
-            raise
-
-    candidates = _order_connect_candidates(addrs, port)
-    deadline = time.monotonic() + timeout
-    done_cond = threading.Condition()
-    winner: socket.socket | None = None
-    winner_index: int | None = None
-    last_err: OSError | None = None
-    completed_attempts = 0
-    cancelled = False
-    attempt_failed = [False] * len(candidates)
-
-    def _attempt(idx: int, addr: str, attempt_timeout: float) -> None:
-        nonlocal winner, winner_index, last_err, completed_attempts
-        sock: socket.socket | None = None
-        err: OSError | None = None
-        try:
-            sock = socket.create_connection((addr, port), timeout=attempt_timeout)
-            _apply_tcp_nodelay(sock)
-        except OSError as e:
-            sock = None
-            err = e
-
-        should_close = False
-        won = False
-        with done_cond:
-            completed_attempts += 1
-            if sock is not None:
-                if winner is None and not cancelled:
-                    winner = sock
-                    winner_index = idx
-                    won = True
-                    done_cond.notify_all()
-                else:
-                    should_close = True
-            else:
-                attempt_failed[idx] = True
-                if err is not None:
-                    last_err = err
-                done_cond.notify_all()
-
-        if should_close and sock is not None:
-            _abort_socket(sock)
-        elif won:
-            _clear_connect_failure(addr, port)
-        elif err is not None:
-            _record_connect_failure(addr, port)
-
-    launched = 0
-    for idx, addr in enumerate(candidates):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        t = threading.Thread(
-            target=_attempt,
-            args=(idx, addr, remaining),
-            name=f"bvd-connect-{idx}",
-            daemon=True,
-        )
-        t.start()
-        launched += 1
-
-        if idx + 1 < len(candidates):
-            stagger_deadline = min(deadline, time.monotonic() + _CONNECT_STAGGER_DELAY)
-            with done_cond:
-                while winner is None and not attempt_failed[idx]:
-                    wait_for = stagger_deadline - time.monotonic()
-                    if wait_for <= 0:
-                        break
-                    done_cond.wait(timeout=wait_for)
-                if winner is not None:
-                    break
-
-    with done_cond:
-        while winner is None and completed_attempts < launched:
-            wait_for = deadline - time.monotonic()
-            if wait_for <= 0:
-                break
-            done_cond.wait(timeout=wait_for)
-        cancelled = True
-        result_sock = winner
-        result_idx = winner_index
-        final_err = last_err
-
-    if result_sock is not None:
-        if result_idx is not None:
-            for failed_idx in range(result_idx):
-                _record_connect_failure(candidates[failed_idx], port)
-        return result_sock
-
-    for failed_idx in range(launched):
-        _record_connect_failure(candidates[failed_idx], port)
-    if final_err is not None:
-        raise final_err
-    raise TimeoutError(f"timed out connecting to {candidates!r} on port {port}")
+    return netguard.connect_pinned(
+        addrs,
+        port,
+        timeout=timeout,
+        stagger_delay=_CONNECT_STAGGER_DELAY,
+    )
 
 
 class _PinnedUpstreamHTTPConnection(http.client.HTTPConnection):
@@ -306,12 +147,47 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, server_address, handler_cls, *, expected_auth: bytes):
+    def __init__(
+        self,
+        server_address,
+        handler_cls,
+        *,
+        expected_auth: bytes,
+        max_connections: int | None = None,
+    ):
         self.expected_auth = expected_auth
         self._sockets_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
         self._closed = False
+        limit = _MAX_CONCURRENT_CONNECTIONS if max_connections is None else max_connections
+        self._conn_semaphore = threading.BoundedSemaphore(max(1, limit))
         super().__init__(server_address, handler_cls)
+
+    @staticmethod
+    def _reject_overloaded(request: socket.socket) -> None:
+        try:
+            request.setblocking(False)
+            request.send(_OVERLOADED_RESPONSE)
+        except OSError:
+            pass
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_semaphore.acquire(blocking=False):
+            self._reject_overloaded(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_semaphore.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
 
     def register_socket(self, sock: socket.socket) -> bool:
         with self._sockets_lock:
@@ -500,23 +376,33 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         transfer_encoding = self.headers.get("Transfer-Encoding", "")
         if "chunked" in transfer_encoding.lower():
             chunks: list[bytes] = []
+            total_bytes = 0
             while True:
-                line = self.rfile.readline()
+                line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
                 if not line:
                     raise ValueError("incomplete chunked request")
+                if len(line) > _MAX_CHUNK_LINE_BYTES:
+                    raise ValueError("chunk size line too long")
                 size_str = line.split(b";", 1)[0].strip()
                 size = int(size_str, 16)
+                if size < 0:
+                    raise ValueError("negative chunk size")
                 if size == 0:
                     # Drain trailer headers until blank line.
                     while True:
-                        trailer = self.rfile.readline()
+                        trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                        if len(trailer) > _MAX_CHUNK_LINE_BYTES:
+                            raise ValueError("chunk trailer line too long")
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
+                if size > _MAX_REQUEST_BODY_BYTES - total_bytes:
+                    raise _PayloadTooLargeError("Request body too large")
                 data = self._read_exact(size)
                 if len(data) != size:
                     raise ValueError("truncated chunked request")
                 chunks.append(data)
+                total_bytes += size
                 crlf = self._read_exact(2)
                 if crlf != b"\r\n":
                     raise ValueError("malformed chunk terminator")
@@ -528,6 +414,8 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         length = int(length_hdr)
         if length < 0:
             raise ValueError("negative Content-Length")
+        if length > _MAX_REQUEST_BODY_BYTES:
+            raise _PayloadTooLargeError("Request body too large")
         if length == 0:
             return b""
         data = self._read_exact(length)
@@ -556,6 +444,9 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             body = self._read_request_body()
+        except _PayloadTooLargeError as e:
+            self._send_plain(413, "Content Too Large", str(e))
+            return
         except ValueError as e:
             self._send_plain(400, "Bad Request", str(e))
             return

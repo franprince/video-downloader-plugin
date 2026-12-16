@@ -140,8 +140,7 @@ function card({ titleId, dismissId = null, thumbnail, helperReady = true, durati
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
-    requestThumbnail(safeThumb, helperReady),
-    duration ? el("span", { className: "duration" }, formatDuration(duration)) : null);
+    requestThumbnail(safeThumb, helperReady));
   const element = el("li", { className: "card" },
     thumbBox,
     el("div", { className: "body" },
@@ -150,6 +149,7 @@ function card({ titleId, dismissId = null, thumbnail, helperReady = true, durati
         el("span", { className: "tag" }, tag),
         qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
+      duration ? el("span", { className: "duration" }, formatDuration(duration)) : null,
       el("div", { className: actionsClass }, actions)),
     onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
   return { element, thumbBox, thumbUrl: safeThumb };
@@ -431,8 +431,11 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
     }
     case "cancelling": {
       const label = labelTarget ? `Cancelling ${labelTarget}` : "Cancelling download";
-      const { bar } = progressBar({ label, percent: d.percent });
-      const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
+      const { bar } = progressBar({
+        label,
+        percent: d.percent,
+        indeterminate: d.cancellingFrom === "merging",
+      });
       const cancellingBtn = scopedButton(
         "Cancelling…",
         "danger",
@@ -444,7 +447,7 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         { "aria-disabled": "true" },
       );
       return {
-        actions: [bar, speed, cancellingBtn],
+        actions: [bar, cancellingBtn],
         refs: {},
       };
     }
@@ -536,6 +539,7 @@ function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabl
   return {
     kind: "download",
     state: d.state,
+    cancellingFrom: d.cancellingFrom ?? null,
     error: d.error,
     path: d.path,
     title: d.title,

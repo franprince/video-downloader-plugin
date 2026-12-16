@@ -14,7 +14,6 @@ export class DownloadStore {
     this._storage = storage;
     this._now = now;
     this._downloads = new Map();
-    this._cancellingFrom = new Map();
     this._listeners = [];
   }
 
@@ -58,7 +57,6 @@ export class DownloadStore {
   }
 
   replace(oldDownloadId, params) {
-    this._cancellingFrom.delete(oldDownloadId);
     const removed = this._downloads.delete(oldDownloadId);
     const download = this._build(params);
     this._downloads.set(download.downloadId, download);
@@ -94,15 +92,14 @@ export class DownloadStore {
         d.state = "merging";
         break;
       case "done":
-        this._cancellingFrom.delete(d.downloadId);
+        delete d.cancellingFrom;
         Object.assign(d, { state: "done", path: event.path, percent: 100, finishedAt: this._now() });
         break;
       case "error":
-        this._cancellingFrom.delete(d.downloadId);
+        delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: event.message, finishedAt: this._now() });
         break;
       case "cancelled":
-        this._cancellingFrom.delete(d.downloadId);
         this._downloads.delete(d.downloadId);
         break;
       default:
@@ -115,7 +112,7 @@ export class DownloadStore {
   markCancelling(downloadId) {
     const d = this._downloads.get(downloadId);
     if (!d || (d.state !== "downloading" && d.state !== "merging")) return false;
-    this._cancellingFrom.set(downloadId, d.state);
+    d.cancellingFrom = d.state;
     d.state = "cancelling";
     this._changed();
     return true;
@@ -123,16 +120,15 @@ export class DownloadStore {
 
   revertCancelling(downloadId) {
     const d = this._downloads.get(downloadId);
-    const prevState = this._cancellingFrom.get(downloadId);
-    this._cancellingFrom.delete(downloadId);
     if (!d || d.state !== "cancelling") return false;
+    const prevState = d.cancellingFrom;
+    delete d.cancellingFrom;
     d.state = prevState || "downloading";
     this._changed();
     return true;
   }
 
   dismiss(downloadId) {
-    this._cancellingFrom.delete(downloadId);
     if (!this._downloads.delete(downloadId)) return;
     this._persist();
     this._changed();
@@ -155,7 +151,7 @@ export class DownloadStore {
     let changed = false;
     for (const d of this._downloads.values()) {
       if (d.state === "downloading" || d.state === "merging" || d.state === "cancelling") {
-        this._cancellingFrom.delete(d.downloadId);
+        delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: message, finishedAt: this._now() });
         changed = true;
       }

@@ -9,7 +9,7 @@ import unittest
 import urllib.parse
 from unittest import mock
 
-from bvd import netguard
+from bvd import netguard, proxy as proxy_mod
 from bvd.proxy import (
     SSRFGuardProxy,
     _connect_pinned,
@@ -418,6 +418,89 @@ class SSRFGuardProxyTest(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
 
+    def test_bounds_concurrent_idle_connections_and_recovers_after_close(self):
+        # Saturate a 64-connection proxy with 100 idle sockets (the production cap is larger).
+        with mock.patch("bvd.proxy._MAX_CONCURRENT_CONNECTIONS", 64):
+            self.proxy = SSRFGuardProxy()
+        self.addCleanup(self.proxy.close)
+        cap = 64
+        baseline_threads = threading.active_count()
+        sockets: list[socket.socket] = []
+        try:
+            for _ in range(100):
+                sock = socket.create_connection((self.proxy.host, self.proxy.port), timeout=5)
+                sock.settimeout(1.0)
+                sockets.append(sock)
+
+            # Give the accept loop a moment to process the burst of connections.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with self.proxy._server._sockets_lock:
+                    if len(self.proxy._server._active_sockets) >= cap:
+                        break
+                time.sleep(0.01)
+
+            spawned = threading.active_count() - baseline_threads
+            self.assertLessEqual(spawned, cap + 2)
+            self.assertLess(spawned, 100)
+
+            # An additional connection while saturated should receive 503 immediately without spawning a thread.
+            req = (
+                f"GET http://example.com/ HTTP/1.1\r\n"
+                f"Host: example.com\r\n"
+                f"Proxy-Authorization: {_auth_header(self.proxy.url)}\r\n\r\n"
+            ).encode("ascii")
+            resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 503 "), resp[:120])
+        finally:
+            for sock in sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        # Wait for the closed idle handlers to release their semaphore slots.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with self.proxy._server._sockets_lock:
+                if not self.proxy._server._active_sockets:
+                    break
+            time.sleep(0.01)
+
+        # Subsequent normal request must succeed once slots are released.
+        unauth_req = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        resp = _raw_proxy_request(self.proxy.host, self.proxy.port, unauth_req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 407 "), resp[:120])
+
+    def test_releases_concurrency_semaphore_when_thread_start_fails(self):
+        with mock.patch("bvd.proxy._MAX_CONCURRENT_CONNECTIONS", 1):
+            proxy = SSRFGuardProxy()
+            self.addCleanup(proxy.close)
+
+            real_start = threading.Thread.start
+            fail_once = [True]
+
+            def flaky_start(thread_self):
+                if fail_once[0]:
+                    fail_once[0] = False
+                    raise RuntimeError("simulated thread exhaustion")
+                return real_start(thread_self)
+
+            with mock.patch.object(threading.Thread, "start", flaky_start), \
+                 mock.patch.object(proxy._server, "handle_error") as mock_handle_error:
+                with socket.create_connection((proxy.host, proxy.port), timeout=5) as sock:
+                    sock.settimeout(2.0)
+                    try:
+                        self.assertEqual(sock.recv(1024), b"")
+                    except ConnectionError:
+                        pass
+                mock_handle_error.assert_called_once()
+
+            # The single semaphore slot must have been released so the next request succeeds.
+            unauth_req = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            resp = _raw_proxy_request(proxy.host, proxy.port, unauth_req)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 407 "), resp[:120])
+
 
 class _ScriptedUpstream:
     """A loopback TCP server that reads one request and then runs `respond(conn, request_bytes)`."""
@@ -621,6 +704,100 @@ class PlainHttpRelayTest(unittest.TestCase):
             self.assertEqual(idle.recv(1), b"")
         except ConnectionError:
             pass  # a reset is an equally clear close
+
+    def test_rejects_oversized_content_length_with_413_before_reading_body(self):
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        )
+        # Declare 12 MiB Content-Length without sending any body bytes; proxy must reject immediately.
+        oversized_len = 12 * 1024 * 1024
+        req = (
+            f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Content-Length: {oversized_len}\r\n\r\n"
+        ).encode("ascii")
+        resp = _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 413 "), resp[:120])
+        self.assertEqual(upstream.requests, [])
+
+    def test_allows_content_length_at_limit_and_rejects_one_byte_over(self):
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            body_length=16,
+        )
+        with mock.patch("bvd.proxy._MAX_REQUEST_BODY_BYTES", 16):
+            ok_req = (
+                f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+                f"Host: media.example:{upstream.port}\r\n"
+                f"Proxy-Authorization: {self.auth}\r\n"
+                f"Content-Length: 16\r\n\r\n"
+                f"{'a' * 16}"
+            ).encode("ascii")
+            ok_resp = _raw_proxy_request(self.proxy.host, self.proxy.port, ok_req)
+            self.assertTrue(ok_resp.startswith(b"HTTP/1.1 200 "), ok_resp[:120])
+
+            too_big_req = (
+                f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+                f"Host: media.example:{upstream.port}\r\n"
+                f"Proxy-Authorization: {self.auth}\r\n"
+                f"Content-Length: 17\r\n\r\n"
+            ).encode("ascii")
+            too_big_resp = _raw_proxy_request(self.proxy.host, self.proxy.port, too_big_req)
+            self.assertTrue(too_big_resp.startswith(b"HTTP/1.1 413 "), too_big_resp[:120])
+        self.assertEqual(len(upstream.requests), 1)
+
+    def test_rejects_oversized_chunked_single_chunk_and_cumulative_body_with_413(self):
+        upstream = self.upstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            body_length=10,
+        )
+        # Single huge chunk header (16 MiB) without sending chunk data must abort immediately with 413.
+        huge_chunk_req = (
+            f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+            f"Host: media.example:{upstream.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+            f"1000000\r\n"
+        ).encode("ascii")
+        resp = _raw_proxy_request(self.proxy.host, self.proxy.port, huge_chunk_req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 413 "), resp[:120])
+        self.assertEqual(upstream.requests, [])
+
+        with mock.patch("bvd.proxy._MAX_REQUEST_BODY_BYTES", 10):
+            # Cumulative chunks totaling 11 bytes (> 10) must be rejected with 413.
+            cumulative_over_req = (
+                f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+                f"Host: media.example:{upstream.port}\r\n"
+                f"Proxy-Authorization: {self.auth}\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+                f"6\r\n123456\r\n"
+                f"5\r\n78901\r\n"
+                f"0\r\n\r\n"
+            ).encode("ascii")
+            over_resp = _raw_proxy_request(self.proxy.host, self.proxy.port, cumulative_over_req)
+            self.assertTrue(over_resp.startswith(b"HTTP/1.1 413 "), over_resp[:120])
+            self.assertEqual(upstream.requests, [])
+
+            # Cumulative chunks totaling exactly 10 bytes must succeed.
+            cumulative_ok_req = (
+                f"POST http://media.example:{upstream.port}/upload HTTP/1.1\r\n"
+                f"Host: media.example:{upstream.port}\r\n"
+                f"Proxy-Authorization: {self.auth}\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+                f"6\r\n123456\r\n"
+                f"4\r\n7890\r\n"
+                f"0\r\n\r\n"
+            ).encode("ascii")
+            ok_resp = _raw_proxy_request(self.proxy.host, self.proxy.port, cumulative_ok_req)
+            self.assertTrue(ok_resp.startswith(b"HTTP/1.1 200 "), ok_resp[:120])
+            self.assertEqual(len(upstream.requests), 1)
+
+
+class ProxyConnectionCapTest(unittest.TestCase):
+    def test_cap_leaves_room_for_many_parallel_downloads(self):
+        # Probes and downloads share one proxy; each download uses up to 8 connections (-N 8).
+        self.assertGreaterEqual(proxy_mod._MAX_CONCURRENT_CONNECTIONS, 8 * 24)
 
 
 class ProxyHelpersTest(unittest.TestCase):

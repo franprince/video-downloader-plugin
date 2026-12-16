@@ -10,7 +10,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from .netguard import validate_public_url
+from .netguard import ConnectCancelled, connect_pinned, validate_public_url
 
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
@@ -112,15 +112,20 @@ def hls_summary(text: str) -> dict:
             "drm": drm}
 
 
-def _connect_pinned(addrs: tuple[str, ...], port: int, timeout, source_address):
-    last_err: OSError | None = None
-    for addr in addrs:
-        try:
-            return socket.create_connection((addr, port), timeout, source_address)
-        except OSError as e:
-            last_err = e
-    assert last_err is not None
-    raise last_err
+def _connect_pinned(
+    addrs: tuple[str, ...],
+    port: int,
+    timeout,
+    source_address,
+    cancel_event: threading.Event | None = None,
+):
+    return connect_pinned(
+        addrs,
+        port,
+        timeout=timeout,
+        source_address=source_address,
+        cancel_event=cancel_event,
+    )
 
 
 class _PinnedConnectionMixin:
@@ -134,7 +139,24 @@ class _PinnedConnectionMixin:
         if self._cancel_state is not None:
             self._cancel_state.check()
         sys.audit("http.client.connect", self, self.host, self.port)
-        self.sock = _connect_pinned(self._pinned_addrs, self.port, self.timeout, self.source_address)
+        try:
+            if self._cancel_state is not None:
+                self.sock = _connect_pinned(
+                    self._pinned_addrs,
+                    self.port,
+                    self.timeout,
+                    self.source_address,
+                    cancel_event=self._cancel_state.event,
+                )
+            else:
+                self.sock = _connect_pinned(
+                    self._pinned_addrs,
+                    self.port,
+                    self.timeout,
+                    self.source_address,
+                )
+        except ConnectCancelled as e:
+            raise FetchCancelled("HLS fetch cancelled") from e
         if self._cancel_state is not None:
             self._cancel_state.register_socket(self.sock)
         try:

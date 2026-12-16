@@ -170,6 +170,26 @@ test("projectDownload falls back to null when height is null or missing", () => 
   assert.equal(projectDownload(legacy).height, null);
 });
 
+test("projectDownload includes cancellingFrom only when state is cancelling", () => {
+  assert.equal("cancellingFrom" in projectDownload(fullDownload({ state: "downloading" })), false);
+  assert.equal("cancellingFrom" in projectDownload(fullDownload({ state: "merging" })), false);
+  assert.equal("cancellingFrom" in projectDownload(fullDownload({ state: "done", path: "/x.mp4" })), false);
+  assert.equal("cancellingFrom" in projectDownload(fullDownload({ state: "error", error: "boom" })), false);
+
+  assert.equal(
+    projectDownload(fullDownload({ state: "cancelling", cancellingFrom: "downloading" })).cancellingFrom,
+    "downloading",
+  );
+  assert.equal(
+    projectDownload(fullDownload({ state: "cancelling", cancellingFrom: "merging" })).cancellingFrom,
+    "merging",
+  );
+  assert.equal(
+    projectDownload(fullDownload({ state: "cancelling" })).cancellingFrom,
+    null,
+  );
+});
+
 test("default download projects top probed height while keeping request.height null", () => {
   const storage = { get: async () => ({}), set: async () => {} };
   const downloads = new DownloadStore({ storage, now: () => 1000 });

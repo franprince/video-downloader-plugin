@@ -847,10 +847,12 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
   assert.equal(liveAssertive.textContent, "");
   assert.equal(livePolite.textContent, "Connecting to helper…");
 
-  // ok with no rows -> shows empty state and hides banner
+  // ok with no rows -> shows empty state, hides banner, and announces recovery + revealed empty state politely
   emitState({ helper: { status: "ok", message: null, fix: null } });
   assert.equal(banner.hidden, true);
   assert.equal(empty.hidden, false);
+  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+  assert.equal(liveAssertive.textContent, "");
 });
 
 test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and announces politely", async () => {
@@ -1376,11 +1378,13 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
   assert.equal(c.downloadBtn.getAttribute("disabled"), "");
   assert.equal(c.showBtn.getAttribute("disabled"), "");
 
-  // 4. recovery to ok -> all helper-dependent buttons re-enable and restore normal titles and handlers
+  // 4. recovery to ok -> all helper-dependent buttons re-enable, polite recovery is announced, and assertive stays unchanged
   emitState({
     helper: { status: "ok", message: null, fix: null },
     ...fixture,
   });
+  assert.equal(livePolite.textContent, "Helper connected.");
+  assert.equal(liveAssertive.textContent, "Missing: yt-dlp. Install with: sudo dnf install yt-dlp");
   c = getControls();
   for (const btn of [c.cancelActive, c.cancelMerging, c.downloadBtn, c.caretBtn, c.retryItemBtn, c.showBtn, c.retryDlBtn]) {
     assert.equal(btn.getAttribute("disabled"), null);
@@ -1691,7 +1695,7 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
 
   // Transition to cancelling state
   emitState({
-    downloads: [{ ...activeDl, state: "cancelling" }],
+    downloads: [{ ...activeDl, state: "cancelling", cancellingFrom: "downloading" }],
     items: [item],
   });
 
@@ -1702,7 +1706,8 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
   assert.equal(cancellingBtn.getAttribute("disabled"), null);
   assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
   assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
-  assert.equal(cancellingCard.querySelector(".speed").textContent, "3.2 MB/s");
+  assert.equal(cancellingCard.querySelector(".bar").className, "bar");
+  assert.equal(cancellingCard.querySelector(".speed"), null);
   assert.equal(livePolite.textContent, "Keynote Stream: Cancelling…");
 
   // Focus stays on the inert Cancelling… button instead of jumping to another card's control,
@@ -1719,6 +1724,61 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
   // Removing the cancelling download announces Download cancelled politely
   emitState({ downloads: [], items: [item] });
   assert.equal(livePolite.textContent, "Keynote Stream: Download cancelled");
+});
+
+test("cancelling a merging download preserves the indeterminate Merging… bar, omits speed, and keeps focus", async () => {
+  const { doc, list, sent, livePolite, emitState } = await mountPopup();
+  const mergingDl = makeDownload("d-merge", {
+    state: "merging",
+    title: "Ocean Documentary",
+    percent: 100,
+    speed: 4_500_000,
+  });
+  const item = makeItem("https://example.com/other", { title: "Second Video" });
+
+  emitState({ downloads: [mergingDl], items: [item] });
+
+  const mergingCard = getCards(list)[0];
+  const cancelBtn = mergingCard.querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(cancelBtn.textContent, "Cancel");
+  assert.equal(mergingCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(mergingCard.querySelector(".pct").textContent, "Merging…");
+  cancelBtn.focus();
+  assert.equal(doc.activeElement, cancelBtn);
+
+  // Transition from merging to cancelling
+  emitState({
+    downloads: [{ ...mergingDl, state: "cancelling", cancellingFrom: "merging" }],
+    items: [item],
+  });
+
+  const cancellingCard = getCards(list)[0];
+  const cancellingBtn = cancellingCard.querySelector("button.danger");
+  const bar = cancellingCard.querySelector(".bar");
+  assert.ok(cancellingBtn);
+  assert.equal(cancellingBtn.textContent, "Cancelling…");
+  assert.equal(cancellingBtn.getAttribute("disabled"), null);
+  assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(bar.className, "bar indeterminate");
+  assert.equal(bar.getAttribute("aria-label"), "Cancelling Ocean Documentary");
+  assert.equal(bar.getAttribute("aria-valuetext"), "Merging");
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "Merging…");
+  assert.equal(cancellingCard.querySelector(".speed"), null);
+  assert.equal(livePolite.textContent, "Ocean Documentary: Cancelling…");
+
+  // Focus stays on the inert Cancelling… button and clicking it does not re-send cancel
+  assert.equal(doc.activeElement, cancellingBtn);
+  const sentBefore = sent.length;
+  cancellingBtn.click();
+  assert.equal(sent.length, sentBefore);
+
+  // If cancellation fails and reverts to merging, the indeterminate bar and Cancel button return
+  emitState({ downloads: [mergingDl], items: [item] });
+  const revertedCard = getCards(list)[0];
+  assert.equal(revertedCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(revertedCard.querySelector(".pct").textContent, "Merging…");
+  assert.equal(revertedCard.querySelector("button.danger").textContent, "Cancel");
 });
 
 test("cancel_error renders inline on active card, announces assertively, and clears on retry or terminal state", async () => {
@@ -2165,4 +2225,70 @@ test("card rebuild preserves focus on .caret and .dismiss buttons", async () => 
   const errDismiss2 = errCard2.querySelector("button.dismiss");
   assert.equal(errDismiss2.id, errDismiss1.id);
   assert.equal(doc.activeElement, errDismiss2);
+});
+
+test("duration badge renders inside .body between h3.title and .actions and is omitted when falsy", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const longItem = makeItem("long-item", {
+    title: "12-hour stream archive",
+    info: { duration: 45296, live: false, drm: false, heights: [1080, 720] },
+  });
+  const liveItem = makeItem("live-item", {
+    title: "Live Broadcast",
+    info: { duration: null, live: true, drm: false, heights: [] },
+  });
+  const probingItem = makeItem("probing-item", {
+    status: "probing",
+    title: "Loading Video",
+    info: null,
+  });
+  const doneDownload = makeDownload("dl-duration", {
+    state: "done",
+    title: "Saved Talk",
+    duration: 5420,
+    path: "/tmp/talk.mp4",
+  });
+  const zeroDurationDownload = makeDownload("dl-zero", {
+    state: "downloading",
+    title: "Unknown Length",
+    duration: 0,
+    percent: 25,
+  });
+
+  emitState({
+    downloads: [zeroDurationDownload, doneDownload],
+    items: [longItem, liveItem, probingItem],
+  });
+
+  const cards = getCards(list);
+  assert.equal(cards.length, 5);
+  // Section order: Active downloads (zeroDurationDownload), On this tab (longItem, liveItem, probingItem), Recent downloads (doneDownload)
+  const [activeZeroCard, longItemCard, liveCard, probingCard, doneCard] = cards;
+
+  // Cards with duration render span.duration inside .body between h3.title and .actions, never inside .thumb.
+  for (const [cardEl, expectedText] of [
+    [longItemCard, "12:34:56"],
+    [doneCard, "1:30:20"],
+  ]) {
+    assert.equal(cardEl.querySelector(".thumb").querySelector(".duration"), null);
+    const bodyChildren = cardEl.querySelector(".body").children;
+    assert.equal(bodyChildren.length, 3);
+    assert.equal(bodyChildren[0].tagName, "H3");
+    assert.equal(bodyChildren[0].hasClass("title"), true);
+    assert.equal(bodyChildren[1].tagName, "SPAN");
+    assert.equal(bodyChildren[1].hasClass("duration"), true);
+    assert.equal(bodyChildren[1].textContent, expectedText);
+    assert.equal(bodyChildren[2].tagName, "DIV");
+    assert.equal(bodyChildren[2].hasClass("actions"), true);
+  }
+
+  // Cards with falsy/missing duration omit .duration completely.
+  for (const cardEl of [activeZeroCard, liveCard, probingCard]) {
+    assert.equal(cardEl.querySelector(".duration"), null);
+    const bodyChildren = cardEl.querySelector(".body").children;
+    assert.equal(bodyChildren.length, 2);
+    assert.equal(bodyChildren[0].hasClass("title"), true);
+    assert.equal(bodyChildren[1].hasClass("actions"), true);
+  }
 });
