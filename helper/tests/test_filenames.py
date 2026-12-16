@@ -42,9 +42,6 @@ class UniquePathTest(unittest.TestCase):
         (self.d / "Clip (1).mp4").write_bytes(b"")
         self.assertEqual(unique_path(self.d, "Clip"), self.d / "Clip (2).mp4")
 
-    def test_unique_path_reserved(self):
-        self.assertEqual(unique_path(self.d, "Clip", reserved={self.d / "Clip.mp4"}), self.d / "Clip (1).mp4")
-
 
 if __name__ == "__main__":
     unittest.main()

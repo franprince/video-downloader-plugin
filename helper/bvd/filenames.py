@@ -1,7 +1,6 @@
 """Output filenames: keep the title as it is, minus what Linux can't store."""
 
 import re
-from collections.abc import Collection
 from pathlib import Path
 
 # ext4 allows 255 bytes per name. 200 leaves room for " (99)", ".mp4" and the
@@ -24,10 +23,10 @@ def sanitize_title(title: str | None, max_bytes: int = DEFAULT_MAX_BYTES) -> str
     return text or "video"
 
 
-def unique_path(directory: Path, stem: str, reserved: Collection[Path] = ()) -> Path:
+def unique_path(directory: Path, stem: str) -> Path:
     candidate = directory / f"{stem}.mp4"
     n = 1
-    while candidate.exists() or candidate in reserved:
+    while candidate.exists():
         candidate = directory / f"{stem} ({n}).mp4"
         n += 1
     return candidate
