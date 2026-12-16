@@ -1089,6 +1089,22 @@ function render(state) {
   liveAnnouncer.announce(announcements);
 }
 
+function applyProgress(msg) {
+  if (!msg?.downloadId) return;
+  const entry = rendered.get(`download:${msg.downloadId}`);
+  if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
+  if (!prevState || !Array.isArray(prevState.downloads)) return;
+  const index = prevState.downloads.findIndex((d) => d.downloadId === msg.downloadId);
+  if (index === -1) return;
+  const current = prevState.downloads[index];
+  if (current.state !== "downloading") return;
+  const nextPercent = clampPercent(msg.percent);
+  if (clampPercent(current.percent) === nextPercent && current.speed === msg.speed) return;
+  const downloads = prevState.downloads.slice();
+  downloads[index] = { ...current, percent: nextPercent, speed: msg.speed };
+  prevState = { ...prevState, downloads };
+}
+
 function handleTransientDownloadError({ downloadId, message }, errorMap, fallbackMessage) {
   if (!downloadId) return;
   const text = (typeof message === "string" && message.trim()) || fallbackMessage;
@@ -1142,8 +1158,7 @@ async function init() {
     if (msg.type === "state") {
       render(msg);
     } else if (msg.type === "progress") {
-      const entry = rendered.get(`download:${msg.downloadId}`);
-      if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
+      applyProgress(msg);
     } else if (msg.type === "reveal_error") {
       handleTransientDownloadError(msg, revealErrors, "Could not open folder");
     } else if (msg.type === "cancel_error") {

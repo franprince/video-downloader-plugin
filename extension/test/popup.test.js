@@ -705,6 +705,95 @@ test("progress delta messages ignore pre-state ticks, unknown IDs, and non-downl
   assert.equal(counts.replaceWith, 0);
 });
 
+test("progress updates persist in cached state across reveal_error, cancel_error, and retry clicks without mutating fixtures", async () => {
+  const { list, emitState, emitProgress, emitMessage } = await mountPopup();
+
+  const activeDl = makeDownload("d-active", {
+    state: "downloading",
+    title: "Live Session",
+    percent: 0,
+    speed: 0,
+  });
+  const doneDl = makeDownload("d-done", {
+    state: "done",
+    title: "Saved Clip",
+    path: "/tmp/saved.mp4",
+  });
+  const downloadsFixture = [activeDl, doneDl];
+
+  emitState({ downloads: downloadsFixture });
+
+  const assertActiveProgress = (expectedPercent, expectedAria, expectedPct, expectedSpeed) => {
+    const activeCard = getCards(list)[0];
+    const bar = activeCard.querySelector(".bar");
+    const fill = activeCard.querySelector(".fill");
+    const pct = activeCard.querySelector(".pct");
+    const speed = activeCard.querySelector(".speed");
+    assert.equal(bar.getAttribute("aria-valuenow"), expectedAria);
+    assert.equal(fill.getAttribute("style"), `transform: scaleX(${expectedPercent / 100})`);
+    assert.equal(pct.textContent, expectedPct);
+    assert.equal(speed.textContent, expectedSpeed);
+  };
+
+  // 1. Progress update followed by reveal_error on another card (patches unchanged active card).
+  emitProgress({ downloadId: "d-active", percent: 62.4, speed: 3_200_000 });
+  assertActiveProgress(62.4, "62", "62%", "3.2 MB/s");
+
+  const activeCardBeforeRevealErr = getCards(list)[0];
+  const barWritesBefore = activeCardBeforeRevealErr.querySelector(".bar").writeCounts.setAttribute;
+  const fillWritesBefore = activeCardBeforeRevealErr.querySelector(".fill").writeCounts.setAttribute;
+  const pctWritesBefore = activeCardBeforeRevealErr.querySelector(".pct").writeCounts.textContent;
+  const speedWritesBefore = activeCardBeforeRevealErr.querySelector(".speed").writeCounts.textContent;
+
+  emitMessage({ type: "reveal_error", downloadId: "d-done", message: "Folder not found" });
+  assert.equal(getCards(list)[1].querySelector(".reveal-error").textContent, "Folder not found");
+  assertActiveProgress(62.4, "62", "62%", "3.2 MB/s");
+  assert.equal(getCards(list)[0], activeCardBeforeRevealErr);
+  assert.equal(activeCardBeforeRevealErr.querySelector(".bar").writeCounts.setAttribute, barWritesBefore);
+  assert.equal(activeCardBeforeRevealErr.querySelector(".fill").writeCounts.setAttribute, fillWritesBefore);
+  assert.equal(activeCardBeforeRevealErr.querySelector(".pct").writeCounts.textContent, pctWritesBefore);
+  assert.equal(activeCardBeforeRevealErr.querySelector(".speed").writeCounts.textContent, speedWritesBefore);
+
+  // 2. Further progress followed by Show in folder retry click (clears reveal_error and rerenders).
+  emitProgress({ downloadId: "d-active", percent: 75.6, speed: 4_100_000 });
+  assertActiveProgress(75.6, "75", "75%", "4.1 MB/s");
+
+  getCards(list)[1].querySelector("button.reveal").click();
+  assert.equal(getCards(list)[1].querySelector(".reveal-error"), null);
+  assertActiveProgress(75.6, "75", "75%", "4.1 MB/s");
+
+  // 3. Further progress followed by cancel_error on the active card itself (rebuilds active card).
+  emitProgress({ downloadId: "d-active", percent: 84.9, speed: 2_500_000 });
+  assertActiveProgress(84.9, "84", "84%", "2.5 MB/s");
+
+  emitMessage({ type: "cancel_error", downloadId: "d-active", message: "Helper disconnected" });
+  assert.equal(getCards(list)[0].querySelector(".cancel-error").textContent, "Helper disconnected");
+  assertActiveProgress(84.9, "84", "84%", "2.5 MB/s");
+
+  // 4. Further progress followed by Cancel retry click (clears cancel_error and rebuilds active card).
+  emitProgress({ downloadId: "d-active", percent: 91.2, speed: 5_000_000 });
+  assertActiveProgress(91.2, "91", "91%", "5.0 MB/s");
+
+  getCards(list)[0].querySelector("button.danger").click();
+  assert.equal(getCards(list)[0].querySelector(".cancel-error"), null);
+  assertActiveProgress(91.2, "91", "91%", "5.0 MB/s");
+
+  // 5. Out-of-bounds / non-finite percent and null/0 speed stay clamped/empty across rerenders.
+  emitProgress({ downloadId: "d-active", percent: 150, speed: null });
+  emitMessage({ type: "reveal_error", downloadId: "d-done", message: "Permission denied" });
+  assertActiveProgress(100, "100", "100%", "");
+
+  emitProgress({ downloadId: "d-active", percent: Number.NaN, speed: 0 });
+  emitMessage({ type: "cancel_error", downloadId: "d-active", message: "Busy" });
+  assertActiveProgress(0, "0", "0%", "");
+
+  // Caller-owned fixture objects and array are never mutated.
+  assert.equal(activeDl.percent, 0);
+  assert.equal(activeDl.speed, 0);
+  assert.equal(downloadsFixture[0], activeDl);
+  assert.equal(downloadsFixture[1], doneDl);
+});
+
 test("renders labeled section regions with dedicated card lists, Clear finished action, and restores focus after clearing", async () => {
   const { doc, list, empty, sent, emitState } = await mountPopup();
 
