@@ -300,12 +300,16 @@ test(".duration renders as an in-flow pill without absolute thumbnail positionin
   assert.match(block, /\bborder\s*:\s*1px\s+solid\s+transparent\b/i);
 });
 
-test("body preserves 420px auto-sizing while bounding width and height to the viewport", () => {
+test("body keeps a fixed 420px width and 580px height cap so the popup sizes to it", () => {
   const block = extractBlock(css, /(?:^|\n)\s*body\s*\{/);
   assert.equal(parsePx(block, "width"), 420);
-  assert.match(block, /\bmax-width\s*:\s*100vw\b/i);
-  assert.match(block, /\bmax-height\s*:\s*min\(\s*580px\s*,\s*100vh\s*\)/i);
+  assert.equal(parsePx(block, "max-height"), 580);
   assert.match(block, /\boverflow\s*:\s*hidden\b/i);
+});
+
+test("popup CSS avoids viewport units, which collapse an auto-sized extension popup", () => {
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(withoutComments, /\d(?:vw|vh|vmin|vmax|dvh|svh|lvh|dvw|svw|lvw)\b/i);
 });
 
 test(".split wraps within container width to avoid horizontal overflow", () => {
