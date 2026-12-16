@@ -3,6 +3,7 @@
 import errno
 import logging
 import os
+import re
 import shutil
 import signal
 import stat
@@ -13,16 +14,18 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from .commands import build_download_cmd
+from .commands import build_download_cmd, validate_download_request
 from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
 from .probe import is_drm_error, short_error
 from .progress import ProgressTracker
+from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+_DOWNLOAD_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 DRM_MESSAGE = "DRM-protected — can't be downloaded"
 
 
@@ -37,18 +40,22 @@ class _Download:
 
 class DownloadManager:
     def __init__(self, emit: Callable[[dict], None], downloads_dir: Path, work_dir: Path,
-                 ytdlp_cmd: Sequence[str] = ("yt-dlp",)):
+                 ytdlp_cmd: Sequence[str] = ("yt-dlp",), *, proxy_url: str | None = None):
         self._emit = emit
         self._downloads_dir = downloads_dir
         self._work_dir = work_dir
         self._ytdlp_cmd = list(ytdlp_cmd)
+        self._proxy_url = proxy_url
         self._lock = threading.Lock()
         self._active: dict[str, _Download] = {}
 
     def start(self, req: dict) -> None:
-        download_id = req["downloadId"]
+        download_id = req.get("downloadId")
+        temp_dir = _resolve_download_temp(download_id, self._work_dir)
         with self._lock:
-            download = _Download(req, self._work_dir / download_id)
+            if download_id in self._active:
+                raise ValueError(f"download already active: {download_id}")
+            download = _Download(req, temp_dir)
             self._active[download_id] = download
         threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
@@ -127,7 +134,11 @@ class DownloadManager:
             log.exception("download %s crashed", download.req.get("downloadId"))
             self._send(download, {"event": "error", "message": f"Helper error: {e}"})
         finally:
-            shutil.rmtree(download.temp, ignore_errors=True)
+            if _is_safe_work_child(download.temp, self._work_dir):
+                shutil.rmtree(download.temp, ignore_errors=True)
+            else:
+                log.warning("refusing to remove unsafe download temp path %s for %s",
+                            download.temp, download.req.get("downloadId"))
             with self._lock:
                 self._active.pop(download.req["downloadId"], None)
 
@@ -135,47 +146,82 @@ class DownloadManager:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
         try:
             validate_public_url(download.req["url"])
+            validate_download_request(download.req)  # before a proxy is started for it
         except ValueError as e:
             log.warning("refusing to download %s: %s", download.req.get("url"), e)
             return False, str(e)
-        cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
-        tracker = ProgressTracker()
-        other_lines: deque[str] = deque(maxlen=50)
-        done_path = None
-        with self._lock:
-            if download.cancelled:
-                return False, ""
-            download.process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
-                encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        stderr_lines: deque[str] = deque(maxlen=50)
-        stderr_thread = threading.Thread(
-            target=_drain_stream,
-            args=(download.process.stderr, stderr_lines),
-            name=f"stderr-{download.req['downloadId']}",
-            daemon=True,
-        )
-        stderr_thread.start()
+        ephemeral_proxy = SSRFGuardProxy() if self._proxy_url is None else None
+        active_proxy_url = self._proxy_url if self._proxy_url is not None else ephemeral_proxy.url
         try:
-            with download.process.stdout as stdout:
-                for line in stdout:
-                    event = tracker.feed(line)
-                    if event is None:
-                        other_lines.append(line)
-                        continue
-                    if event["event"] == "done":
-                        done_path = event["path"]  # still in the temp dir; reported once it's placed
-                    elif not download.cancelled:
-                        self._send(download, event)
+            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
+                                     proxy_url=active_proxy_url)
+            tracker = ProgressTracker()
+            other_lines: deque[str] = deque(maxlen=50)
+            done_path = None
+            with self._lock:
+                if download.cancelled:
+                    return False, ""
+                download.process = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                    encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
+                    env={**proxy_env(active_proxy_url), "PYTHONUNBUFFERED": "1"})
+            stderr_lines: deque[str] = deque(maxlen=50)
+            stderr_thread = threading.Thread(
+                target=_drain_stream,
+                args=(download.process.stderr, stderr_lines),
+                name=f"stderr-{download.req['downloadId']}",
+                daemon=True,
+            )
+            stderr_thread.start()
+            try:
+                with download.process.stdout as stdout:
+                    for line in stdout:
+                        event = tracker.feed(line)
+                        if event is None:
+                            other_lines.append(line)
+                            continue
+                        if event["event"] == "done":
+                            done_path = event["path"]  # still in the temp dir; reported once it's placed
+                        elif not download.cancelled:
+                            self._send(download, event)
+            finally:
+                stderr_thread.join()
+            code = download.process.wait()
+            if code == 0 and done_path:
+                return True, done_path
+            if code == 0:
+                return False, "yt-dlp finished without producing a file"
+            output = redact_proxy_credentials("".join(other_lines) + "".join(stderr_lines), active_proxy_url)
+            return False, short_error(output)
         finally:
-            stderr_thread.join()
-        code = download.process.wait()
-        if code == 0 and done_path:
-            return True, done_path
-        if code == 0:
-            return False, "yt-dlp finished without producing a file"
-        return False, short_error("".join(other_lines) + "".join(stderr_lines))
+            if ephemeral_proxy is not None:
+                ephemeral_proxy.close()
+
+
+def _resolve_download_temp(download_id: object, work_dir: Path) -> Path:
+    """Validate downloadId and return its direct child directory inside work_dir."""
+    if not isinstance(download_id, str) or not _DOWNLOAD_ID_RE.fullmatch(download_id):
+        raise ValueError("invalid downloadId")
+    work_root = work_dir.resolve()
+    raw_candidate = work_root / download_id
+    if raw_candidate.is_symlink():
+        raise ValueError("invalid downloadId: temp path is a symlink")
+    candidate = raw_candidate.resolve()
+    if candidate.parent != work_root or not candidate.is_relative_to(work_root):
+        raise ValueError("invalid downloadId: temp path escapes work_dir")
+    return candidate
+
+
+def _is_safe_work_child(path: Path, work_dir: Path) -> bool:
+    """Return True only if path is a non-symlink direct child inside resolved work_dir."""
+    try:
+        if path.is_symlink():
+            return False
+        work_root = work_dir.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved.parent == work_root and resolved.is_relative_to(work_root)
 
 
 def _drain_stream(stream, sink: deque[str]) -> None:

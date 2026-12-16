@@ -18,6 +18,7 @@ from .env import cache_dir, downloads_dir, find_tools
 from .framing import FramingError, MessageTooLarge, read_message, write_message
 from . import matching
 from .probe import run_probe
+from .proxy import SSRFGuardProxy
 from .reveal import reveal
 
 log = logging.getLogger(__name__)
@@ -62,7 +63,8 @@ class Host:
         ]
         for thread in self._probe_threads:
             thread.start()
-        self._manager = DownloadManager(self._send, downloads_dir, work_dir, ytdlp_cmd)
+        self._proxy = SSRFGuardProxy()
+        self._manager = DownloadManager(self._send, downloads_dir, work_dir, ytdlp_cmd, proxy_url=self._proxy.url)
         self._inline: dict[str, Callable[[dict], dict]] = {
             "hello": self._hello,
             "download": self._download,
@@ -88,6 +90,7 @@ class Host:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
             self._manager.cancel_all()
             self._shutdown_probes()
+            self._proxy.close()
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             self._match_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(self._work_dir, ignore_errors=True)
@@ -223,7 +226,7 @@ class Host:
         return {"extractor": matching.match_url(msg["url"])}
 
     def _probe(self, msg: dict, cancel_event: threading.Event | None = None) -> dict:
-        return run_probe(msg, self._work_dir, self._ytdlp_cmd, cancel_event=cancel_event)
+        return run_probe(msg, self._work_dir, self._ytdlp_cmd, cancel_event=cancel_event, proxy_url=self._proxy.url)
 
     def _download(self, msg: dict) -> dict:
         self._manager.start(msg)
@@ -242,7 +245,16 @@ class Host:
         return {}
 
     def _reveal(self, msg: dict) -> dict:
-        reveal(Path(msg["path"]))
+        raw_path = msg.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("reveal path is required")
+        downloads_root = self._downloads_dir.resolve(strict=True)
+        resolved = Path(raw_path).resolve(strict=True)
+        if not resolved.is_relative_to(downloads_root):
+            raise ValueError("path is outside downloads directory")
+        if not resolved.is_file():
+            raise ValueError("path is not a regular file")
+        reveal(resolved)
         return {}
 
 

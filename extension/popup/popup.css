@@ -10,7 +10,9 @@
   --danger-hover: #d0343a;
   --error-text: #ff8086;
   --success-text: #4de082;
-  --track: #3a3c42;
+  --track: #141518;
+  --progress-fill: #2563eb;
+  --bar-border: #80848e;
   --tag: #45474e;
   --radius: 10px;
   color-scheme: dark;
@@ -286,11 +288,12 @@ button:focus-visible {
   position: relative;
   flex: 1;
   height: 20px;
+  border: 1px solid var(--bar-border);
   border-radius: 5px;
   background: var(--track);
   overflow: hidden;
 }
-.fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); transition: width 0.3s; }
+.fill { position: absolute; inset: 0 auto 0 0; background: var(--progress-fill); transition: width 0.3s; }
 .bar.indeterminate .fill {
   width: 35%;
   animation: slide 1.2s ease-in-out infinite;
@@ -303,7 +306,14 @@ button:focus-visible {
     animation: none;
     left: 0;
     width: 100%;
-    opacity: 0.45;
+    /* Fill against track, so the stripes are visible and a static bar doesn't read as 100%. */
+    background-image: repeating-linear-gradient(
+      -45deg,
+      var(--progress-fill),
+      var(--progress-fill) 8px,
+      var(--track) 8px,
+      var(--track) 16px
+    );
   }
 }
 .pct {
@@ -313,7 +323,7 @@ button:focus-visible {
   color: #fff;
   font-size: 11px;
   font-weight: 700;
-  line-height: 20px;
+  line-height: 18px;
   font-variant-numeric: tabular-nums;
 }
 .speed { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; min-width: 58px; text-align: right; }

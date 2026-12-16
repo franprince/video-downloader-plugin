@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from bvd.hls import fetch_text as real_fetch_text
-from bvd.probe import is_same_site, run_probe, vimeo_player_url
+from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 _REAL_GETADDRINFO = socket.getaddrinfo
@@ -218,6 +218,71 @@ class RunProbeTest(unittest.TestCase):
         self.assertIn("non-public", reply["error"])
         self.assertFalse(self.log.exists())
 
+    def test_rejects_disallowed_headers_and_control_chars_without_spawning_ytdlp(self):
+        cases = (
+            req(headers={"X-Injected": "val\r\nX-Extra: 1"}),
+            req(referer="https://vimeo.com/page\r\nX-Ref: 1"),
+            req(headers={"Origin": "https://vimeo.com\x00"}),
+        )
+        for bad_req in cases:
+            with self.subTest(bad_req=bad_req):
+                reply = self.run_probe("probe-ok", bad_req)
+                self.assertFalse(reply["ok"])
+                self.assertFalse(reply["drm"])
+        self.assertFalse(self.log.exists())
+
+    def test_hls_details_validates_and_canonicalizes_headers(self):
+        from bvd.probe import _add_hls_details
+
+        info = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                             "url": "https://cdn.bitfan.net/720.m3u8"}]}
+        summary = {"childUrls": ["https://cdn.bitfan.net/720.m3u8"], "live": False, "duration": None, "drm": False}
+
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary,
+                info,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "headers": {"origin": "https://bitfan.net", "user-agent": "UA"},
+                    "referer": "https://www.bitfan.net/live/1",
+                },
+                None,
+            )
+        self.assertEqual(
+            fetch.call_args.args[1],
+            {"Origin": "https://bitfan.net", "User-Agent": "UA", "Referer": "https://www.bitfan.net/live/1"},
+        )
+
+        with mock.patch("bvd.probe.fetch_text") as fetch:
+            _add_hls_details(
+                summary,
+                info,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "headers": {"X-Injected": "1"},
+                    "referer": "https://www.bitfan.net/live/1",
+                },
+                None,
+            )
+        fetch.assert_not_called()
+
+        with mock.patch("bvd.probe.fetch_text") as fetch:
+            _add_hls_details(
+                summary,
+                info,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "headers": {},
+                    "referer": "https://www.bitfan.net/live/1\r\nX-Ref: 1",
+                },
+                None,
+            )
+        fetch.assert_not_called()
+
     def test_hls_details_skips_non_public_format_url(self):
         with mock.patch("bvd.probe.fetch_text") as fetch, \
              mock.patch("bvd.netguard.socket.getaddrinfo",
@@ -225,6 +290,25 @@ class RunProbeTest(unittest.TestCase):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
+
+    def test_probe_passes_proxy_flag_and_env(self):
+        proxy = "http://bvd:testsecret@127.0.0.1:44444"
+        seen_env = {}
+        real_popen = __import__("subprocess").Popen
+
+        def spy_popen(cmd, *args, **kwargs):
+            seen_env.update(kwargs.get("env") or {})
+            return real_popen(cmd, *args, **kwargs)
+
+        with mock.patch("bvd.probe.subprocess.Popen", side_effect=spy_popen):
+            reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"), proxy_url=proxy)
+        self.assertTrue(reply["ok"])
+        call = self.calls()[0]
+        self.assertIn("--proxy", call)
+        self.assertEqual(call[call.index("--proxy") + 1], proxy)
+        self.assertEqual(seen_env.get("HTTP_PROXY"), proxy)
+        self.assertEqual(seen_env.get("HTTPS_PROXY"), proxy)
+        self.assertEqual(seen_env.get("NO_PROXY"), "")
 
     def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
         class OkHandler(http.server.BaseHTTPRequestHandler):
@@ -361,6 +445,61 @@ class RunProbeTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertLess(elapsed, 0.2)
         self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
+
+    def test_single_video_probe_summary(self):
+        reply = self.run_probe("probe-ok", req())
+        self.assertTrue(reply["ok"])
+        self.assertFalse(reply["info"]["isPlaylist"])
+        self.assertEqual(reply["info"]["title"], "Clip")
+        self.assertEqual(reply["info"]["extractor"], "Youtube")
+        self.assertEqual(reply["info"]["duration"], 60)
+        self.assertEqual(reply["info"]["heights"], [720])
+        self.assertEqual(reply["info"]["childUrls"], ["https://c/720.m3u8"])
+
+    def test_playlist_probe_takes_precedence_over_entry_line(self):
+        reply = self.run_probe("probe-playlist", req(url="https://www.youtube.com/playlist?list=PL123"))
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["isPlaylist"])
+        self.assertEqual(reply["info"]["title"], "My Playlist")
+        self.assertEqual(reply["info"]["extractor"], "YoutubeTab")
+
+    def test_empty_and_null_formats_probe(self):
+        for mode in ("probe-empty-formats", "probe-null-formats"):
+            with self.subTest(mode=mode):
+                reply = self.run_probe(mode, req())
+                self.assertTrue(reply["ok"])
+                self.assertEqual(reply["info"]["title"], "Clip")
+                self.assertEqual(reply["info"]["heights"], [])
+                self.assertFalse(reply["info"]["drm"])
+                self.assertEqual(reply["info"]["childUrls"], [])
+
+    def test_unreadable_probe_stdout_returns_error(self):
+        reply = self.run_probe("probe-unreadable", req())
+        self.assertEqual(reply, {"ok": False, "error": "yt-dlp returned unreadable output", "drm": False})
+
+
+class ParseProbeStdoutTest(unittest.TestCase):
+    def test_parses_video_and_filters_non_dict_formats(self):
+        stdout = 'noise line\nBVD-PROBE {"title": "Clip"} [{"height": 720, "vcodec": "avc1"}, null, "bad"]\n'
+        parsed = _parse_probe_stdout(stdout)
+        self.assertEqual(parsed, {"title": "Clip", "formats": [{"height": 720, "vcodec": "avc1"}]})
+
+    def test_coerces_null_or_missing_formats_to_empty_list(self):
+        self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "A"} null\n'), {"title": "A", "formats": []})
+        self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "B"}\n'), {"title": "B", "formats": []})
+        # yt-dlp's placeholder for a missing field is not JSON.
+        self.assertEqual(_parse_probe_stdout('BVD-PROBE {"title": "C"} NA\n'), {"title": "C", "formats": []})
+
+    def test_playlist_line_sets_type_and_overrides_video_line(self):
+        stdout = 'BVD-PROBE {"title": "Entry 1"} []\nBVD-PROBE-PLAYLIST {"title": "List"}\n'
+        parsed = _parse_probe_stdout(stdout)
+        self.assertEqual(parsed, {"title": "List", "_type": "playlist"})
+
+    def test_returns_none_on_unreadable_or_malformed_stdout(self):
+        self.assertIsNone(_parse_probe_stdout(""))
+        self.assertIsNone(_parse_probe_stdout("BVD-PROBE {broken json\n"))
+        self.assertIsNone(_parse_probe_stdout("BVD-PROBE [1, 2, 3]\n"))
+        self.assertIsNone(_parse_probe_stdout("BVD-PROBE-PLAYLIST \"not-a-dict\"\n"))
 
 
 class IsSameSiteTest(unittest.TestCase):
