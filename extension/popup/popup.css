@@ -132,6 +132,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 
 /* Quality choices wrap onto their own line inside the card, so the popup can't clip them. */
 .menu { flex-basis: 100%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.menu[hidden] { display: none; }
 .menu button { background: var(--tag); font-weight: 500; padding: 4px 10px; }
 .menu button:hover { background: var(--accent); }
 
