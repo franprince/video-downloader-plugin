@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MAX_STREAMS_PER_TAB, TabStore } from "../lib/tabs.js";
+import { performance } from "node:perf_hooks";
+import { MAX_STREAMS_PER_TAB, TabStore, visibleItems } from "../lib/tabs.js";
 
 const PAGE = "https://bitfan.net/live/1";
 const MASTER = "https://cdn.bitfan.net/live/master.m3u8";
@@ -214,4 +215,88 @@ test("takeDeferredVisibleStreams claims visible deferred streams once and respec
 
   // Second call returns empty (no duplicate probes).
   assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+});
+
+test("visibleItems keeps media playlist with duplicate self-references in childUrls", () => {
+  const media = { source: "stream", url: MEDIA, info: info({ childUrls: [MEDIA, MEDIA] }) };
+  assert.deepEqual(visibleItems([media]).map((i) => i.url), [MEDIA]);
+});
+
+test("visibleItems hides self-referencing media playlist when also listed by a master regardless of order", () => {
+  const master = { source: "stream", url: MASTER, info: info({ childUrls: [MEDIA] }) };
+  const media = { source: "stream", url: MEDIA, info: info({ childUrls: [MEDIA] }) };
+  assert.deepEqual(visibleItems([media, master]).map((i) => i.url), [MASTER]);
+  assert.deepEqual(visibleItems([master, media]).map((i) => i.url), [MASTER]);
+});
+
+test("visibleItems hides child URL referenced by multiple masters while keeping both masters", () => {
+  const masterA = { source: "stream", url: "https://cdn.bitfan.net/live/master-a.m3u8", info: info({ childUrls: [MEDIA] }) };
+  const masterB = { source: "stream", url: "https://cdn.bitfan.net/live/master-b.m3u8", info: info({ childUrls: [MEDIA] }) };
+  const media = { source: "stream", url: MEDIA, info: info({ childUrls: [] }) };
+  assert.deepEqual(
+    visibleItems([masterA, media, masterB]).map((i) => i.url),
+    [masterA.url, masterB.url],
+  );
+});
+
+test("visibleItems handles missing/null info, empty childUrls, unknown sources, and preserves insertion order", () => {
+  const items = [
+    { source: "stream", url: "https://cdn/1.m3u8", info: null },
+    { source: "unknown", url: "https://cdn/ignored.m3u8", info: { childUrls: ["https://cdn/2.m3u8"] } },
+    { source: "stream", url: "https://cdn/2.m3u8" },
+    { source: "stream", url: "https://cdn/3.m3u8", info: {} },
+    { source: "stream", url: "https://cdn/4.m3u8", info: { childUrls: [] } },
+  ];
+  assert.deepEqual(
+    visibleItems(items).map((i) => i.url),
+    ["https://cdn/1.m3u8", "https://cdn/3.m3u8", "https://cdn/4.m3u8"],
+  );
+});
+
+test("visibleItems scales near-linearly on large stream lists", () => {
+  function makeDataset(n) {
+    const masterCount = Math.floor(n / 4);
+    const childCount = masterCount * 2;
+    const standaloneCount = n - masterCount - childCount;
+    const items = [];
+    for (let i = 0; i < masterCount; i++) {
+      const childUrls = [];
+      for (let j = 0; j < 10; j++) {
+        childUrls.push(`https://cdn.example.com/media-${(i * 2 + j) % childCount}.m3u8`);
+      }
+      items.push({ source: "stream", url: `https://cdn.example.com/master-${i}.m3u8`, info: { childUrls } });
+    }
+    for (let i = 0; i < childCount; i++) {
+      const url = `https://cdn.example.com/media-${i}.m3u8`;
+      items.push({ source: "stream", url, info: { childUrls: [url] } });
+    }
+    for (let i = 0; i < standaloneCount; i++) {
+      items.push({ source: "stream", url: `https://cdn.example.com/standalone-${i}.m3u8`, info: { childUrls: [] } });
+    }
+    return items;
+  }
+
+  function medianMs(items, runs = 15) {
+    let result;
+    for (let i = 0; i < 5; i++) result = visibleItems(items);
+    const times = [];
+    for (let i = 0; i < runs; i++) {
+      const start = performance.now();
+      result = visibleItems(items);
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    return { visibleCount: result.length, median: times[Math.floor(times.length / 2)] };
+  }
+
+  const small = medianMs(makeDataset(50));
+  const large = medianMs(makeDataset(1000));
+
+  assert.equal(small.visibleCount, 26);
+  assert.equal(large.visibleCount, 500);
+  // Linear O(N + C) takes well under 5 ms for 1000 streams (~0.3 ms typical) vs ~14-18 ms quadratic.
+  assert.ok(large.median < 5, `expected N=1000 median < 5ms, got ${large.median.toFixed(3)}ms`);
+  // Ratio of N=1000 to N=50 should be near-linear (~20x), well below quadratic (>100x).
+  const ratio = large.median / Math.max(small.median, 0.001);
+  assert.ok(ratio < 60, `expected near-linear scaling ratio < 60x, got ${ratio.toFixed(1)}x`);
 });
