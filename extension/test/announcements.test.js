@@ -275,6 +275,51 @@ test("pre-existing finished or failed downloads on initial open do not announce"
   assert.deepEqual(diffAnnouncements(null, initial), []);
 });
 
+test("announces cancelling politely and Download cancelled when a cancelling download is removed", () => {
+  const downloading = makeState({
+    items: [makeItem({ key: "other", status: "ready" })],
+    downloads: [makeDownload({ downloadId: "dl-1", state: "downloading", percent: 52 })],
+  });
+  const cancelling = makeState({
+    items: [makeItem({ key: "other", status: "ready" })],
+    downloads: [makeDownload({ downloadId: "dl-1", state: "cancelling", percent: 52 })],
+  });
+  const removed = makeState({
+    items: [makeItem({ key: "other", status: "ready" })],
+    downloads: [],
+  });
+
+  assert.deepEqual(diffAnnouncements(downloading, cancelling), [
+    { politeness: "polite", text: "Demo Video: Cancelling…" },
+  ]);
+  // Staying in cancelling state is deduplicated.
+  assert.deepEqual(diffAnnouncements(cancelling, cancelling), []);
+  // Removal after cancelling announces Download cancelled politely.
+  assert.deepEqual(diffAnnouncements(cancelling, removed), [
+    { politeness: "polite", text: "Demo Video: Download cancelled" },
+  ]);
+});
+
+test("does not emit Download cancelled when cancelling transitions to done/error or when done/error is dismissed", () => {
+  const cancelling = makeState({
+    items: [makeItem({ key: "other", status: "ready" })],
+    downloads: [makeDownload({ downloadId: "dl-1", state: "cancelling" })],
+  });
+  const done = makeState({
+    items: [makeItem({ key: "other", status: "ready" })],
+    downloads: [makeDownload({ downloadId: "dl-1", state: "done", path: "/tmp/demo.mp4" })],
+  });
+  const dismissed = makeState({
+    items: [makeItem({ key: "other", status: "ready" })],
+    downloads: [],
+  });
+
+  assert.deepEqual(diffAnnouncements(cancelling, done), [
+    { politeness: "polite", text: "Demo Video: Download complete" },
+  ]);
+  assert.deepEqual(diffAnnouncements(done, dismissed), []);
+});
+
 // --------------------------------------------------------------- empty-state transition
 
 test("announces Waiting for media… politely when transitioning from non-empty to empty", () => {

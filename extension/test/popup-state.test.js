@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest, projectDownload, projectItem } from "../lib/popup-state.js";
+import {
+  broadcastProgress,
+  broadcastState,
+  buildPopupState,
+  handleCancelRequest,
+  handleRevealRequest,
+  projectDownload,
+  projectItem,
+} from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
@@ -583,4 +591,113 @@ test("handleRevealRequest rejects unknown, unfinished, or pathless downloads wit
     assert.ok(received[0].message);
     assert.equal(warnings.length, 1);
   }
+});
+
+test("handleCancelRequest marks cancelling immediately and keeps cancelling when helper.request resolves", async () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-1", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
+  });
+
+  const received = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const popups = new Map([[port, 1]]);
+  const calls = [];
+  let stateDuringRequest = null;
+  const helper = {
+    request(type, fields) {
+      stateDuringRequest = downloads.get(fields.downloadId).state;
+      calls.push({ type, fields });
+      return Promise.resolve({ ok: true });
+    },
+  };
+
+  await handleCancelRequest({
+    downloads,
+    helper,
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-1" },
+    warn: () => {},
+  });
+
+  assert.equal(stateDuringRequest, "cancelling");
+  assert.equal(downloads.get("dl-1").state, "cancelling");
+  assert.deepEqual(calls, [{ type: "cancel", fields: { downloadId: "dl-1" } }]);
+  assert.deepEqual(received, []);
+});
+
+test("handleCancelRequest reverts cancelling state and posts cancel_error to requesting port on rejection", async () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-42", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
+  });
+  downloads.apply({ event: "merging", downloadId: "dl-42" });
+
+  const received = [];
+  const otherReceived = [];
+  const warnings = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const otherPort = { postMessage: (msg) => otherReceived.push(msg) };
+  const popups = new Map([
+    [port, 1],
+    [otherPort, 1],
+  ]);
+  const helper = {
+    request: () => Promise.reject(new Error("Helper disconnected")),
+  };
+
+  await handleCancelRequest({
+    downloads,
+    helper,
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-42" },
+    warn: (...args) => warnings.push(args),
+  });
+
+  assert.equal(downloads.get("dl-42").state, "merging");
+  assert.deepEqual(received, [{ type: "cancel_error", downloadId: "dl-42", message: "Helper disconnected" }]);
+  assert.deepEqual(otherReceived, []);
+  assert.equal(warnings.length, 1);
+});
+
+test("handleCancelRequest reverts state and prunes disconnected port when cancel fails", async () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-99", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
+  });
+  const brokenPort = {
+    postMessage() {
+      throw new Error("Disconnected");
+    },
+  };
+  const popups = new Map([[brokenPort, 1]]);
+  const helper = {
+    request: () => Promise.reject(new Error("Cancel timed out")),
+  };
+
+  await handleCancelRequest({
+    downloads,
+    helper,
+    popups,
+    port: brokenPort,
+    msg: { type: "cancel", downloadId: "dl-99" },
+    warn: () => {},
+  });
+
+  assert.equal(downloads.get("dl-99").state, "downloading");
+  assert.equal(popups.has(brokenPort), false);
 });

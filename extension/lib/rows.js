@@ -1,8 +1,8 @@
-// The popup's sections: active downloads (downloading/merging), the tab's videos that
+// The popup's sections: active downloads (downloading/merging/cancelling), the tab's videos that
 // don't already have a running or finished download, then finished downloads (done/error).
 
-const HIDES_ITEM = new Set(["downloading", "merging", "done"]);
-const ACTIVE_DOWNLOAD = new Set(["downloading", "merging"]);
+const HIDES_ITEM = new Set(["downloading", "merging", "cancelling", "done"]);
+const ACTIVE_DOWNLOAD = new Set(["downloading", "merging", "cancelling"]);
 
 export function buildSections(items, downloads) {
   const busy = new Set(downloads.filter((d) => HIDES_ITEM.has(d.state)).map((d) => d.itemKey));
