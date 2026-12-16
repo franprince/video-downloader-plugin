@@ -7,14 +7,18 @@ import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
 import { broadcastProgress, broadcastState, buildPopupState, handleRevealRequest } from "./lib/popup-state.js";
 import { createProbeController, requestFields } from "./lib/probe.js";
-import { cookieUrlsForRequest, isLocalOrPrivateUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
+import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
 const BADGE_COLOR = "#e5533d";
 const MAX_TRACKED_REQUESTS = 2000;
 const MAX_MATCH_CACHE = 500;
-const ALL_URLS = { urls: ["<all_urls>"] };
+const STREAM_REQUEST_FILTER = {
+  urls: ["http://*/*", "https://*/*"],
+  types: ["media", "xmlhttprequest", "other", "object"],
+};
+const TRACKED_REQUEST_HEADERS = new Set(["referer", "origin", "user-agent", "range"]);
 
 const tabs = new TabStore();
 const downloads = new DownloadStore({ storage: chrome.storage.local });
@@ -47,28 +51,35 @@ const requestHeaders = new Map(); // requestId -> request headers, until the res
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (d) => {
-    if (d.tabId < 0) return;
-    requestHeaders.set(d.requestId, d.requestHeaders);
+    if (d.tabId < 0 || d.method !== "GET") return;
+    const kept = (d.requestHeaders || []).filter((h) => TRACKED_REQUEST_HEADERS.has(h.name.toLowerCase()));
+    if (!kept.length) {
+      requestHeaders.delete(d.requestId);
+      return;
+    }
+    requestHeaders.set(d.requestId, kept);
     if (requestHeaders.size > MAX_TRACKED_REQUESTS) requestHeaders.delete(requestHeaders.keys().next().value);
   },
-  ALL_URLS,
+  STREAM_REQUEST_FILTER,
   ["requestHeaders", "extraHeaders"],
 );
 
 const forgetRequest = (d) => requestHeaders.delete(d.requestId);
-chrome.webRequest.onCompleted.addListener(forgetRequest, ALL_URLS);
-chrome.webRequest.onErrorOccurred.addListener(forgetRequest, ALL_URLS);
+chrome.webRequest.onCompleted.addListener(forgetRequest, STREAM_REQUEST_FILTER);
+chrome.webRequest.onErrorOccurred.addListener(forgetRequest, STREAM_REQUEST_FILTER);
 
 chrome.webRequest.onHeadersReceived.addListener(
   (d) => {
-    if (d.tabId < 0 || isLocalOrPrivateUrl(d.url)) return;
+    if (d.tabId < 0 || d.method !== "GET" || (d.statusCode !== 200 && d.statusCode !== 206)) return;
+    const parsedUrl = parseHttpUrl(d.url);
+    if (!parsedUrl || isLocalOrPrivateUrl(parsedUrl)) return;
     const sent = requestHeaders.get(d.requestId);
     const media = classifyRequest({
-      url: d.url, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
+      url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
-    if (media) probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent));
+    if (media) probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
   },
-  ALL_URLS,
+  STREAM_REQUEST_FILTER,
   ["responseHeaders", "extraHeaders"],
 );
 

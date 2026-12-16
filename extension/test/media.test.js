@@ -60,3 +60,39 @@ test("POST or 404", () => {
   assert.equal(classifyRequest(req("https://x/a.m3u8", { method: "POST" })), null);
   assert.equal(classifyRequest(req("https://x/a.m3u8", { status: 404 })), null);
 });
+
+test("classifyRequest reuses parsedUrl without extra URL parses", () => {
+  const hlsUrl = "https://cdn.bitfan.net/live/abc/master.m3u8?token=1";
+  const parsedHls = new URL(hlsUrl);
+  const mp4Url = "https://x/video.mp4";
+  const parsedMp4 = new URL(mp4Url);
+
+  const OriginalURL = globalThis.URL;
+  let parses = 0;
+  globalThis.URL = new Proxy(OriginalURL, {
+    construct(target, args, newTarget) {
+      parses++;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  try {
+    assert.deepEqual(
+      classifyRequest({ ...req(hlsUrl, { ct: "application/octet-stream" }), parsedUrl: parsedHls }),
+      { kind: "hls", url: hlsUrl, size: null },
+    );
+    assert.deepEqual(
+      classifyRequest({ ...req(mp4Url, { ct: "video/mp4", len: "5242880" }), parsedUrl: parsedMp4 }),
+      { kind: "file", url: mp4Url, size: 5242880 },
+    );
+    assert.equal(parses, 0);
+
+    // Fallback to parsing url when parsedUrl is omitted.
+    assert.deepEqual(
+      classifyRequest(req(hlsUrl, { ct: "application/octet-stream" })),
+      { kind: "hls", url: hlsUrl, size: null },
+    );
+    assert.equal(parses, 1);
+  } finally {
+    globalThis.URL = OriginalURL;
+  }
+});

@@ -24,13 +24,17 @@ const MULTI_PART_SUFFIXES = new Set([
   "com.ar", "com.tr", "com.ua",
 ]);
 
-function parseHttpUrl(url, { requireString = true } = {}) {
+export function parseHttpUrl(url, { requireString = true } = {}) {
   if (requireString && typeof url !== "string") return null;
   let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
+  if (!requireString && url instanceof URL) {
+    parsed = url;
+  } else {
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
   return parsed;
