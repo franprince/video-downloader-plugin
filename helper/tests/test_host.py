@@ -201,6 +201,7 @@ class HostTest(unittest.TestCase):
                     "kind": "stream", "streamKind": "file",
                 })
             time.sleep(0.1)
+            (self.dl / "video.mp4").write_bytes(b"video")
             t_start = time.monotonic()
             write_message(proc.stdin, {"id": 500, "type": "reveal", "path": str(self.dl / "video.mp4")})
             reveal_reply = None
@@ -289,6 +290,7 @@ class HostTest(unittest.TestCase):
                     write_message(c2h_out, {"id": i, "type": "probe", "url": f"https://93.184.216.34/{i}",
                                             "kind": "site", "headers": {}, "cookies": []})
                 reveal_path = self.dl / "Clip.mp4"
+                reveal_path.write_bytes(b"video")
                 reveal_sent = time.monotonic()
                 write_message(c2h_out, {"id": 7, "type": "reveal", "path": str(reveal_path)})
 
@@ -302,7 +304,7 @@ class HostTest(unittest.TestCase):
                         reveal_elapsed = time.monotonic() - reveal_sent
 
                 self.assertEqual(replies[7], {"id": 7, "ok": True})
-                self.assertEqual(revealed, [reveal_path])
+                self.assertEqual(revealed, [reveal_path.resolve()])
                 self.assertLess(reveal_elapsed, 0.2, f"reveal stalled for {reveal_elapsed:.3f}s behind slow probes")
                 for i in range(1, 7):
                     self.assertTrue(replies[i]["ok"], f"probe {i} failed: {replies[i]}")
@@ -344,6 +346,7 @@ class HostTest(unittest.TestCase):
                 self.assertTrue(match_started.wait(timeout=2.0), "match handler did not start")
 
                 reveal_path = self.dl / "Clip.mp4"
+                reveal_path.write_bytes(b"video")
                 t_start = time.monotonic()
                 write_message(c2h_out, {"id": 2, "type": "hello"})
                 write_message(c2h_out, {"id": 3, "type": "reveal", "path": str(reveal_path)})
@@ -359,7 +362,7 @@ class HostTest(unittest.TestCase):
                 self.assertNotIn(1, replies, "match should still be blocked until released")
                 self.assertTrue(replies[2]["ok"])
                 self.assertEqual(replies[3], {"id": 3, "ok": True})
-                self.assertEqual(revealed, [reveal_path])
+                self.assertEqual(revealed, [reveal_path.resolve()])
 
                 release_match.set()
                 frame = read_message(h2c_in)
@@ -449,6 +452,107 @@ class HostTest(unittest.TestCase):
             proc.kill()
             proc.stdin.close()
             proc.stdout.close()
+
+    def test_reveal_allows_regular_file_including_symlinked_downloads_dir(self):
+        root = Path(self._tmp.name)
+        real_dl = root / "real_downloads"
+        real_dl.mkdir()
+        link_dl = root / "linked_downloads"
+        link_dl.symlink_to(real_dl)
+        video = real_dl / "Clip.mp4"
+        video.write_bytes(b"video")
+
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        gdbus_log = root / "gdbus.log"
+        fake_gdbus = bin_dir / "gdbus"
+        fake_gdbus.write_text(f"#!/bin/sh\necho \"$@\" >> {gdbus_log}\nexit 0\n")
+        fake_gdbus.chmod(0o755)
+        self.env.update({
+            "BVD_DOWNLOAD_DIR": str(link_dl),
+            "PATH": f"{bin_dir}:{self.env.get('PATH', '')}",
+        })
+
+        frames = self.converse([{"id": 1, "type": "reveal", "path": str(link_dl / "Clip.mp4")}])
+        self.assertEqual(self.reply(frames, 1), {"id": 1, "ok": True})
+        self.assertIn(video.resolve().as_uri(), gdbus_log.read_text())
+
+    def test_reveal_rejects_traversal_symlink_missing_and_non_regular_files(self):
+        root = Path(self._tmp.name)
+        outside_dir = root / "outside"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "canary.txt"
+        outside_file.write_text("secret")
+
+        escape_link = self.dl / "escape.mp4"
+        escape_link.symlink_to(outside_file)
+
+        subdir = self.dl / "subdir"
+        subdir.mkdir()
+
+        fifo_path = self.dl / "named_pipe"
+        os.mkfifo(fifo_path)
+
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        invoked_log = root / "invoked.log"
+        for tool, code in (("gdbus", 0), ("xdg-open", 0)):
+            stub = bin_dir / tool
+            stub.write_text(f"#!/bin/sh\necho {tool} \"$@\" >> {invoked_log}\nexit {code}\n")
+            stub.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}:{self.env.get('PATH', '')}"
+
+        requests = [
+            {"id": 1, "type": "reveal"},
+            {"id": 2, "type": "reveal", "path": ""},
+            {"id": 3, "type": "reveal", "path": "   "},
+            {"id": 4, "type": "reveal", "path": 123},
+            {"id": 5, "type": "reveal", "path": str(self.dl / ".." / "outside" / "canary.txt")},
+            {"id": 6, "type": "reveal", "path": str(escape_link)},
+            {"id": 7, "type": "reveal", "path": str(self.dl / "missing.mp4")},
+            {"id": 8, "type": "reveal", "path": str(subdir)},
+            {"id": 9, "type": "reveal", "path": str(self.dl)},
+            {"id": 10, "type": "reveal", "path": str(fifo_path)},
+        ]
+        frames = self.converse(requests)
+        for req in requests:
+            reply = self.reply(frames, req["id"])
+            self.assertFalse(reply["ok"], f"expected ok=False for {req}, got {reply}")
+            self.assertTrue(reply.get("error"))
+        self.assertFalse(invoked_log.exists(), "neither gdbus nor xdg-open should be invoked")
+
+    def test_reveal_reproduction_frames_do_not_invoke_gdbus_or_xdg_open(self):
+        root = Path(self._tmp.name)
+        outside_dir = root / "outside"
+        outside_dir.mkdir()
+        outside_canary_file = outside_dir / "canary.txt"
+        outside_canary_file.write_text("canary")
+
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        invoked_log = root / "invoked.log"
+
+        # Test 1: traversal path outside downloads_dir (gdbus stub exits 0)
+        (bin_dir / "gdbus").write_text(f"#!/bin/sh\necho gdbus \"$@\" >> {invoked_log}\nexit 0\n")
+        (bin_dir / "gdbus").chmod(0o755)
+        (bin_dir / "xdg-open").write_text(f"#!/bin/sh\necho xdg-open \"$@\" >> {invoked_log}\nexit 0\n")
+        (bin_dir / "xdg-open").chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}:{self.env.get('PATH', '')}"
+
+        frames1 = self.converse([
+            {"id": 1, "type": "reveal", "path": str(self.dl / ".." / "outside" / "canary.txt")},
+        ])
+        self.assertFalse(self.reply(frames1, 1)["ok"])
+        self.assertFalse(invoked_log.exists(), "gdbus should not be invoked for traversal path")
+
+        # Test 2: path whose .parent is a regular file outside downloads_dir (gdbus stub exits 1)
+        (bin_dir / "gdbus").write_text(f"#!/bin/sh\necho gdbus \"$@\" >> {invoked_log}\nexit 1\n")
+        (bin_dir / "gdbus").chmod(0o755)
+        frames2 = self.converse([
+            {"id": 2, "type": "reveal", "path": f"{outside_canary_file}/dummy"},
+        ])
+        self.assertFalse(self.reply(frames2, 2)["ok"])
+        self.assertFalse(invoked_log.exists(), "xdg-open should not be invoked when parent is a regular file")
 
 
 if __name__ == "__main__":
