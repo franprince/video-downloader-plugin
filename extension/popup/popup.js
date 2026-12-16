@@ -396,24 +396,27 @@ function patchDownloadProgress(entry, percent, speed) {
   }
 }
 
-function sameHeights(a, b) {
+function sameSnapshotValue(a, b) {
   if (a === b) return true;
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameSnapshotValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !sameSnapshotValue(a[key], b[key])) {
+      return false;
+    }
   }
   return true;
-}
-
-function sameItemInfo(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return !a && !b;
-  return (
-    a.duration === b.duration &&
-    a.live === b.live &&
-    a.drm === b.drm &&
-    sameHeights(a.heights, b.heights)
-  );
 }
 
 function snapshotDownload(d, revealError, helperReady, helperDisabledTitle) {
@@ -430,22 +433,6 @@ function snapshotDownload(d, revealError, helperReady, helperDisabledTitle) {
     helperReady,
     helperDisabledTitle,
   };
-}
-
-function matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDisabledTitle) {
-  return (
-    snapshot?.kind === "download" &&
-    snapshot.state === d.state &&
-    snapshot.error === d.error &&
-    snapshot.path === d.path &&
-    snapshot.title === d.title &&
-    snapshot.thumbnail === d.thumbnail &&
-    snapshot.height === (d.height ?? null) &&
-    snapshot.requestUrl === d.request?.url &&
-    snapshot.revealError === revealError &&
-    snapshot.helperReady === helperReady &&
-    snapshot.helperDisabledTitle === helperDisabledTitle
-  );
 }
 
 function snapshotItem(item, helperReady, helperDisabledTitle) {
@@ -470,18 +457,24 @@ function snapshotItem(item, helperReady, helperDisabledTitle) {
   };
 }
 
-function matchesItemSnapshot(snapshot, item, helperReady, helperDisabledTitle) {
-  return (
-    snapshot?.kind === "item" &&
-    snapshot.status === item.status &&
-    snapshot.title === item.title &&
-    snapshot.thumbnail === item.thumbnail &&
-    snapshot.error === item.error &&
-    snapshot.drm === item.drm &&
-    snapshot.helperReady === helperReady &&
-    snapshot.helperDisabledTitle === helperDisabledTitle &&
-    sameItemInfo(snapshot.info, item.info)
-  );
+function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
+  const idPrefix = rowIdPrefix(key);
+  const titleId = `${idPrefix}-title`;
+  const { actions, actionsClass, refs } = buildActions({ idPrefix, titleId });
+  const element = card({
+    ...cardProps,
+    titleId,
+    actions,
+    actionsClass,
+  });
+  if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
+  return {
+    snapshot,
+    element,
+    refs,
+    overflowChecked: false,
+    ...extra,
+  };
 }
 
 function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
@@ -491,37 +484,32 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
     if (d.state !== "done") revealErrors.delete(d.downloadId);
     if (d.state !== "error") expandedErrors.delete(key);
     const revealError = revealErrors.get(d.downloadId) || null;
+    const snapshot = snapshotDownload(d, revealError, helperReady, helperDisabledTitle);
     return {
       key,
       itemKey: d.itemKey ?? null,
-      matches: (snapshot) => matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDisabledTitle),
+      matches: (prev) => sameSnapshotValue(prev, snapshot),
       build: () => {
-        const idPrefix = rowIdPrefix(key);
-        const titleId = `${idPrefix}-title`;
         const title = d.title || "";
         const finished = d.state === "done" || d.state === "error";
-        const { actions, actionsClass, refs } = downloadActions(d, {
+        return buildRowEntry({
           key,
-          idPrefix,
-          titleId,
-          helperReady,
-          helperDisabledTitle,
+          snapshot,
+          buildActions: ({ idPrefix, titleId }) =>
+            downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle }),
+          cardProps: {
+            thumbnail: d.thumbnail,
+            duration: d.duration,
+            tag: downloadTag(d),
+            qualityTag: qualityLabel(d.height),
+            title,
+            onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
+          },
+          extra: {
+            lastPercent: d.state === "downloading" ? clampPercent(d.percent) : undefined,
+            lastSpeed: d.state === "downloading" ? d.speed : undefined,
+          },
         });
-        const element = card({
-          titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), qualityTag: qualityLabel(d.height), title,
-          actions,
-          actionsClass,
-          onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
-        });
-        if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
-        return {
-          snapshot: snapshotDownload(d, revealError, helperReady, helperDisabledTitle),
-          element,
-          refs,
-          overflowChecked: false,
-          lastPercent: d.state === "downloading" ? clampPercent(d.percent) : undefined,
-          lastSpeed: d.state === "downloading" ? d.speed : undefined,
-        };
       },
       patch: (entry) => {
         if (d.state !== "downloading") return;
@@ -532,28 +520,26 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
   const item = row.item;
   const key = `item:${item.key}`;
   if (item.status !== "failed" || item.drm) expandedErrors.delete(key);
+  const snapshot = snapshotItem(item, helperReady, helperDisabledTitle);
   return {
     key,
     itemKey: item.key,
-    matches: (snapshot) => matchesItemSnapshot(snapshot, item, helperReady, helperDisabledTitle),
+    matches: (prev) => sameSnapshotValue(prev, snapshot),
     build: () => {
-      const idPrefix = rowIdPrefix(key);
-      const titleId = `${idPrefix}-title`;
       const title = item.title || item.url;
-      const { actions, actionsClass, refs } = itemActions(item, {
+      return buildRowEntry({
         key,
-        title,
-        idPrefix,
-        titleId,
-        helperReady,
-        helperDisabledTitle,
+        snapshot,
+        buildActions: ({ idPrefix, titleId }) =>
+          itemActions(item, { key, title, idPrefix, titleId, helperReady, helperDisabledTitle }),
+        cardProps: {
+          thumbnail: item.thumbnail,
+          duration: item.info?.duration,
+          tag: typeTag(item),
+          live: item.info?.live,
+          title,
+        },
       });
-      const element = card({
-        titleId, thumbnail: item.thumbnail, duration: item.info?.duration, tag: typeTag(item), live: item.info?.live,
-        title, actions, actionsClass,
-      });
-      if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
-      return { snapshot: snapshotItem(item, helperReady, helperDisabledTitle), element, refs, overflowChecked: false };
     },
   };
 }
