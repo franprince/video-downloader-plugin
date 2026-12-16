@@ -1,0 +1,560 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+let instanceCounter = 0;
+
+function matchesSimpleSelector(node, selector) {
+  if (!node || typeof node === "string") return false;
+  if (selector === '[role="menuitem"]') {
+    return node.getAttribute("role") === "menuitem";
+  }
+  const notDisabled = selector.includes(":not(:disabled)");
+  const notDismiss = selector.includes(":not(.dismiss)");
+  const base = selector.replace(/:not\([^)]*\)/g, "");
+
+  if (notDisabled && node.getAttribute("disabled") !== null) return false;
+  if (notDismiss && node.hasClass("dismiss")) return false;
+
+  const parts = base.split(".");
+  const tag = parts[0];
+  const classes = parts.slice(1).filter(Boolean);
+
+  if (tag && node.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+  for (const cls of classes) {
+    if (!node.hasClass(cls)) return false;
+  }
+  return true;
+}
+
+function createFakeDom() {
+  const counts = {
+    createElement: 0,
+    replaceWith: 0,
+    listAppend: 0,
+    listInsertBefore: 0,
+  };
+
+  class FakeElement {
+    constructor(tagName, doc) {
+      this.tagName = tagName.toUpperCase();
+      this.doc = doc;
+      this.id = "";
+      this.className = "";
+      this.hidden = false;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.writeCounts = { setAttribute: 0, textContent: 0 };
+    }
+
+    get children() {
+      return this.childNodes.filter((n) => n instanceof FakeElement);
+    }
+
+    get textContent() {
+      return this.childNodes
+        .map((n) => (typeof n === "string" ? n : n.textContent))
+        .join("");
+    }
+
+    set textContent(value) {
+      this.writeCounts.textContent++;
+      for (const child of this.childNodes) {
+        if (child instanceof FakeElement) child.parentNode = null;
+      }
+      this.childNodes = value === "" || value === null || value === undefined ? [] : [String(value)];
+    }
+
+    hasClass(name) {
+      return this.className.split(/\s+/).includes(name);
+    }
+
+    setAttribute(name, value) {
+      this.writeCounts.setAttribute++;
+      if (name === "id") this.id = String(value);
+      if (name === "class") this.className = String(value);
+      this.attrs.set(name, String(value));
+    }
+
+    getAttribute(name) {
+      if (name === "id" && this.id) return this.id;
+      if (name === "class" && this.className) return this.className;
+      return this.attrs.has(name) ? this.attrs.get(name) : null;
+    }
+
+    _detachChild(node) {
+      if (node instanceof FakeElement && node.parentNode) {
+        const idx = node.parentNode.childNodes.indexOf(node);
+        if (idx >= 0) node.parentNode.childNodes.splice(idx, 1);
+        node.parentNode = null;
+      }
+    }
+
+    append(...nodes) {
+      if (this === list) counts.listAppend++;
+      for (const raw of nodes) {
+        const node = raw instanceof FakeElement ? raw : String(raw);
+        this._detachChild(node);
+        if (node instanceof FakeElement) node.parentNode = this;
+        this.childNodes.push(node);
+      }
+    }
+
+    insertBefore(node, refNode) {
+      if (this === list) counts.listInsertBefore++;
+      this._detachChild(node);
+      if (node instanceof FakeElement) node.parentNode = this;
+      if (refNode === null || refNode === undefined) {
+        this.childNodes.push(node);
+        return node;
+      }
+      const idx = this.childNodes.indexOf(refNode);
+      if (idx < 0) {
+        this.childNodes.push(node);
+      } else {
+        this.childNodes.splice(idx, 0, node);
+      }
+      return node;
+    }
+
+    replaceWith(newNode) {
+      counts.replaceWith++;
+      if (!this.parentNode) return;
+      const parent = this.parentNode;
+      const idx = parent.childNodes.indexOf(this);
+      if (idx < 0) return;
+      this._detachChild(newNode);
+      if (newNode instanceof FakeElement) newNode.parentNode = parent;
+      parent.childNodes.splice(idx, 1, newNode);
+      this.parentNode = null;
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+
+    dispatch(type, props = {}) {
+      const event = {
+        target: this,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...props,
+      };
+      for (const fn of this.listeners.get(type) || []) fn(event);
+      return event;
+    }
+
+    click() {
+      return this.dispatch("click");
+    }
+
+    focus() {
+      this.doc.activeElement = this;
+    }
+
+    contains(target) {
+      if (target === this) return true;
+      for (const child of this.children) {
+        if (child.contains(target)) return true;
+      }
+      return false;
+    }
+
+    querySelectorAll(selector) {
+      const results = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (matchesSimpleSelector(child, selector)) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    }
+
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+  }
+
+  const docListeners = new Map();
+  const doc = {
+    activeElement: null,
+    createElement(tag) {
+      counts.createElement++;
+      return new FakeElement(tag, doc);
+    },
+    getElementById(id) {
+      return byId.get(id) ?? null;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of docListeners.get(type) || []) fn(event);
+    },
+  };
+
+  const list = new FakeElement("main", doc);
+  list.id = "list";
+  const empty = new FakeElement("section", doc);
+  empty.id = "empty";
+  const banner = new FakeElement("section", doc);
+  banner.id = "banner";
+  const bannerMessage = new FakeElement("p", doc);
+  bannerMessage.className = "banner-message";
+  const bannerCode = new FakeElement("code", doc);
+  const reconnect = new FakeElement("button", doc);
+  reconnect.id = "reconnect";
+  banner.append(bannerMessage, bannerCode, reconnect);
+
+  const byId = new Map([
+    ["list", list],
+    ["empty", empty],
+    ["banner", banner],
+    ["reconnect", reconnect],
+  ]);
+
+  function resetCounts() {
+    counts.createElement = 0;
+    counts.replaceWith = 0;
+    counts.listAppend = 0;
+    counts.listInsertBefore = 0;
+  }
+
+  return { doc, list, empty, banner, reconnect, counts, resetCounts };
+}
+
+async function mountPopup() {
+  const dom = createFakeDom();
+  const sent = [];
+  const messageListeners = [];
+
+  globalThis.document = dom.doc;
+  globalThis.location = { search: "?tab=7" };
+  globalThis.chrome = {
+    tabs: { query: async () => [{ id: 7 }] },
+    runtime: {
+      connect() {
+        return {
+          postMessage(msg) {
+            sent.push(msg);
+          },
+          onMessage: {
+            addListener(fn) {
+              messageListeners.push(fn);
+            },
+          },
+        };
+      },
+    },
+  };
+
+  await import(`../popup/popup.js?case=${++instanceCounter}`);
+  // Flush microtasks for init() to connect and subscribe.
+  await Promise.resolve();
+
+  function emitState({ helper = { status: "ok" }, items = [], downloads = [] }) {
+    const msg = { type: "state", helper, items, downloads };
+    for (const fn of messageListeners) fn(msg);
+  }
+
+  return { ...dom, sent, emitState };
+}
+
+function makeDownload(id, extra = {}) {
+  return {
+    downloadId: id,
+    itemKey: `item-${id}`,
+    title: `Video ${id}`,
+    thumbnail: `https://cdn.example.com/${id}.jpg`,
+    duration: 120,
+    state: "downloading",
+    percent: 10,
+    speed: 2_500_000,
+    path: null,
+    error: null,
+    request: {
+      kind: "site",
+      streamKind: null,
+      extractor: "Youtube",
+      url: `https://www.youtube.com/watch?v=${id}`,
+    },
+    ...extra,
+  };
+}
+
+function makeItem(key, extra = {}) {
+  return {
+    key,
+    source: "site",
+    kind: null,
+    url: `https://www.youtube.com/watch?v=${key}`,
+    extractor: "Youtube",
+    title: `Tab Video ${key}`,
+    thumbnail: `https://cdn.example.com/item-${key}.jpg`,
+    status: "ready",
+    error: null,
+    drm: false,
+    info: {
+      duration: 95,
+      live: false,
+      drm: false,
+      heights: [1080, 720, 480],
+    },
+    ...extra,
+  };
+}
+
+test("progress ticks patch in place and keep card, img, and cancel button references", async () => {
+  const { list, counts, resetCounts, emitState } = await mountPopup();
+
+  emitState({ downloads: [makeDownload("d1", { percent: 12.4, speed: 1_500_000 })] });
+  assert.equal(list.children.length, 1);
+
+  const cardBefore = list.children[0];
+  const imgBefore = cardBefore.querySelector("img");
+  const cancelBefore = cardBefore.querySelector("button.danger");
+  const bar = cardBefore.querySelector(".bar");
+  const fill = cardBefore.querySelector(".fill");
+  const pct = cardBefore.querySelector(".pct");
+  const speed = cardBefore.querySelector(".speed");
+
+  assert.equal(bar.getAttribute("aria-valuenow"), "12");
+  assert.equal(fill.getAttribute("style"), "width: 12.4%");
+  assert.equal(pct.textContent, "12%");
+  assert.equal(speed.textContent, "1.5 MB/s");
+
+  resetCounts();
+
+  emitState({ downloads: [makeDownload("d1", { percent: 47.9, speed: 3_200_000 })] });
+
+  assert.equal(list.children[0], cardBefore);
+  assert.equal(cardBefore.querySelector("img"), imgBefore);
+  assert.equal(cardBefore.querySelector("button.danger"), cancelBefore);
+  assert.equal(bar.getAttribute("aria-valuenow"), "47");
+  assert.equal(fill.getAttribute("style"), "width: 47.9%");
+  assert.equal(pct.textContent, "47%");
+  assert.equal(speed.textContent, "3.2 MB/s");
+
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
+  assert.equal(counts.listAppend, 0);
+  assert.equal(counts.listInsertBefore, 0);
+});
+
+test("steady-state progress ticks across 3 downloads and 10 items trigger zero DOM rebuilds or appends", async () => {
+  const { list, counts, resetCounts, emitState } = await mountPopup();
+
+  const downloads = [
+    makeDownload("d1", { percent: 1, speed: 1_000_000 }),
+    makeDownload("d2", { percent: 2, speed: 2_000_000 }),
+    makeDownload("d3", { percent: 3, speed: 3_000_000 }),
+  ];
+  const items = Array.from({ length: 10 }, (_, i) => makeItem(`v${i}`));
+
+  emitState({ downloads, items });
+  assert.equal(list.children.length, 13);
+
+  resetCounts();
+
+  for (let tick = 1; tick <= 20; tick++) {
+    const idx = (tick - 1) % 3;
+    downloads[idx] = {
+      ...downloads[idx],
+      percent: downloads[idx].percent + 4.5,
+      speed: 1_000_000 + tick * 50_000,
+    };
+    emitState({ downloads: [...downloads], items });
+  }
+
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
+  assert.equal(counts.listAppend, 0);
+  assert.equal(counts.listInsertBefore, 0);
+});
+
+test("multi-download ticks skip redundant DOM writes on unchanged downloads and handle null or 0 speed", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const d1 = makeDownload("d1", { percent: 20, speed: 2_000_000 });
+  const d2 = makeDownload("d2", { percent: 50, speed: 4_000_000 });
+  emitState({ downloads: [d1, d2] });
+
+  const card1 = list.children[0];
+  const card2 = list.children[1];
+  const bar2 = card2.querySelector(".bar");
+  const fill2 = card2.querySelector(".fill");
+  const pct2 = card2.querySelector(".pct");
+  const speed2 = card2.querySelector(".speed");
+  const speed1 = card1.querySelector(".speed");
+
+  const bar2WritesBefore = bar2.writeCounts.setAttribute;
+  const fill2WritesBefore = fill2.writeCounts.setAttribute;
+  const pct2WritesBefore = pct2.writeCounts.textContent;
+  const speed2WritesBefore = speed2.writeCounts.textContent;
+
+  // Tick only d1; d2 is unchanged.
+  emitState({
+    downloads: [
+      { ...d1, percent: 25, speed: null },
+      d2,
+    ],
+  });
+
+  assert.equal(speed1.textContent, "");
+  assert.equal(bar2.writeCounts.setAttribute, bar2WritesBefore);
+  assert.equal(fill2.writeCounts.setAttribute, fill2WritesBefore);
+  assert.equal(pct2.writeCounts.textContent, pct2WritesBefore);
+  assert.equal(speed2.writeCounts.textContent, speed2WritesBefore);
+
+  // Speed 0 also renders empty string.
+  emitState({
+    downloads: [
+      { ...d1, percent: 30, speed: 0 },
+      d2,
+    ],
+  });
+  assert.equal(speed1.textContent, "");
+});
+
+test("state transitions from downloading to merging, done, error, and cancelled rebuild appropriately", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const tabItem = makeItem("item-d1");
+
+  // 1. downloading (hides matching tab item)
+  emitState({ downloads: [makeDownload("d1")], items: [tabItem] });
+  assert.equal(list.children.length, 1);
+  const downloadingCard = list.children[0];
+
+  // 2. downloading -> merging
+  emitState({ downloads: [makeDownload("d1", { state: "merging" })], items: [tabItem] });
+  assert.equal(list.children.length, 1);
+  const mergingCard = list.children[0];
+  assert.notEqual(mergingCard, downloadingCard);
+  assert.equal(mergingCard.querySelector(".pct").textContent, "Merging…");
+  assert.ok(mergingCard.querySelector("button.danger"));
+
+  // 3. merging -> done (adds Show in folder and Dismiss)
+  emitState({
+    downloads: [makeDownload("d1", { state: "done", path: "/tmp/video.mp4" })],
+    items: [tabItem],
+  });
+  assert.equal(list.children.length, 1);
+  const doneCard = list.children[0];
+  assert.notEqual(doneCard, mergingCard);
+  const showBtn = doneCard.querySelector("button.primary");
+  const dismissBtn = doneCard.querySelector("button.dismiss");
+  assert.equal(showBtn.textContent, "Show in folder");
+  assert.ok(dismissBtn);
+  showBtn.click();
+  dismissBtn.click();
+  assert.deepEqual(sent.slice(-2), [
+    { type: "reveal", path: "/tmp/video.mp4" },
+    { type: "dismiss", downloadId: "d1" },
+  ]);
+
+  // 4. error state shows Retry + Dismiss and restores the tab item below
+  emitState({
+    downloads: [makeDownload("d1", { state: "error", error: "Network failed" })],
+    items: [tabItem],
+  });
+  assert.equal(list.children.length, 2);
+  const errorCard = list.children[0];
+  assert.equal(errorCard.querySelector(".error").textContent, "Network failed");
+  assert.equal(errorCard.querySelector("button.secondary").textContent, "Retry");
+  assert.ok(errorCard.querySelector("button.dismiss"));
+  assert.equal(list.children[1].querySelector("button.primary").textContent, "Download");
+
+  // 5. cancelled (removed from downloads) leaves only the tab item
+  emitState({ downloads: [], items: [tabItem] });
+  assert.equal(list.children.length, 1);
+  assert.equal(list.children[0].querySelector("button.primary").textContent, "Download");
+});
+
+test("new download insertion at index 0 and row reordering only move mismatched elements", async () => {
+  const { list, counts, resetCounts, emitState } = await mountPopup();
+
+  const d1 = makeDownload("d1", { percent: 10 });
+  const itemA = makeItem("a");
+  const itemB = makeItem("b");
+
+  emitState({ downloads: [d1], items: [itemA, itemB] });
+  assert.equal(list.children.length, 3);
+  const cardD1 = list.children[0];
+  const cardA = list.children[1];
+  const cardB = list.children[2];
+
+  // Insert a new download d2 at index 0; d1, itemA, itemB remain in order after it.
+  resetCounts();
+  const d2 = makeDownload("d2", { percent: 0 });
+  emitState({ downloads: [d2, d1], items: [itemA, itemB] });
+
+  assert.equal(list.children.length, 4);
+  assert.equal(list.children[1], cardD1);
+  assert.equal(list.children[2], cardA);
+  assert.equal(list.children[3], cardB);
+  assert.equal(counts.listInsertBefore, 1);
+  assert.equal(counts.listAppend, 0);
+
+  // Reorder downloads [d1, d2]; only d1 needs to move before d2.
+  resetCounts();
+  emitState({ downloads: [d1, d2], items: [itemA, itemB] });
+
+  assert.equal(list.children[0], cardD1);
+  assert.equal(list.children[2], cardA);
+  assert.equal(list.children[3], cardB);
+  assert.equal(counts.listInsertBefore, 1);
+  assert.equal(counts.listAppend, 0);
+});
+
+test("tab item quality menu toggles open and closed and survives download progress ticks", async () => {
+  const { list, sent, counts, resetCounts, emitState } = await mountPopup();
+
+  const d1 = makeDownload("d1", { percent: 5, speed: 1_000_000 });
+  const item = makeItem("multi");
+  emitState({ downloads: [d1], items: [item] });
+
+  const itemCard = list.children[1];
+  const caret = itemCard.querySelector("button.caret");
+  const menu = itemCard.querySelector(".menu");
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+
+  // Open menu
+  caret.click();
+  assert.equal(menu.hidden, false);
+  assert.equal(caret.getAttribute("aria-expanded"), "true");
+
+  // Download progress tick does not rebuild item card or close the open menu
+  resetCounts();
+  emitState({ downloads: [{ ...d1, percent: 35, speed: 2_000_000 }], items: [item] });
+  assert.equal(list.children[1], itemCard);
+  assert.equal(menu.hidden, false);
+  assert.equal(caret.getAttribute("aria-expanded"), "true");
+  assert.equal(counts.createElement, 0);
+  assert.equal(counts.replaceWith, 0);
+  assert.equal(counts.listAppend, 0);
+  assert.equal(counts.listInsertBefore, 0);
+
+  // Clicking a quality choice sends download message and closes menu
+  const choice720 = menu.querySelectorAll('[role="menuitem"]')[1];
+  assert.equal(choice720.textContent, "720p");
+  choice720.click();
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "multi", height: 720 });
+});
