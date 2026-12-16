@@ -20,6 +20,7 @@ from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
 from .probe import is_drm_error, short_error
 from .progress import ProgressTracker
+from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 
 log = logging.getLogger(__name__)
 
@@ -39,11 +40,12 @@ class _Download:
 
 class DownloadManager:
     def __init__(self, emit: Callable[[dict], None], downloads_dir: Path, work_dir: Path,
-                 ytdlp_cmd: Sequence[str] = ("yt-dlp",)):
+                 ytdlp_cmd: Sequence[str] = ("yt-dlp",), *, proxy_url: str | None = None):
         self._emit = emit
         self._downloads_dir = downloads_dir
         self._work_dir = work_dir
         self._ytdlp_cmd = list(ytdlp_cmd)
+        self._proxy_url = proxy_url
         self._lock = threading.Lock()
         self._active: dict[str, _Download] = {}
 
@@ -144,47 +146,58 @@ class DownloadManager:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
         try:
             validate_public_url(download.req["url"])
-            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
+            cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
+                                     proxy_url=self._proxy_url)
         except ValueError as e:
             log.warning("refusing to download %s: %s", download.req.get("url"), e)
             return False, str(e)
-        tracker = ProgressTracker()
-        other_lines: deque[str] = deque(maxlen=50)
-        done_path = None
-        with self._lock:
-            if download.cancelled:
-                return False, ""
-            download.process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
-                encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        stderr_lines: deque[str] = deque(maxlen=50)
-        stderr_thread = threading.Thread(
-            target=_drain_stream,
-            args=(download.process.stderr, stderr_lines),
-            name=f"stderr-{download.req['downloadId']}",
-            daemon=True,
-        )
-        stderr_thread.start()
+        ephemeral_proxy = SSRFGuardProxy() if self._proxy_url is None else None
+        active_proxy_url = self._proxy_url if self._proxy_url is not None else ephemeral_proxy.url
         try:
-            with download.process.stdout as stdout:
-                for line in stdout:
-                    event = tracker.feed(line)
-                    if event is None:
-                        other_lines.append(line)
-                        continue
-                    if event["event"] == "done":
-                        done_path = event["path"]  # still in the temp dir; reported once it's placed
-                    elif not download.cancelled:
-                        self._send(download, event)
+            if ephemeral_proxy is not None:
+                cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd,
+                                         proxy_url=active_proxy_url)
+            tracker = ProgressTracker()
+            other_lines: deque[str] = deque(maxlen=50)
+            done_path = None
+            with self._lock:
+                if download.cancelled:
+                    return False, ""
+                download.process = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                    encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
+                    env={**proxy_env(active_proxy_url), "PYTHONUNBUFFERED": "1"})
+            stderr_lines: deque[str] = deque(maxlen=50)
+            stderr_thread = threading.Thread(
+                target=_drain_stream,
+                args=(download.process.stderr, stderr_lines),
+                name=f"stderr-{download.req['downloadId']}",
+                daemon=True,
+            )
+            stderr_thread.start()
+            try:
+                with download.process.stdout as stdout:
+                    for line in stdout:
+                        event = tracker.feed(line)
+                        if event is None:
+                            other_lines.append(line)
+                            continue
+                        if event["event"] == "done":
+                            done_path = event["path"]  # still in the temp dir; reported once it's placed
+                        elif not download.cancelled:
+                            self._send(download, event)
+            finally:
+                stderr_thread.join()
+            code = download.process.wait()
+            if code == 0 and done_path:
+                return True, done_path
+            if code == 0:
+                return False, "yt-dlp finished without producing a file"
+            output = redact_proxy_credentials("".join(other_lines) + "".join(stderr_lines), active_proxy_url)
+            return False, short_error(output)
         finally:
-            stderr_thread.join()
-        code = download.process.wait()
-        if code == 0 and done_path:
-            return True, done_path
-        if code == 0:
-            return False, "yt-dlp finished without producing a file"
-        return False, short_error("".join(other_lines) + "".join(stderr_lines))
+            if ephemeral_proxy is not None:
+                ephemeral_proxy.close()
 
 
 def _resolve_download_temp(download_id: object, work_dir: Path) -> Path:
