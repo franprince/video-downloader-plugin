@@ -5,6 +5,7 @@ import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { classifyRequest } from "./lib/media.js";
 import { readPageMeta } from "./lib/pagemeta.js";
+import { createProbeController, requestFields } from "./lib/probe.js";
 import { cookieUrls, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
@@ -64,23 +65,11 @@ chrome.webRequest.onHeadersReceived.addListener(
     const media = classifyRequest({
       url: d.url, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
-    if (media) onStreamFound(d.tabId, media, sent);
+    if (media) probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent));
   },
   ALL_URLS,
   ["responseHeaders", "extraHeaders"],
 );
-
-async function onStreamFound(tabId, media, sent) {
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab) return;
-  const item = tabs.addStream(tabId, {
-    kind: media.kind, url: media.url, size: media.size, headers: pickReplayHeaders(sent), pageUrl: tab.url,
-    title: tab.title,
-  });
-  if (!item) return;
-  await addThumbnail(tabId, item.key);
-  probe(tabId, item);
-}
 
 async function addThumbnail(tabId, key) {
   try {
@@ -132,49 +121,33 @@ chrome.webNavigation.onCommitted.addListener((d) => {
 
 // Same-document navigations (YouTube moving between videos without a page load).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
-  if (d.frameId === 0) tabs.resetSite(d.tabId);
-  checkSite(d.tabId, d.frameId, d.url);
+  probeController.onHistoryStateUpdated(d);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => tabs.removeTab(tabId));
 
 // ---------------------------------------------------------------- probing
 
-function requestFields(item) {
-  return {
-    url: item.url,
-    kind: item.source,
-    streamKind: item.source === "stream" ? item.kind : null,
-    extractor: item.extractor,
-    referer: item.referer,
-    headers: item.headers,
-  };
-}
-
 async function collectCookies(urls) {
   const lists = await Promise.all(cookieUrls(urls).map((url) => chrome.cookies.getAll({ url }).catch(() => [])));
   return wireCookies(lists.flat());
 }
 
-async function probe(tabId, item) {
-  try {
-    const cookies = await collectCookies([item.pageUrl, item.url]);
-    const reply = await helper.request("probe", {
-      ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null,
-    });
-    tabs.setProbe(tabId, item.key, { ok: true, info: reply.info });
-  } catch (err) {
-    tabs.setProbe(tabId, item.key, { ok: false, error: err.message, drm: !!err.reply?.drm });
-  }
+const probeController = createProbeController({
+  tabs,
+  getTab: (tabId) => chrome.tabs.get(tabId),
+  addThumbnail,
+  collectCookies,
+  helper,
+  checkSite,
+});
+
+function probe(tabId, item) {
+  return probeController.probe(tabId, item);
 }
 
 function reprobeAll() {
-  for (const [tabId, item] of tabs.allItems()) {
-    if (item.status === "ready") continue;
-    tabs.setProbing(tabId, item.key);
-    probe(tabId, item);
-  }
+  return probeController.reprobeAll();
 }
 
 // ---------------------------------------------------------------- badge

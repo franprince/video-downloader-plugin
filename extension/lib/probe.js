@@ -1,0 +1,77 @@
+// Coordinates stream probing and defers thumbnail/probe work for streams hidden
+// behind a site match until they become visible.
+
+export function requestFields(item) {
+  return {
+    url: item.url,
+    kind: item.source,
+    streamKind: item.source === "stream" ? item.kind : null,
+    extractor: item.extractor,
+    referer: item.referer,
+    headers: item.headers,
+  };
+}
+
+export function createProbeController({ tabs, getTab, addThumbnail, collectCookies, helper, checkSite }) {
+  async function probeStream(tabId, item) {
+    await addThumbnail(tabId, item.key);
+    if (!tabs.get(tabId, item.key)) return;
+    if (tabs.hasSite(tabId)) {
+      tabs.setDeferred(tabId, item.key, true);
+      return;
+    }
+    await probe(tabId, item);
+  }
+
+  function flushDeferredStreams(tabId) {
+    const items = tabs.takeDeferredVisibleStreams(tabId);
+    return Promise.all(items.map((item) => probeStream(tabId, item)));
+  }
+
+  async function probe(tabId, item) {
+    try {
+      const cookies = await collectCookies([item.pageUrl, item.url]);
+      const reply = await helper.request("probe", {
+        ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null,
+      });
+      tabs.setProbe(tabId, item.key, { ok: true, info: reply.info });
+      if (reply.info?.isPlaylist) await flushDeferredStreams(tabId);
+    } catch (err) {
+      tabs.setProbe(tabId, item.key, { ok: false, error: err.message, drm: !!err.reply?.drm });
+    }
+  }
+
+  async function onStreamFound(tabId, media, headers) {
+    const tab = await getTab(tabId).catch(() => null);
+    if (!tab) return;
+    const item = tabs.addStream(tabId, {
+      kind: media.kind, url: media.url, size: media.size, headers, pageUrl: tab.url,
+      title: tab.title,
+    });
+    if (!item) return;
+    if (tabs.hasSite(tabId)) {
+      tabs.setDeferred(tabId, item.key, true);
+      return;
+    }
+    await probeStream(tabId, item);
+  }
+
+  async function onHistoryStateUpdated(d) {
+    if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
+    if (d.frameId === 0) tabs.resetSite(d.tabId);
+    await checkSite(d.tabId, d.frameId, d.url);
+    if (!tabs.hasSite(d.tabId)) await flushDeferredStreams(d.tabId);
+  }
+
+  function reprobeAll() {
+    const pending = [];
+    for (const [tabId, item] of tabs.visibleAllItems()) {
+      if (item.status === "ready") continue;
+      tabs.setProbing(tabId, item.key);
+      pending.push(probe(tabId, item));
+    }
+    return Promise.all(pending);
+  }
+
+  return { onStreamFound, onHistoryStateUpdated, flushDeferredStreams, probe, reprobeAll };
+}
