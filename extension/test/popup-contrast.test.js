@@ -185,12 +185,19 @@ test("popup.css meets WCAG 2.2 SC 1.4.11 (3:1) non-text contrast for progress ba
   const pctBlock = extractBlock(css, /(?:^|\n)\s*\.pct\s*\{/);
   const pctFg = resolveColor(getProperty(pctBlock, /(?:^|[;\s])color\s*:\s*([^;]+)/i), tokens);
 
+  // The stripes are the only cue that the bar is indeterminate, so they must be distinguishable
+  // from each other; otherwise the static full-width bar reads as 100% complete.
+  for (let i = 0; i < uniqueStripeColors.length; i++) {
+    for (let j = i + 1; j < uniqueStripeColors.length; j++) {
+      const stripeRatio = contrastRatio(uniqueStripeColors[i], uniqueStripeColors[j]);
+      assert.ok(
+        stripeRatio >= WCAG_AA_NON_TEXT,
+        `Expected reduced-motion stripes (${uniqueStripeColors[i]} vs ${uniqueStripeColors[j]}) contrast >= ${WCAG_AA_NON_TEXT}:1, got ${stripeRatio.toFixed(2)}:1`,
+      );
+    }
+  }
+
   for (const stripeColor of uniqueStripeColors) {
-    const trackRatio = contrastRatio(stripeColor, trackBg);
-    assert.ok(
-      trackRatio >= WCAG_AA_NON_TEXT,
-      `Expected reduced-motion stripe (${stripeColor} on ${trackBg}) contrast >= ${WCAG_AA_NON_TEXT}:1, got ${trackRatio.toFixed(2)}:1`,
-    );
     const textRatio = contrastRatio(pctFg, stripeColor);
     assert.ok(
       textRatio >= WCAG_AA_NORMAL_TEXT,

@@ -293,12 +293,13 @@ button:focus-visible {
     animation: none;
     left: 0;
     width: 100%;
+    /* Fill against track, so the stripes are visible and a static bar doesn't read as 100%. */
     background-image: repeating-linear-gradient(
       -45deg,
       var(--progress-fill),
       var(--progress-fill) 8px,
-      var(--accent) 8px,
-      var(--accent) 16px
+      var(--track) 8px,
+      var(--track) 16px
     );
   }
 }
