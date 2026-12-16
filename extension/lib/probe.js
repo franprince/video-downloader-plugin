@@ -1,7 +1,11 @@
 // Coordinates stream probing and defers thumbnail/probe work for streams hidden
 // behind a site match until they become visible.
 
-import { MAX_CONCURRENT_PROBES_PER_TAB, ProbeScheduler } from "./probes.js";
+import {
+  MAX_CONCURRENT_PROBES_GLOBAL,
+  MAX_CONCURRENT_PROBES_PER_TAB,
+  ProbeScheduler,
+} from "./probes.js";
 import { isLocalOrPrivateUrl } from "./request.js";
 
 export function requestFields(item) {
@@ -17,13 +21,15 @@ export function requestFields(item) {
 }
 
 export function createProbeController({
-  tabs, getTab, addThumbnail, collectCookies, helper, checkSite,
+  tabs, getTab, queryTabs = null, addThumbnail, collectCookies, helper, checkSite,
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
+  maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
 }) {
   const navGenerations = new Map(); // tabId -> number
-
+  const activeByWindow = new Map(); // windowId -> tabId
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
+    maxConcurrentGlobal,
     runProbe: async (tabId, item, { priority, isCancelled, onRequestId }) => {
       const cookies = await collectCookies({ targetUrl: item.url, pageUrl: item.pageUrl, tabId });
       if (isCancelled()) return null;
@@ -43,6 +49,77 @@ export function createProbeController({
       }
     },
   });
+
+  function isActiveInAnyWindow(tabId) {
+    for (const activeTabId of activeByWindow.values()) {
+      if (activeTabId === tabId) return true;
+    }
+    return false;
+  }
+
+  function isActiveTab(tabId) {
+    return scheduler.isActiveTab(tabId);
+  }
+
+  function promoteTab(tabId) {
+    scheduler.promoteTab(tabId);
+  }
+
+  function demoteTab(tabId) {
+    scheduler.demoteTab(tabId);
+  }
+
+  function onTabActivated({ tabId, windowId = 0 }) {
+    const prevTabId = activeByWindow.get(windowId);
+    if (prevTabId !== undefined && prevTabId !== tabId) {
+      activeByWindow.set(windowId, tabId);
+      if (!isActiveInAnyWindow(prevTabId)) {
+        scheduler.demoteTab(prevTabId);
+      }
+    } else {
+      activeByWindow.set(windowId, tabId);
+    }
+    scheduler.promoteTab(tabId);
+  }
+
+  function onTabRemoved(tabId) {
+    let wasActive = false;
+    for (const [windowId, activeTabId] of activeByWindow) {
+      if (activeTabId === tabId) {
+        activeByWindow.delete(windowId);
+        wasActive = true;
+      }
+    }
+    if (wasActive || scheduler.isActiveTab(tabId)) {
+      scheduler.demoteTab(tabId);
+    }
+    cancelTab(tabId);
+  }
+
+  async function syncActiveTabs() {
+    if (!queryTabs) return;
+    const activeTabs = await queryTabs({ active: true });
+    const prevActive = new Set(activeByWindow.values());
+    activeByWindow.clear();
+    const nextActive = new Set();
+    for (const tab of activeTabs) {
+      if (tab.id >= 0) {
+        activeByWindow.set(tab.windowId ?? 0, tab.id);
+        nextActive.add(tab.id);
+      }
+    }
+    for (const tabId of prevActive) {
+      if (!nextActive.has(tabId)) scheduler.demoteTab(tabId);
+    }
+    for (const tabId of nextActive) {
+      scheduler.promoteTab(tabId);
+    }
+  }
+
+  function clear() {
+    navGenerations.clear();
+    scheduler.clear();
+  }
 
   async function probeStream(tabId, item) {
     if (!tabs.get(tabId, item.key)) return;
@@ -106,16 +183,33 @@ export function createProbeController({
   }
 
   function reprobeAll() {
-    const toProbe = [];
+    const activeItems = [];
+    const backgroundItems = [];
     tabs.batch(() => {
       for (const [tabId, item] of tabs.visibleAllItems()) {
         if (item.status === "ready") continue;
         tabs.setProbing(tabId, item.key);
-        toProbe.push([tabId, item]);
+        if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, item]);
+        else backgroundItems.push([tabId, item]);
       }
     });
-    return Promise.all(toProbe.map(([tabId, item]) => probe(tabId, item)));
+    const ordered = activeItems.concat(backgroundItems);
+    return Promise.all(ordered.map(([tabId, item]) => probe(tabId, item)));
   }
 
-  return { onStreamFound, onHistoryStateUpdated, flushDeferredStreams, probe, reprobeAll, cancelTab };
+  return {
+    onStreamFound,
+    onHistoryStateUpdated,
+    flushDeferredStreams,
+    probe,
+    reprobeAll,
+    cancelTab,
+    clear,
+    isActiveTab,
+    promoteTab,
+    demoteTab,
+    onTabActivated,
+    onTabRemoved,
+    syncActiveTabs,
+  };
 }

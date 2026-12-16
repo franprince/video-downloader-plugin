@@ -49,6 +49,7 @@ helper.onStatus((status) => {
     checkOpenTabs();
   } else {
     siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
+    probeController.clear();
     downloads.failActive(HELPER_STOPPED);
   }
   broadcast();
@@ -136,6 +137,7 @@ function checkOpenTabs() {
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
   siteMatcher.onTabActivated(activeInfo);
+  probeController.onTabActivated(activeInfo);
 });
 
 chrome.webNavigation.onCommitted.addListener((d) => {
@@ -162,7 +164,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
   thumbnailCache.clear(tabId);
   siteMatcher.onTabRemoved(tabId);
-  probeController.cancelTab(tabId);
+  probeController.onTabRemoved(tabId);
   tabs.removeTab(tabId);
 });
 
@@ -187,6 +189,7 @@ async function collectCookies({ targetUrl, pageUrl, tabId }) {
 const probeController = createProbeController({
   tabs,
   getTab: (tabId) => chrome.tabs.get(tabId),
+  queryTabs: (query) => chrome.tabs.query(query),
   addThumbnail,
   collectCookies,
   helper,
@@ -329,4 +332,5 @@ chrome.runtime.onConnect.addListener((port) => {
 
 downloads.load().catch((e) => console.error("loading downloads failed", e));
 siteMatcher.syncActiveTabs().catch(() => {});
+probeController.syncActiveTabs().catch(() => {});
 startHelper();

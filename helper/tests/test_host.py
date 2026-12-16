@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 import signal
@@ -10,8 +12,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.framing import read_message, write_message
+from bvd.framing import MAX_OUTGOING, read_message, write_message
 from bvd.host import Host
+from bvd.thumbnail import MAX_THUMBNAIL_BYTES
 
 HELPER = Path(__file__).resolve().parent.parent
 HOST = HELPER / "bvd_host.py"
@@ -128,6 +131,13 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
+            # Wait until the host is up, so "rejected fast" measures queueing, not startup.
+            write_message(proc.stdin, {"id": 99, "type": "hello"})
+            while True:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if frame.get("id") == 99:
+                    break
             for i in range(12):
                 write_message(proc.stdin, {
                     "id": 100 + i, "type": "probe",
@@ -194,6 +204,13 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
+            # Wait until the host is up, so the timing below measures queueing, not startup.
+            write_message(proc.stdin, {"id": 199, "type": "hello"})
+            while True:
+                frame = read_message(proc.stdout)
+                self.assertIsNotNone(frame)
+                if frame.get("id") == 199:
+                    break
             for i in range(6):
                 write_message(proc.stdin, {
                     "id": 200 + i, "type": "probe",
@@ -770,6 +787,190 @@ class HostTest(unittest.TestCase):
             proc.stdin.close()
             proc.stdout.close()
             proc.wait(timeout=5)
+
+    def test_cancel_probe_not_blocked_by_backpressured_thumbnail_write(self):
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        big_data_url = "data:image/png;base64," + base64.b64encode(b"A" * MAX_THUMBNAIL_BYTES).decode("ascii")
+        thumb_returned = threading.Event()
+        cancel_dispatched = threading.Event()
+        cancel_dispatch_at = [0.0]
+
+        def fake_fetch(_url):
+            thumb_returned.set()
+            return big_data_url
+
+        orig_dispatch = Host._dispatch
+
+        def wrapped_dispatch(host_self, msg):
+            orig_dispatch(host_self, msg)
+            if msg.get("id") == 2:
+                cancel_dispatch_at[0] = time.monotonic()
+                cancel_dispatched.set()
+
+        raw_chunks: list[bytes] = []
+        reader_started = threading.Event()
+
+        def slow_reader():
+            reader_started.set()
+            while True:
+                chunk = os.read(h2c_in.fileno(), 16384)
+                if not chunk:
+                    break
+                raw_chunks.append(chunk)
+                time.sleep(0.01)
+
+        with (
+            mock.patch("bvd.host.fetch_thumbnail", side_effect=fake_fetch),
+            mock.patch.object(Host, "_dispatch", wrapped_dispatch),
+        ):
+            host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+            host_thread = threading.Thread(target=host.run, daemon=True)
+            host_thread.start()
+            reader_thread = threading.Thread(target=slow_reader, daemon=True)
+            try:
+                write_message(c2h_out, {"id": 1, "type": "fetch_thumbnail", "url": "https://cdn.example/big.png"})
+                self.assertTrue(thumb_returned.wait(timeout=2.0), "thumbnail worker did not run")
+                # Let the writer thread fill the pipe buffer before starting the throttled reader.
+                time.sleep(0.05)
+                reader_thread.start()
+                self.assertTrue(reader_started.wait(timeout=2.0))
+
+                t_send = time.monotonic()
+                write_message(c2h_out, {"id": 2, "type": "cancel_probe", "requestId": 999})
+                self.assertTrue(cancel_dispatched.wait(timeout=2.0), "cancel_probe did not dispatch")
+                dispatch_elapsed = cancel_dispatch_at[0] - t_send
+                self.assertLess(
+                    dispatch_elapsed,
+                    0.05,
+                    f"cancel_probe dispatch stalled for {dispatch_elapsed:.3f}s behind backpressured thumbnail write",
+                )
+            finally:
+                c2h_out.close()
+                host_thread.join(timeout=10)
+                h2c_out.close()
+                if reader_thread.is_alive():
+                    reader_thread.join(timeout=10)
+                c2h_in.close()
+                h2c_in.close()
+
+        # Verify both frames were completely and accurately flushed before exit.
+        stream = io.BytesIO(b"".join(raw_chunks))
+        frames: dict[int, dict] = {}
+        while (frame := read_message(stream)) is not None:
+            frames[frame["id"]] = frame
+        self.assertEqual(frames[1], {"id": 1, "ok": True, "dataUrl": big_data_url})
+        self.assertEqual(frames[2], {"id": 2, "ok": True})
+
+    def test_oversized_reply_sends_error_and_drops_oversized_event(self):
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+
+        host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+        host_thread = threading.Thread(target=host.run, daemon=True)
+        host_thread.start()
+        try:
+            host._send({"id": 1, "ok": True, "blob": "x" * MAX_OUTGOING})
+            host._send({"event": "progress", "blob": "x" * MAX_OUTGOING})
+            host._send({"id": 2, "ok": True})
+            c2h_out.close()
+            host_thread.join(timeout=5)
+            h2c_out.close()
+
+            frames = []
+            while (frame := read_message(h2c_in)) is not None:
+                frames.append(frame)
+            self.assertEqual(frames, [
+                {"id": 1, "ok": False, "error": "reply too large"},
+                {"id": 2, "ok": True},
+            ])
+        finally:
+            if not c2h_out.closed:
+                c2h_out.close()
+            host_thread.join(timeout=5)
+            c2h_in.close()
+            h2c_in.close()
+            if not h2c_out.closed:
+                h2c_out.close()
+
+    def test_broken_stdout_stops_writer_and_drops_subsequent_frames(self):
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+
+        class _BrokenStream:
+            def write(self, data: bytes) -> int:
+                raise BrokenPipeError("browser closed stdout")
+
+            def flush(self) -> None:
+                pass
+
+        host = Host(c2h_in, _BrokenStream(), ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+        host_thread = threading.Thread(target=host.run, daemon=True)
+        host_thread.start()
+        try:
+            host._send({"id": 1, "ok": True})
+            self.assertTrue(host._out_closed.wait(timeout=2.0), "writer did not mark output closed after OSError")
+            host._writer_thread.join(timeout=2.0)
+            self.assertFalse(host._writer_thread.is_alive())
+
+            for i in range(10):
+                host._send({"id": 100 + i, "ok": True})
+            self.assertTrue(host._out_queue.empty(), "frames should be dropped once stdout is closed")
+        finally:
+            c2h_out.close()
+            host_thread.join(timeout=5)
+            c2h_in.close()
+
+    def test_shutdown_does_not_hang_when_stdout_stalls(self):
+        work_dir = Path(self._tmp.name) / "work"
+        c2h_r, c2h_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+
+        write_entered = threading.Event()
+        release_write = threading.Event()
+
+        class _StalledStream:
+            def write(self, data: bytes) -> int:
+                write_entered.set()
+                release_write.wait(timeout=5.0)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        with mock.patch("bvd.host.WRITER_JOIN_TIMEOUT", 0.1):
+            host = Host(c2h_in, _StalledStream(), ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+            host_thread = threading.Thread(target=host.run, daemon=True)
+            host_thread.start()
+            try:
+                host._send({"id": 1, "ok": True})
+                self.assertTrue(write_entered.wait(timeout=2.0))
+                t_close = time.monotonic()
+                c2h_out.close()
+                host_thread.join(timeout=2.0)
+                elapsed = time.monotonic() - t_close
+                self.assertFalse(host_thread.is_alive(), "Host.run hung waiting on stalled stdout writer")
+                self.assertLess(elapsed, 1.0)
+            finally:
+                release_write.set()
+                if not c2h_out.closed:
+                    c2h_out.close()
+                host_thread.join(timeout=5)
+                c2h_in.close()
 
 
 if __name__ == "__main__":
