@@ -93,7 +93,7 @@ class HostTest(unittest.TestCase):
         proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=self.stderr, env=self.env)
         try:
-            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://x/1",
+            write_message(proc.stdin, {"id": 1, "type": "download", "downloadId": "d1", "url": "https://93.184.216.34/1",
                                        "kind": "site", "headers": {}, "cookies": [], "useCookies": False,
                                        "title": "Clip", "height": None})
             while (frame := read_message(proc.stdout)) is not None and frame.get("event") != "progress":

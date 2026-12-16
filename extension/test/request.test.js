@@ -4,6 +4,7 @@ import {
   cookieUrls,
   cookieUrlsForRequest,
   filterCookiesForRequest,
+  isLocalOrPrivateUrl,
   isSameSite,
   pickReplayHeaders,
   wireCookies,
@@ -50,6 +51,48 @@ test("wireCookies maps and de-duplicates", () => {
       expirationDate: 1798761600.5 },
     { name: "tok", value: "x", domain: ".bitfan.net", path: "/", secure: true, httpOnly: true, hostOnly: false },
   ]);
+});
+
+test("isLocalOrPrivateUrl detects local, loopback, and private literals", () => {
+  const blocked = [
+    "http://localhost/video.m3u8",
+    "http://sub.localhost:8080/a.m3u8",
+    "http://localhost./a.m3u8",
+    "http://127.0.0.1/a.m3u8",
+    "http://127.0.1.5/a.m3u8",
+    "http://0.0.0.0/a.m3u8",
+    "http://10.0.0.1/a.m3u8",
+    "http://172.16.0.1/a.m3u8",
+    "http://172.31.255.255/a.m3u8",
+    "http://192.168.1.10/a.m3u8",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://100.64.0.1/a.m3u8",
+    "http://[::1]/a.m3u8",
+    "http://[::]/a.m3u8",
+    "http://[fe80::1]/a.m3u8",
+    "http://[fc00::1]/a.m3u8",
+    "http://[fd12:3456::1]/a.m3u8",
+    "http://[::ffff:127.0.0.1]/a.m3u8",
+    "http://[::ffff:10.0.0.1]/a.m3u8",
+    "http://2130706433/a.m3u8",
+    "file:///etc/passwd",
+    "not a url",
+  ];
+  for (const url of blocked) {
+    assert.equal(isLocalOrPrivateUrl(url), true, `expected ${url} to be blocked`);
+  }
+
+  const allowed = [
+    "https://www.youtube.com/watch?v=abc",
+    "https://vimeo.com/76979871",
+    "http://93.184.216.34/stream.m3u8",
+    "http://172.32.0.1/stream.m3u8",
+    "https://[2606:2800:220:1:248:1893:25c8:1946]/stream.m3u8",
+    "http://[::ffff:93.184.216.34]/stream.m3u8",
+  ];
+  for (const url of allowed) {
+    assert.equal(isLocalOrPrivateUrl(url), false, `expected ${url} to be allowed`);
+  }
 });
 
 test("isSameSite enforces scheme, registrable site, and exact IP/localhost hosts", () => {
