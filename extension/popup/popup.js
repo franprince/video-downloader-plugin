@@ -8,6 +8,7 @@ import {
   formatBannerMessage,
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
+import { isLocalOrPrivateUrl } from "../lib/request.js";
 import { buildSections } from "../lib/rows.js";
 import { createMenuController } from "./menu-controller.js";
 
@@ -70,7 +71,8 @@ export function safeThumbnailUrl(value) {
   if (typeof value !== "string" || !value.trim()) return null;
   try {
     const parsed = new URL(value);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return isLocalOrPrivateUrl(parsed) ? null : parsed.href;
   } catch {
     return null;
   }

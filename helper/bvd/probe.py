@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -16,7 +17,7 @@ from pathlib import Path
 from .commands import build_probe_cmd
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary
-from .netguard import validate_public_url
+from .netguard import is_public_ip, validate_public_url
 
 log = logging.getLogger(__name__)
 
@@ -84,11 +85,29 @@ def _safe_thumbnail_url(value: object) -> str | None:
         return None
     try:
         parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
     except ValueError:
         return None
-    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
-        return url
-    return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        return None
+    bare_host = hostname.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(bare_host)
+    except ValueError:
+        if bare_host.isascii():
+            try:
+                packed = socket.inet_aton(bare_host)
+            except OSError:
+                packed = None
+            if packed is not None and not is_public_ip(str(ipaddress.IPv4Address(packed))):
+                return None
+    else:
+        if not is_public_ip(bare_host):
+            return None
+    return url
 
 
 def parse_probe(info: dict, kind: str, fallback_title: str | None = None) -> dict:
