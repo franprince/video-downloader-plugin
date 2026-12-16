@@ -131,6 +131,7 @@ test("projectDownload strips unused fields and keeps popup-read fields", () => {
     title: "Concert Archive",
     thumbnail: "https://cdn.example.com/thumb.jpg",
     duration: 3661,
+    height: 1080,
     state: "downloading",
     percent: 42.5,
     speed: 2500000,
@@ -143,12 +144,19 @@ test("projectDownload strips unused fields and keeps popup-read fields", () => {
       url: "https://cdn.example.com/live/master.m3u8",
     },
   });
-  for (const omitted of ["tabId", "tag", "height", "eta", "createdAt", "finishedAt"]) {
+  for (const omitted of ["tabId", "tag", "eta", "createdAt", "finishedAt"]) {
     assert.equal(omitted in projected, false);
   }
   for (const omitted of ["headers", "referer", "pageUrl", "title", "height", "useCookies", "downloadId"]) {
     assert.equal(omitted in projected.request, false);
   }
+});
+
+test("projectDownload falls back to null when height is null or missing", () => {
+  assert.equal(projectDownload(fullDownload({ height: null })).height, null);
+  const legacy = fullDownload();
+  delete legacy.height;
+  assert.equal(projectDownload(legacy).height, null);
 });
 
 test("projectDownload handles missing request safely", () => {
@@ -251,6 +259,7 @@ test("buildRows and typeTag match between full store objects and projected objec
             key: `download:${row.download.downloadId}`,
             tag: downloadTag(row.download),
             title: row.download.title,
+            height: row.download.height ?? null,
             state: row.download.state,
             duration: row.download.duration,
             error: row.download.error,

@@ -32,6 +32,7 @@ export function projectDownload(download) {
     title: download.title,
     thumbnail: download.thumbnail,
     duration: download.duration,
+    height: download.height ?? null,
     state: download.state,
     percent: download.percent,
     speed: download.speed,

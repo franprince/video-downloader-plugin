@@ -76,7 +76,7 @@ export function safeThumbnailUrl(value) {
   }
 }
 
-function card({ titleId, thumbnail, duration, tag, live, title, actions, actionsClass = "actions", onDismiss }) {
+function card({ titleId, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   return el("li", { className: "card" },
@@ -87,6 +87,7 @@ function card({ titleId, thumbnail, duration, tag, live, title, actions, actions
       el("h3", { className: "title", title },
         live ? el("span", { className: "tag live" }, "LIVE") : null,
         el("span", { className: "tag" }, tag),
+        qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
       el("div", { className: actionsClass }, actions)),
     onDismiss ? button("×", "dismiss", onDismiss, { title: "Dismiss", "aria-label": dismissLabel }) : null);
@@ -309,7 +310,9 @@ function downloadActions(d, { key, idPrefix, titleId }) {
       );
       return {
         actions: [
-          revealError ? el("span", { className: "error reveal-error", title: revealError }, revealError) : null,
+          revealError
+            ? el("span", { className: "error reveal-error", title: revealError }, revealError)
+            : el("span", { className: "status-saved" }, "Saved"),
           showBtn,
         ],
         refs: {},
@@ -377,6 +380,7 @@ function snapshotDownload(d, revealError) {
     path: d.path,
     title: d.title,
     thumbnail: d.thumbnail,
+    height: d.height ?? null,
     requestUrl: d.request?.url,
     revealError,
   };
@@ -390,6 +394,7 @@ function matchesDownloadSnapshot(snapshot, d, revealError) {
     snapshot.path === d.path &&
     snapshot.title === d.title &&
     snapshot.thumbnail === d.thumbnail &&
+    snapshot.height === (d.height ?? null) &&
     snapshot.requestUrl === d.request?.url &&
     snapshot.revealError === revealError
   );
@@ -445,7 +450,7 @@ function rowView(row) {
         const finished = d.state === "done" || d.state === "error";
         const { actions, actionsClass, refs } = downloadActions(d, { key, idPrefix, titleId });
         const element = card({
-          titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), title,
+          titleId, thumbnail: d.thumbnail, duration: d.duration, tag: downloadTag(d), qualityTag: qualityLabel(d.height), title,
           actions,
           actionsClass,
           onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
