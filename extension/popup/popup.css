@@ -70,6 +70,7 @@ main {
   min-height: 0;
   overflow-y: auto;
   padding: 8px;
+  scroll-padding-bottom: 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -301,9 +302,9 @@ button:focus-visible {
 .split button:focus-visible { position: relative; z-index: 1; }
 
 /* Quality choices wrap onto their own line inside the card, so the popup can't clip them. */
-.menu { flex-basis: 100%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.menu { flex-basis: 100%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; scroll-margin-bottom: 9px; }
 .menu[hidden] { display: none; }
-.menu button { background: var(--tag); font-weight: 500; padding: 5px 10px; min-height: 28px; }
+.menu button { background: var(--tag); font-weight: 500; padding: 5px 10px; min-height: 28px; scroll-margin-bottom: 9px; }
 .menu button:hover { background: var(--accent); }
 
 .dismiss {
