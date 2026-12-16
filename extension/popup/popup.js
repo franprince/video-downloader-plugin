@@ -567,7 +567,7 @@ function restoreFocusAfterRender(focusCtx, views) {
   if (focusCtx.activeId && focusCtx.key) {
     const cardEl = rendered.get(focusCtx.key)?.element;
     const sameControl = cardEl
-      ? cardEl.querySelectorAll("button").find((btn) => btn.id === focusCtx.activeId)
+      ? Array.from(cardEl.querySelectorAll("button")).find((btn) => btn.id === focusCtx.activeId)
       : null;
     if (isFocusableButton(sameControl)) {
       sameControl.focus();
