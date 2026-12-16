@@ -1695,3 +1695,89 @@ test("completed cards render Saved beside Show in folder, swap to reveal_error, 
   assert.equal(restoredDoneCard.querySelector(".reveal-error"), null);
   assert.equal(restoredDoneCard.querySelector(".status-saved").textContent, "Saved");
 });
+
+test("cancelling download renders disabled Cancelling… danger button, moves focus cleanly, and announces cancellation", async () => {
+  const { doc, list, livePolite, emitState, emitMessage } = await mountPopup();
+  const activeDl = makeDownload("d1", {
+    state: "downloading",
+    title: "Keynote Stream",
+    percent: 52,
+    speed: 3_200_000,
+  });
+  const item = makeItem("https://example.com/other", { title: "Second Video" });
+
+  emitState({ downloads: [activeDl], items: [item] });
+
+  const activeCard = list.children[1];
+  const cancelBtn = activeCard.querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(cancelBtn.textContent, "Cancel");
+  assert.equal(cancelBtn.getAttribute("disabled"), null);
+  cancelBtn.focus();
+  assert.equal(doc.activeElement, cancelBtn);
+
+  // Transition to cancelling state
+  emitState({
+    downloads: [{ ...activeDl, state: "cancelling" }],
+    items: [item],
+  });
+
+  const cancellingCard = list.children[1];
+  const cancellingBtn = cancellingCard.querySelector("button.danger");
+  assert.ok(cancellingBtn);
+  assert.equal(cancellingBtn.textContent, "Cancelling…");
+  assert.equal(cancellingBtn.getAttribute("disabled"), "");
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
+  assert.equal(cancellingCard.querySelector(".speed").textContent, "3.2 MB/s");
+  assert.equal(livePolite.textContent, "Keynote Stream: Cancelling…");
+
+  // Focus moved off the now-disabled Cancelling… button to the nearest enabled card control
+  const nextCardDownloadBtn = list.children[3].querySelector("button.primary");
+  assert.equal(doc.activeElement, nextCardDownloadBtn);
+
+  // Late progress delta message does not mutate a cancelling card
+  emitMessage({ type: "progress", downloadId: "d1", percent: 90, speed: 9_000_000 });
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "52%");
+
+  // Removing the cancelling download announces Download cancelled politely
+  emitState({ downloads: [], items: [item] });
+  assert.equal(livePolite.textContent, "Keynote Stream: Download cancelled");
+});
+
+test("cancel_error renders inline on active card, announces assertively, and clears on retry or terminal state", async () => {
+  const { doc, list, sent, liveAssertive, emitState, emitMessage } = await mountPopup();
+  const dl1 = makeDownload("d1", { state: "downloading", title: "Live Concert", percent: 40, speed: 2_000_000 });
+  const dl2 = makeDownload("d2", { state: "merging", title: "Other Clip", percent: 100 });
+
+  emitState({ downloads: [dl1, dl2] });
+
+  const cancelBtn1 = list.children[1].querySelector("button.danger");
+  cancelBtn1.focus();
+  cancelBtn1.click();
+  assert.deepEqual(sent.at(-1), { type: "cancel", downloadId: "d1" });
+
+  // Background sends cancel_error after reverting d1
+  emitMessage({ type: "cancel_error", downloadId: "d1", message: "Helper disconnected" });
+
+  const err1 = list.children[1].querySelector(".cancel-error");
+  assert.ok(err1);
+  assert.equal(err1.textContent, "Helper disconnected");
+  assert.equal(list.children[2].querySelector(".cancel-error"), null);
+  assert.equal(liveAssertive.textContent, "Live Concert: Helper disconnected");
+
+  // Focus stays on the Cancel button after card re-renders with inline error
+  const updatedCancelBtn1 = list.children[1].querySelector("button.danger");
+  assert.equal(doc.activeElement, updatedCancelBtn1);
+
+  // Clicking Cancel again clears the inline error immediately and retries cancel
+  updatedCancelBtn1.click();
+  assert.equal(list.children[1].querySelector(".cancel-error"), null);
+  assert.deepEqual(sent.at(-1), { type: "cancel", downloadId: "d1" });
+
+  // Also verify cancel_error clears when a download reaches a terminal state
+  emitMessage({ type: "cancel_error", downloadId: "d2", message: "Process busy" });
+  assert.equal(list.children[2].querySelector(".cancel-error").textContent, "Process busy");
+  emitState({ downloads: [dl1, { ...dl2, state: "done", path: "/tmp/other.mp4" }] });
+  const doneCard = list.children[3];
+  assert.equal(doneCard.querySelector(".cancel-error"), null);
+});

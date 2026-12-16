@@ -98,3 +98,18 @@ export function handleRevealRequest({ helper, popups, port, msg, warn = console.
     }
   });
 }
+
+export function handleCancelRequest({ downloads, helper, popups, port, msg, warn = console.warn }) {
+  downloads.markCancelling(msg.downloadId);
+  return helper.request("cancel", { downloadId: msg.downloadId }).catch((e) => {
+    downloads.revertCancelling(msg.downloadId);
+    const message = e?.message || "Could not cancel download";
+    warn("cancel failed:", message);
+    if (!popups.has(port)) return;
+    try {
+      port.postMessage({ type: "cancel_error", downloadId: msg.downloadId, message });
+    } catch {
+      popups.delete(port);
+    }
+  });
+}

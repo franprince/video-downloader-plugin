@@ -32,6 +32,7 @@ const menuController = createMenuController({ doc: document });
 const rendered = new Map(); // row key -> {snapshot, element, refs, lastPercent, lastSpeed, overflowChecked}
 const expandedErrors = new Set(); // row keys with inline expanded error details
 const revealErrors = new Map(); // downloadId -> transient reveal failure message
+const cancelErrors = new Map(); // downloadId -> transient cancel failure message
 
 function send(msg) {
   port.postMessage(msg);
@@ -305,10 +306,19 @@ function itemActions(item, ctx) {
 }
 
 function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null }) {
+  const cancelError = cancelErrors.get(d.downloadId) || null;
+  const cancelErrorEl = cancelError
+    ? el("span", { className: "error cancel-error", title: cancelError }, cancelError)
+    : null;
   const cancel = scopedButton(
     "Cancel",
     "danger",
-    helperReady ? () => send({ type: "cancel", downloadId: d.downloadId }) : null,
+    helperReady
+      ? () => {
+          if (cancelErrors.delete(d.downloadId) && prevState) render(prevState);
+          send({ type: "cancel", downloadId: d.downloadId });
+        }
+      : null,
     `${idPrefix}-cancel`,
     titleId,
     helperReady ? {} : { disabled: true, title: helperDisabledTitle },
@@ -320,7 +330,7 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
       const { bar, fill, pct } = progressBar({ label, percent: d.percent });
       const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
       return {
-        actions: [bar, speed, cancel],
+        actions: [bar, speed, cancel, cancelErrorEl],
         refs: { bar, fill, pct, speed },
       };
     }
@@ -328,7 +338,24 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
       const label = labelTarget ? `Merging ${labelTarget}` : "Merging download";
       const { bar } = progressBar({ label, indeterminate: true });
       return {
-        actions: [bar, cancel],
+        actions: [bar, cancel, cancelErrorEl],
+        refs: {},
+      };
+    }
+    case "cancelling": {
+      const label = labelTarget ? `Cancelling ${labelTarget}` : "Cancelling download";
+      const { bar } = progressBar({ label, percent: d.percent });
+      const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
+      const cancellingBtn = scopedButton(
+        "Cancelling…",
+        "danger",
+        null,
+        `${idPrefix}-cancel`,
+        titleId,
+        { disabled: true },
+      );
+      return {
+        actions: [bar, speed, cancellingBtn],
         refs: {},
       };
     }
@@ -413,7 +440,7 @@ function sameItemInfo(a, b) {
   );
 }
 
-function snapshotDownload(d, revealError, helperReady, helperDisabledTitle) {
+function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle) {
   return {
     kind: "download",
     state: d.state,
@@ -424,12 +451,13 @@ function snapshotDownload(d, revealError, helperReady, helperDisabledTitle) {
     height: d.height ?? null,
     requestUrl: d.request?.url,
     revealError,
+    cancelError,
     helperReady,
     helperDisabledTitle,
   };
 }
 
-function matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDisabledTitle) {
+function matchesDownloadSnapshot(snapshot, d, revealError, cancelError, helperReady, helperDisabledTitle) {
   return (
     snapshot?.kind === "download" &&
     snapshot.state === d.state &&
@@ -440,6 +468,7 @@ function matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDi
     snapshot.height === (d.height ?? null) &&
     snapshot.requestUrl === d.request?.url &&
     snapshot.revealError === revealError &&
+    snapshot.cancelError === cancelError &&
     snapshot.helperReady === helperReady &&
     snapshot.helperDisabledTitle === helperDisabledTitle
   );
@@ -486,12 +515,14 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
     const d = row.download;
     const key = `download:${d.downloadId}`;
     if (d.state !== "done") revealErrors.delete(d.downloadId);
+    if (d.state !== "downloading" && d.state !== "merging") cancelErrors.delete(d.downloadId);
     if (d.state !== "error") expandedErrors.delete(key);
     const revealError = revealErrors.get(d.downloadId) || null;
+    const cancelError = cancelErrors.get(d.downloadId) || null;
     return {
       key,
       itemKey: d.itemKey ?? null,
-      matches: (snapshot) => matchesDownloadSnapshot(snapshot, d, revealError, helperReady, helperDisabledTitle),
+      matches: (snapshot) => matchesDownloadSnapshot(snapshot, d, revealError, cancelError, helperReady, helperDisabledTitle),
       build: () => {
         const idPrefix = rowIdPrefix(key);
         const titleId = `${idPrefix}-title`;
@@ -512,7 +543,7 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
         });
         if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
         return {
-          snapshot: snapshotDownload(d, revealError, helperReady, helperDisabledTitle),
+          snapshot: snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle),
           element,
           refs,
           overflowChecked: false,
@@ -747,7 +778,11 @@ function render(state) {
   for (const [key, { element }] of rendered) {
     if (!keep.has(key)) {
       if (key.startsWith("item:")) menuController.unregister(key.slice(5));
-      if (key.startsWith("download:")) revealErrors.delete(key.slice(9));
+      if (key.startsWith("download:")) {
+        const downloadId = key.slice(9);
+        revealErrors.delete(downloadId);
+        cancelErrors.delete(downloadId);
+      }
       expandedErrors.delete(key);
       element.remove();
       rendered.delete(key);
@@ -783,6 +818,20 @@ function handleRevealError({ downloadId, message }) {
   if (!downloadId) return;
   const text = (typeof message === "string" && message.trim()) || "Could not open folder";
   revealErrors.set(downloadId, text);
+  if (prevState) {
+    render(prevState);
+    const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
+    const title = download?.title || download?.request?.url || "Download";
+    liveAnnouncer.announce([{ politeness: "assertive", text: `${title}: ${text}` }]);
+  } else {
+    liveAnnouncer.announce([{ politeness: "assertive", text }]);
+  }
+}
+
+function handleCancelError({ downloadId, message }) {
+  if (!downloadId) return;
+  const text = (typeof message === "string" && message.trim()) || "Could not cancel download";
+  cancelErrors.set(downloadId, text);
   if (prevState) {
     render(prevState);
     const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
@@ -830,6 +879,8 @@ async function init() {
       if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
     } else if (msg.type === "reveal_error") {
       handleRevealError(msg);
+    } else if (msg.type === "cancel_error") {
+      handleCancelError(msg);
     }
   });
   send({ type: "subscribe", tabId });
