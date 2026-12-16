@@ -66,3 +66,16 @@ export function broadcastState(popups, stateFor, targetTabId = null) {
     }
   }
 }
+
+export function handleRevealRequest({ helper, popups, port, msg, warn = console.warn }) {
+  return helper.request("reveal", { path: msg.path }).catch((e) => {
+    const message = e?.message || "Could not open folder";
+    warn("reveal failed:", message);
+    if (!popups.has(port)) return;
+    try {
+      port.postMessage({ type: "reveal_error", downloadId: msg.downloadId, message });
+    } catch {
+      popups.delete(port);
+    }
+  });
+}

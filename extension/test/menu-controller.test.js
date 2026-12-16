@@ -91,6 +91,21 @@ test("attach sets ARIA semantics, unique menu id, and hidden closed state", () =
   }
 });
 
+test("attach applies contextual menu aria-label and falls back to Other qualities when blank", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+
+  const caret1 = createFakeEl(doc, { tag: "button" });
+  const menu1 = createFakeEl(doc, { tag: "div", role: "menu", children: [createFakeEl(doc, { tag: "button", role: "menuitem" })] });
+  controller.attach("video-1", { caret: caret1, menu: menu1, label: "  Other qualities for Ocean Documentary  " });
+  assert.equal(menu1.getAttribute("aria-label"), "Other qualities for Ocean Documentary");
+
+  const caret2 = createFakeEl(doc, { tag: "button" });
+  const menu2 = createFakeEl(doc, { tag: "div", role: "menu", children: [createFakeEl(doc, { tag: "button", role: "menuitem" })] });
+  controller.attach("video-2", { caret: caret2, menu: menu2, label: "   " });
+  assert.equal(menu2.getAttribute("aria-label"), "Other qualities");
+});
+
 test("caret Enter, Space, ArrowDown, and ArrowUp open menu with focus and roving tabindex", () => {
   const doc = createFakeDoc();
   const controller = createMenuController({ doc });

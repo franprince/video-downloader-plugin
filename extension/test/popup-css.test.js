@@ -33,6 +33,12 @@ test(".split button:focus-visible lifts focused split buttons above siblings", (
   assert.match(block, /\bz-index\s*:\s*1\b/i);
 });
 
+test("#list:focus-visible defines a high-contrast outline and offset", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*#list:focus-visible\s*\{/);
+  assert.match(block, /\boutline\s*:\s*2px\s+solid\s+#(?:ffffff|fff)\b/i);
+  assert.match(block, /\boutline-offset\s*:\s*2px\b/i);
+});
+
 test("prefers-reduced-motion disables .fill transitions and indeterminate slide animation", () => {
   const mediaBlock = extractBlock(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/);
 
@@ -44,6 +50,24 @@ test("prefers-reduced-motion disables .fill transitions and indeterminate slide 
   assert.match(indeterminateBlock, /\bleft\s*:\s*0\b/i);
   assert.match(indeterminateBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
   assert.match(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
+});
+
+test(".banner.connecting uses calm card styling without an error border", () => {
+  const block = extractBlock(css, /\.banner\.connecting\s*\{/);
+  assert.match(block, /\bbackground\s*:\s*var\(--card\)/i);
+  assert.match(block, /\bborder-color\s*:\s*transparent\b/i);
+});
+
+test(".actions .reveal right-aligns Show in folder", () => {
+  const block = extractBlock(css, /\.actions\s+\.reveal\s*\{/);
+  assert.match(block, /\bmargin-left\s*:\s*auto\b/i);
+});
+
+test(".error.expanded removes the two-line clamp inline", () => {
+  const block = extractBlock(css, /\.error\.expanded\s*\{/);
+  assert.match(block, /\bdisplay\s*:\s*block\b/i);
+  assert.match(block, /-webkit-line-clamp\s*:\s*unset\b/i);
+  assert.match(block, /\boverflow\s*:\s*visible\b/i);
 });
 
 function parsePx(block, property) {
@@ -99,7 +123,6 @@ test(".dismiss meets 24x24px target size, centers content, has hover background,
   const titleClearanceBlock = extractBlock(css, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
   assert.ok(parsePx(titleClearanceBlock, "padding-right") >= 28);
 });
-
 test("header is sticky at y=0 with opaque background above scrolling content", () => {
   const mainBlock = extractBlock(css, /(?:^|\n)\s*main\s*\{/);
   assert.match(mainBlock, /\boverflow-y\s*:\s*auto\b/i);
@@ -115,4 +138,3 @@ test(".section-action meets 24px minimum target height", () => {
   const block = extractBlock(css, /(?:^|\n)\s*\.section-action\s*\{/);
   assert.ok(parsePx(block, "min-height") >= 24);
 });
-

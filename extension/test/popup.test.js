@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -216,16 +217,34 @@ function createFakeDom() {
   banner.id = "banner";
   const bannerMessage = new FakeElement("p", doc);
   bannerMessage.className = "banner-message";
+  const bannerFix = new FakeElement("p", doc);
+  bannerFix.className = "banner-fix";
   const bannerCode = new FakeElement("code", doc);
+  bannerFix.append(bannerCode);
+  const bannerActions = new FakeElement("div", doc);
+  bannerActions.className = "banner-actions";
+  const copyCommand = new FakeElement("button", doc);
+  copyCommand.id = "copy-command";
+  copyCommand.textContent = "Copy command";
   const reconnect = new FakeElement("button", doc);
   reconnect.id = "reconnect";
-  banner.append(bannerMessage, bannerCode, reconnect);
+  reconnect.textContent = "Try again";
+  bannerActions.append(copyCommand, reconnect);
+  banner.append(bannerMessage, bannerFix, bannerActions);
+
+  const livePolite = new FakeElement("div", doc);
+  livePolite.id = "live-polite";
+  const liveAssertive = new FakeElement("div", doc);
+  liveAssertive.id = "live-assertive";
 
   const byId = new Map([
     ["list", list],
     ["empty", empty],
     ["banner", banner],
+    ["copy-command", copyCommand],
     ["reconnect", reconnect],
+    ["live-polite", livePolite],
+    ["live-assertive", liveAssertive],
   ]);
 
   function resetCounts() {
@@ -235,7 +254,7 @@ function createFakeDom() {
     counts.listInsertBefore = 0;
   }
 
-  return { doc, list, empty, banner, reconnect, counts, resetCounts };
+  return { doc, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
 }
 
 async function mountPopup() {
@@ -272,7 +291,11 @@ async function mountPopup() {
     for (const fn of messageListeners) fn(msg);
   }
 
-  return { ...dom, sent, emitState };
+  function emitMessage(msg) {
+    for (const fn of messageListeners) fn(msg);
+  }
+
+  return { ...dom, sent, emitState, emitMessage };
 }
 
 function makeDownload(id, extra = {}) {
@@ -465,7 +488,7 @@ test("state transitions from downloading to merging, done, error, and cancelled 
   showBtn.click();
   dismissBtn.click();
   assert.deepEqual(sent.slice(-2), [
-    { type: "reveal", path: "/tmp/video.mp4" },
+    { type: "reveal", downloadId: "d1", path: "/tmp/video.mp4" },
     { type: "dismiss", downloadId: "d1" },
   ]);
 
@@ -806,4 +829,310 @@ test("renders grouped section headers, Clear finished action, and restores focus
   );
   const tabDownloadBtn = list.children[3].querySelector("button.primary");
   assert.equal(doc.activeElement, tabDownloadBtn);
+});
+
+test("banner handles missing, deps, and connecting statuses exclusively without showing empty state", async () => {
+  const { banner, bannerFix, bannerActions, empty, emitState } = await mountPopup();
+
+  // missing
+  emitState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (not found).",
+      fix: "./install.sh",
+    },
+  });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(bannerFix.hidden, false);
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(banner.querySelector("code").textContent, "./install.sh");
+  assert.equal(empty.hidden, true);
+
+  // deps
+  emitState({
+    helper: {
+      status: "deps",
+      message: "Missing: yt-dlp, ffmpeg",
+      fix: "sudo dnf install yt-dlp ffmpeg",
+    },
+  });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(bannerFix.hidden, false);
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(banner.querySelector("code").textContent, "sudo dnf install yt-dlp ffmpeg");
+  assert.equal(empty.hidden, true);
+
+  // connecting
+  emitState({ helper: { status: "connecting", message: null, fix: null } });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner connecting");
+  assert.equal(banner.querySelector(".banner-message").textContent, "Connecting to helper…");
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(bannerActions.hidden, true);
+  assert.equal(empty.hidden, true);
+
+  // ok with no rows -> shows empty state and hides banner
+  emitState({ helper: { status: "ok", message: null, fix: null } });
+  assert.equal(banner.hidden, true);
+  assert.equal(empty.hidden, false);
+});
+
+test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and announces politely", async () => {
+  const { copyCommand, livePolite, emitState } = await mountPopup();
+  const copied = [];
+  const originalNavigator = globalThis.navigator;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = [];
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText(text) {
+          copied.push(text);
+        },
+      },
+    },
+  });
+  globalThis.setTimeout = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+
+  try {
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: yt-dlp",
+        fix: "sudo dnf install yt-dlp",
+      },
+    });
+    assert.equal(copyCommand.textContent, "Copy command");
+
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.deepEqual(copied, ["sudo dnf install yt-dlp"]);
+    assert.equal(copyCommand.textContent, "Copied");
+    assert.equal(livePolite.textContent, "Command copied to clipboard");
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 2000);
+
+    timers[0].fn();
+    assert.equal(copyCommand.textContent, "Copy command");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: originalNavigator,
+    });
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("long card error renders Show details toggle, expands inline, persists across progress ticks, and preserves focus", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
+  assert.ok(longError.length >= 220);
+
+  const active = makeDownload("d-active", { percent: 15, speed: 2_000_000 });
+  const failed = makeDownload("d-fail", { state: "error", error: longError });
+  const shortFailed = makeDownload("d-short", { state: "error", error: "Network failed" });
+
+  emitState({ downloads: [active, failed, shortFailed] });
+
+  const failedCard = list.children[3];
+  const shortCard = list.children[4];
+  const toggleBtn = failedCard.querySelector("button.error-toggle");
+  const errorEl = failedCard.querySelector(".error");
+  const shortToggle = shortCard.querySelector("button.error-toggle");
+
+  assert.equal(toggleBtn.hidden, false);
+  assert.equal(toggleBtn.textContent, "Show details");
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(toggleBtn.getAttribute("aria-controls"), errorEl.id);
+  assert.equal(errorEl.hasClass("expanded"), false);
+  assert.equal(shortToggle.hidden, true);
+
+  // Expand inline while focused
+  toggleBtn.focus();
+  toggleBtn.click();
+  assert.equal(toggleBtn.textContent, "Hide details");
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(errorEl.hasClass("expanded"), true);
+  assert.equal(doc.activeElement, toggleBtn);
+
+  // Progress tick on another download preserves expanded state and focus
+  emitState({
+    downloads: [
+      { ...active, percent: 62, speed: 3_100_000 },
+      failed,
+      shortFailed,
+    ],
+  });
+  assert.equal(list.children[3], failedCard);
+  assert.equal(errorEl.hasClass("expanded"), true);
+  assert.equal(toggleBtn.textContent, "Hide details");
+  assert.equal(doc.activeElement, toggleBtn);
+
+  // Re-render that rebuilds the failed card still preserves expanded state and focus on toggle
+  emitState({
+    downloads: [
+      { ...active, percent: 62, speed: 3_100_000 },
+      { ...failed, title: "Updated Failed Title" },
+      shortFailed,
+    ],
+  });
+  const rebuiltFailedCard = list.children[3];
+  const rebuiltToggle = rebuiltFailedCard.querySelector("button.error-toggle");
+  const rebuiltError = rebuiltFailedCard.querySelector(".error");
+  assert.equal(rebuiltError.hasClass("expanded"), true);
+  assert.equal(rebuiltToggle.textContent, "Hide details");
+  assert.equal(rebuiltToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(doc.activeElement, rebuiltToggle);
+
+  // Collapse back
+  rebuiltToggle.click();
+  assert.equal(rebuiltError.hasClass("expanded"), false);
+  assert.equal(rebuiltToggle.textContent, "Show details");
+  assert.equal(rebuiltToggle.getAttribute("aria-expanded"), "false");
+});
+
+test("reveal_error renders inline on matching done card, preserves focus, and clears on next Show in folder click", async () => {
+  const { doc, list, sent, liveAssertive, emitState, emitMessage } = await mountPopup();
+  const done1 = makeDownload("d1", { state: "done", title: "Guitar Cover 2019", path: "/tmp/guitar.mp4" });
+  const done2 = makeDownload("d2", { state: "done", title: "Other Video", path: "/tmp/other.mp4" });
+
+  emitState({ downloads: [done1, done2] });
+  const showBtn1 = list.children[1].querySelector("button.reveal");
+  assert.ok(showBtn1);
+  assert.equal(list.children[1].querySelector(".reveal-error"), null);
+
+  showBtn1.focus();
+  showBtn1.click();
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
+
+  // Background sends reveal_error for d1
+  emitMessage({ type: "reveal_error", downloadId: "d1", message: "Could not open folder: File not found" });
+
+  const err1 = list.children[1].querySelector(".reveal-error");
+  assert.ok(err1);
+  assert.equal(err1.textContent, "Could not open folder: File not found");
+  assert.equal(list.children[2].querySelector(".reveal-error"), null);
+  assert.equal(liveAssertive.textContent, "Guitar Cover 2019: Could not open folder: File not found");
+
+  // Focus remains on Show in folder button after card updates
+  const updatedShowBtn1 = list.children[1].querySelector("button.reveal");
+  assert.equal(doc.activeElement, updatedShowBtn1);
+
+  // Clicking Show in folder again clears the previous error immediately and retries reveal
+  updatedShowBtn1.click();
+  assert.equal(list.children[1].querySelector(".reveal-error"), null);
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
+});
+
+test("popup.html defines header h1, single main landmark containing banner/list/empty, and alert banner", () => {
+  const html = readFileSync(new URL("../popup/popup.html", import.meta.url), "utf8");
+
+  const h1Matches = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) || [];
+  assert.equal(h1Matches.length, 1);
+
+  const headerMatch = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/i);
+  assert.ok(headerMatch);
+  assert.match(headerMatch[1], /<h1\b[^>]*>Brave Video Downloader<\/h1>/i);
+
+  const mainMatches = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/gi) || [];
+  assert.equal(mainMatches.length, 1);
+  const mainBody = mainMatches[0];
+  assert.match(mainBody, /id="banner"/);
+  assert.match(mainBody, /id="list"/);
+  assert.match(mainBody, /id="empty"/);
+
+  const bannerTag = mainBody.match(/<section\b[^>]*id="banner"[^>]*>/i);
+  assert.ok(bannerTag);
+  assert.match(bannerTag[0], /\brole="alert"/);
+  assert.match(bannerTag[0], /\baria-live="assertive"/);
+});
+
+test("card buttons and quality menus expose contextual accessible names unique per video title", async () => {
+  const { list, emitState } = await mountPopup();
+
+  function resolveAccessibleName(cardEl, btn) {
+    const ariaLabel = btn.getAttribute("aria-label");
+    if (ariaLabel) return ariaLabel.trim();
+    const labelledBy = btn.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      const byId = new Map();
+      const collect = (node) => {
+        if (node.id) byId.set(node.id, node);
+        for (const child of node.children) collect(child);
+      };
+      collect(cardEl);
+      return labelledBy
+        .split(/\s+/)
+        .map((id) => byId.get(id)?.textContent ?? "")
+        .join(" ")
+        .trim();
+    }
+    return btn.textContent.trim();
+  }
+
+  emitState({
+    downloads: [
+      makeDownload("dl-active", { title: "Ocean Documentary", state: "downloading", percent: 35 }),
+      makeDownload("dl-done", { title: "Alpine Skiing", state: "done", path: "/tmp/alpine.mp4" }),
+      makeDownload("dl-err", { title: "City Walk", state: "error", error: "Network failed" }),
+    ],
+    items: [
+      makeItem("item-ready-1", { title: "Jazz Quartet Live" }),
+      makeItem("item-ready-2", { title: "Desert Timelapse" }),
+      makeItem("item-fail", { title: "Broken Clip", status: "failed", error: "HTTP 403", info: null }),
+    ],
+  });
+
+  const buttonNames = [];
+  for (const cardEl of list.children.filter((el) => el.hasClass("card"))) {
+    const buttons = cardEl.querySelectorAll("button").filter((b) => b.getAttribute("role") !== "menuitem");
+    for (const btn of buttons) {
+      const name = resolveAccessibleName(cardEl, btn);
+      assert.ok(name.length > 0, "Expected non-empty accessible name");
+      buttonNames.push(name);
+    }
+  }
+
+  assert.equal(new Set(buttonNames).size, buttonNames.length, `Expected unique button names, got: ${JSON.stringify(buttonNames)}`);
+  assert.ok(buttonNames.includes("Cancel Ocean Documentary"));
+  assert.ok(buttonNames.includes("Show in folder Alpine Skiing"));
+  assert.ok(buttonNames.includes("Dismiss Alpine Skiing"));
+  assert.ok(buttonNames.includes("Retry City Walk"));
+  assert.ok(buttonNames.includes("Dismiss City Walk"));
+  assert.ok(buttonNames.includes("Download Jazz Quartet Live"));
+  assert.ok(buttonNames.includes("Other qualities for Jazz Quartet Live"));
+  assert.ok(buttonNames.includes("Download Desert Timelapse"));
+  assert.ok(buttonNames.includes("Other qualities for Desert Timelapse"));
+  assert.ok(buttonNames.includes("Retry Broken Clip"));
+
+  // Quality menus carry contextual aria-label including the video title.
+  const menu1 = list.children[3].querySelector(".menu");
+  const menu2 = list.children[4].querySelector(".menu");
+  assert.equal(menu1.getAttribute("aria-label"), "Other qualities for Jazz Quartet Live");
+  assert.equal(menu2.getAttribute("aria-label"), "Other qualities for Desert Timelapse");
+
+  // Updating title updates menu aria-label on rebuild, and empty title falls back cleanly.
+  emitState({
+    items: [
+      makeItem("item-ready-1", { title: "Jazz Quartet Encore" }),
+      makeItem("item-untitled", { title: "", url: "" }),
+    ],
+  });
+  assert.equal(list.children[1].querySelector(".menu").getAttribute("aria-label"), "Other qualities for Jazz Quartet Encore");
+  assert.equal(list.children[2].querySelector(".menu").getAttribute("aria-label"), "Other qualities");
 });
