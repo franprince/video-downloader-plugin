@@ -919,6 +919,197 @@ test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and anno
   }
 });
 
+test("Copy command failure shows Copy failed for 2s, alerts assertively, selects command text, and keeps focus", async () => {
+  const { doc, bannerFix, copyCommand, livePolite, liveAssertive, emitState } = await mountPopup();
+  const originalNavigator = globalThis.navigator;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalGetSelection = globalThis.getSelection;
+  const timers = [];
+  const selectedNodes = [];
+  let removedAllRanges = 0;
+  const addedRanges = [];
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText() {
+          throw new DOMException("Clipboard permission denied", "NotAllowedError");
+        },
+      },
+    },
+  });
+  globalThis.setTimeout = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  doc.createRange = () => ({
+    selectNodeContents(node) {
+      selectedNodes.push(node);
+    },
+  });
+  globalThis.getSelection = () => ({
+    removeAllRanges() {
+      removedAllRanges++;
+    },
+    addRange(range) {
+      addedRanges.push(range);
+    },
+  });
+
+  try {
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: yt-dlp",
+        fix: "sudo dnf install yt-dlp",
+      },
+    });
+    const codeEl = bannerFix.querySelector("code");
+    livePolite.textContent = "";
+    liveAssertive.textContent = "";
+    copyCommand.focus();
+    assert.equal(doc.activeElement, copyCommand);
+
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(copyCommand.textContent, "Copy failed");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+    assert.equal(liveAssertive.textContent, "Could not copy command");
+    assert.equal(livePolite.textContent, "");
+    assert.deepEqual(selectedNodes, [codeEl]);
+    assert.equal(removedAllRanges, 1);
+    assert.equal(addedRanges.length, 1);
+    assert.equal(doc.activeElement, copyCommand);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 2000);
+
+    timers[0].fn();
+    assert.equal(copyCommand.textContent, "Copy command");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: originalNavigator,
+    });
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    if (originalGetSelection === undefined) {
+      delete globalThis.getSelection;
+    } else {
+      globalThis.getSelection = originalGetSelection;
+    }
+  }
+});
+
+test("Copy command failure cancels active Copied timer, works without Selection APIs, and resets on banner updates", async () => {
+  const { copyCommand, liveAssertive, emitState } = await mountPopup();
+  const originalNavigator = globalThis.navigator;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalGetSelection = globalThis.getSelection;
+  const timers = [];
+  let shouldReject = false;
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText() {
+          if (shouldReject) {
+            throw new Error("NotAllowedError");
+          }
+        },
+      },
+    },
+  });
+  globalThis.setTimeout = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  delete globalThis.getSelection;
+
+  try {
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: yt-dlp",
+        fix: "sudo dnf install yt-dlp",
+      },
+    });
+
+    // First click succeeds and starts the 2000ms Copied reset timer
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(copyCommand.textContent, "Copied");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].cleared, false);
+
+    // Second click within 2000ms fails: cancels prior timer and shows Copy failed even without Selection APIs
+    shouldReject = true;
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(timers[0].cleared, true);
+    assert.equal(copyCommand.textContent, "Copy failed");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+    assert.equal(liveAssertive.textContent, "Could not copy command");
+    assert.equal(timers.length, 2);
+    assert.equal(timers[1].ms, 2000);
+    assert.equal(timers[1].cleared, false);
+
+    // Changing helper.fix resets Copy failed state and cancels its timer
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: ffmpeg",
+        fix: "sudo dnf install ffmpeg",
+      },
+    });
+    assert.equal(timers[1].cleared, true);
+    assert.equal(copyCommand.textContent, "Copy command");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+
+    // Trigger failure again, then hide banner on helper ok -> resets Copy failed state and timer
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(copyCommand.textContent, "Copy failed");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+    assert.equal(timers.length, 3);
+
+    emitState({ helper: { status: "ok", message: null, fix: null } });
+    assert.equal(timers[2].cleared, true);
+    assert.equal(copyCommand.textContent, "Copy command");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: originalNavigator,
+    });
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    if (originalGetSelection === undefined) {
+      delete globalThis.getSelection;
+    } else {
+      globalThis.getSelection = originalGetSelection;
+    }
+  }
+});
+
 test("long card error renders Show details toggle, expands inline, persists across progress ticks, and preserves focus", async () => {
   const { doc, list, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
