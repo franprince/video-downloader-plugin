@@ -3,9 +3,7 @@
 import ipaddress
 import json
 import logging
-import os
 import re
-import signal
 import socket
 import subprocess
 import threading
@@ -18,6 +16,7 @@ from .commands import build_probe_cmd, validate_headers
 from .cookiefile import write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary
 from .netguard import is_public_ip, validate_public_url
+from .procgroup import terminate_process_group
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 from .psl_data import PSL_RULES
 
@@ -214,22 +213,6 @@ class _Cancelled(Exception):
 _CANCEL_POLL_SECONDS = 0.1
 _KILL_GRACE_SECONDS = 1.0
 
-
-def _terminate_process(proc: subprocess.Popen) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-
-
 _decoder = json.JSONDecoder()
 
 
@@ -297,13 +280,9 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
     try:
         while True:
             if cancel_event and cancel_event.is_set():
-                _terminate_process(proc)
-                proc.communicate()
                 raise _Cancelled
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _terminate_process(proc)
-                proc.communicate()
                 raise _Timeout
             step = min(remaining, _CANCEL_POLL_SECONDS) if cancel_event is not None else remaining
             try:
@@ -311,13 +290,10 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
                 break
             except subprocess.TimeoutExpired as e:
                 if cancel_event is None:
-                    _terminate_process(proc)
-                    proc.communicate()
                     raise _Timeout from e
     except BaseException:
-        if proc.poll() is None:
-            _terminate_process(proc)
-            proc.communicate()
+        terminate_process_group(proc, _KILL_GRACE_SECONDS)
+        proc.communicate()
         raise
     if cancel_event and cancel_event.is_set():
         raise _Cancelled
