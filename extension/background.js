@@ -125,7 +125,7 @@ async function checkSite(tabId, frameId, url) {
   if (!tab) return;
   // An embedded player (e.g. player.vimeo.com in an iframe) needs the embedding page as Referer.
   const item = tabs.addSite(tabId, {
-    url, pageUrl: frameId === 0 ? url : tab.url, referer: frameId === 0 ? null : tab.url, extractor,
+    url, pageUrl: frameId === 0 ? url : tab.url, referer: frameId === 0 ? null : tab.url, extractor, title: tab.title,
   });
   if (item) probe(tabId, item);
 }

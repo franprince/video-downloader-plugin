@@ -325,9 +325,16 @@ button:focus-visible {
   word-break: break-all;
 }
 
-.empty { padding: 36px 0 44px; text-align: center; color: var(--muted); }
+.empty { padding: 36px 24px 44px; text-align: center; color: var(--muted); }
 .empty img { opacity: 0.85; }
 .empty p { margin: 12px 0 0; font-size: 14px; }
+.empty .empty-hint {
+  margin: 6px auto 0;
+  max-width: 300px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
 
 .sr-only {
   position: absolute;
