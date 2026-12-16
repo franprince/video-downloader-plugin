@@ -292,3 +292,32 @@ test(".duration renders as an in-flow pill without absolute thumbnail positionin
   assert.match(block, /\bfont-variant-numeric\s*:\s*tabular-nums\b/i);
   assert.match(block, /\bborder\s*:\s*1px\s+solid\s+transparent\b/i);
 });
+
+test("body preserves 420px auto-sizing while bounding width and height to the viewport", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*body\s*\{/);
+  assert.equal(parsePx(block, "width"), 420);
+  assert.match(block, /\bmax-width\s*:\s*100vw\b/i);
+  assert.match(block, /\bmax-height\s*:\s*min\(\s*580px\s*,\s*100vh\s*\)/i);
+  assert.match(block, /\boverflow\s*:\s*hidden\b/i);
+});
+
+test(".split wraps within container width to avoid horizontal overflow", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.split\s*\{/);
+  assert.match(block, /\bflex-wrap\s*:\s*wrap\b/i);
+  assert.match(block, /\bmax-width\s*:\s*100%\s*(?:;|$)/i);
+});
+
+test("narrow viewport media query stacks cards, compacts thumbnails, and removes title dismiss clearance", () => {
+  const mediaBlock = extractBlock(css, /@media\s*\(\s*max-width\s*:\s*360px\s*\)\s*\{/);
+
+  const cardBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.card\s*\{/);
+  assert.match(cardBlock, /\bflex-direction\s*:\s*column\b/i);
+
+  const thumbBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.thumb\s*\{/);
+  assert.match(thumbBlock, /\bflex\s*:\s*0\s+0\s+auto\b/i);
+  assert.equal(parsePx(thumbBlock, "width"), 96);
+  assert.equal(parsePx(thumbBlock, "height"), 54);
+
+  const titleClearanceBlock = extractBlock(mediaBlock, /\.card:has\(\.dismiss\)\s+\.title\s*\{/);
+  assert.match(titleClearanceBlock, /\bpadding-right\s*:\s*0(?:px)?\s*(?:;|$)/i);
+});

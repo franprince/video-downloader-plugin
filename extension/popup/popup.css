@@ -24,7 +24,8 @@
 body {
   margin: 0;
   width: 420px;
-  max-height: 580px;
+  max-width: 100vw;
+  max-height: min(580px, 100vh);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -276,7 +277,7 @@ button:focus-visible {
 .error-toggle:not(:disabled):hover { background: #4a4657; }
 .error-toggle[hidden] { display: none; }
 
-.split { display: flex; gap: 4px; margin-left: auto; }
+.split { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; max-width: 100%; }
 .quality + .split { margin-left: 0; }
 .split .caret {
   display: inline-flex;
@@ -460,5 +461,21 @@ button:focus-visible {
       Canvas 8px,
       Canvas 16px
     );
+  }
+}
+
+@media (max-width: 360px) {
+  .card {
+    flex-direction: column;
+  }
+
+  .thumb {
+    flex: 0 0 auto;
+    width: 96px;
+    height: 54px;
+  }
+
+  .card:has(.dismiss) .title {
+    padding-right: 0;
   }
 }
