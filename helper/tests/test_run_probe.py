@@ -294,6 +294,104 @@ class RunProbeTest(unittest.TestCase):
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()
 
+    def test_mixed_protocol_site_probe_skips_hls_fetch(self):
+        mixed_info = {
+            "title": "Clip",
+            "extractor_key": "Youtube",
+            "duration": 60,
+            "formats": [
+                {"height": 720, "vcodec": "avc1", "protocol": "https", "url": "https://cdn.example/720.mp4"},
+                {"height": 720, "vcodec": "avc1", "protocol": "m3u8_native", "url": "https://cdn.example/720.m3u8"},
+            ],
+        }
+        with mock.patch("bvd.probe._ytdlp_json", return_value=(mixed_info, "")), \
+             mock.patch("bvd.probe.fetch_text") as fetch, \
+             mock.patch("bvd.probe.validate_public_url", return_value=("93.184.216.34",)) as validate_url:
+            reply = run_probe(req(url="https://www.youtube.com/watch?v=abc"), self.work, FAKE)
+        self.assertTrue(reply["ok"])
+        self.assertFalse(reply["info"]["drm"])
+        self.assertEqual(reply["info"]["childUrls"], ["https://cdn.example/720.m3u8"])
+        fetch.assert_not_called()
+        validate_url.assert_called_once_with("https://www.youtube.com/watch?v=abc")
+
+    def test_already_drm_site_probe_skips_hls_fetch(self):
+        drm_info = {
+            "title": "Protected",
+            "extractor_key": "Vimeo",
+            "duration": 60,
+            "formats": [
+                {"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                 "url": "https://cdn.example/720.m3u8", "has_drm": True},
+            ],
+        }
+        with mock.patch("bvd.probe._ytdlp_json", return_value=(drm_info, "")), \
+             mock.patch("bvd.probe.fetch_text") as fetch, \
+             mock.patch("bvd.probe.validate_public_url", return_value=("93.184.216.34",)) as validate_url:
+            reply = run_probe(req(extractor="Vimeo", url="https://vimeo.com/1"), self.work, FAKE)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["drm"])
+        fetch.assert_not_called()
+        validate_url.assert_called_once_with("https://vimeo.com/1")
+
+    def test_hls_only_heightless_site_probe_still_checks_drm(self):
+        audio_only_info = {
+            "title": "Audio HLS",
+            "extractor_key": "Vimeo",
+            "duration": 60,
+            "formats": [
+                {"vcodec": "none", "protocol": "m3u8_native", "url": "https://cdn.example/audio.m3u8"},
+            ],
+        }
+        drm_playlist = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://drm",KEYFORMAT="com.apple.streamingkeydelivery"\n#EXTINF:6.0,\na.mp4\n#EXT-X-ENDLIST\n'
+        with mock.patch("bvd.probe._ytdlp_json", return_value=(audio_only_info, "")), \
+             mock.patch("bvd.probe.fetch_text", return_value=drm_playlist) as fetch:
+            reply = run_probe(req(extractor="Vimeo", url="https://vimeo.com/1"), self.work, FAKE)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["drm"])
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[0], "https://cdn.example/audio.m3u8")
+
+    def test_stream_probe_fetches_when_missing_live_or_duration_and_skips_when_complete(self):
+        mixed_info = {
+            "title": "Stream",
+            "formats": [
+                {"height": 720, "vcodec": "avc1", "protocol": "https", "url": "https://cdn.example/720.mp4"},
+                {"height": 720, "vcodec": "avc1", "protocol": "m3u8_native", "url": "https://cdn.example/720.m3u8"},
+            ],
+        }
+        stream_req = req(kind="stream", streamKind="hls", extractor=None, url="https://cdn.example/master.m3u8")
+        with mock.patch("bvd.probe._ytdlp_json", return_value=(mixed_info, "")), \
+             mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            reply = run_probe(stream_req, self.work, FAKE)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["live"])
+        fetch.assert_called_once()
+
+        complete_info = {**mixed_info, "is_live": True, "duration": 120}
+        with mock.patch("bvd.probe._ytdlp_json", return_value=(complete_info, "")), \
+             mock.patch("bvd.probe.fetch_text") as fetch:
+            reply = run_probe(stream_req, self.work, FAKE)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["live"])
+        self.assertEqual(reply["info"]["duration"], 120)
+        fetch.assert_not_called()
+
+    def test_cancelled_probe_raises_before_hls_guard(self):
+        from bvd.probe import _Cancelled, _add_hls_details
+
+        cancel = threading.Event()
+        cancel.set()
+        mixed_info = {
+            "formats": [
+                {"height": 720, "vcodec": "avc1", "protocol": "https", "url": "https://cdn.example/720.mp4"},
+                {"height": 720, "vcodec": "avc1", "protocol": "m3u8_native", "url": "https://cdn.example/720.m3u8"},
+            ],
+        }
+        summary = {"childUrls": ["https://cdn.example/720.m3u8"], "live": False, "duration": 60, "drm": False}
+        with self.assertRaises(_Cancelled):
+            _add_hls_details(summary, mixed_info, {"url": "https://www.youtube.com/watch?v=abc", "kind": "site"},
+                             None, cancel_event=cancel)
+
     def test_probe_passes_proxy_only_via_env(self):
         proxy = "http://bvd:testsecret@127.0.0.1:44444"
         seen_env = {}
