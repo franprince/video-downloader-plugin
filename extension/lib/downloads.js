@@ -31,14 +31,12 @@ export class DownloadStore {
       itemKey: item.key,
       tabId,
       title: info.title || item.title,
-      tag: "",
       thumbnail: info.thumbnail || item.thumbnail || null,
       duration: info.duration ?? null,
       height,
       state: "downloading",
       percent: 0,
       speed: null,
-      eta: null,
       path: null,
       error: null,
       request,
@@ -63,7 +61,7 @@ export class DownloadStore {
     if (!d) return;
     switch (event.event) {
       case "progress":
-        Object.assign(d, { state: "downloading", percent: event.percent, speed: event.speed, eta: event.eta });
+        Object.assign(d, { state: "downloading", percent: event.percent, speed: event.speed });
         break;
       case "merging":
         d.state = "merging";

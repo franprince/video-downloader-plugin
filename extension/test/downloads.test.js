@@ -38,9 +38,13 @@ test("create then progress, merging, done", async () => {
   assert.equal(d.duration, 245);
   assert.equal(d.itemKey, ITEM.key);
   assert.equal(d.tabId, 3);
+  assert.equal("tag" in d, false);
+  assert.equal("eta" in d, false);
   store.apply({ event: "progress", downloadId: "d1", percent: 42.5, speed: 1500000, eta: 30 });
   assert.equal(store.get("d1").percent, 42.5);
   assert.equal(store.get("d1").speed, 1500000);
+  assert.equal("tag" in store.get("d1"), false);
+  assert.equal("eta" in store.get("d1"), false);
   store.apply({ event: "merging", downloadId: "d1" });
   assert.equal(store.get("d1").state, "merging");
   store.apply({ event: "done", downloadId: "d1", path: "/home/fran/Descargas/My clip.mp4" });
@@ -48,6 +52,8 @@ test("create then progress, merging, done", async () => {
   assert.equal(store.get("d1").percent, 100);
   await flush();
   assert.deepEqual(storage.data.downloads.map((x) => [x.downloadId, x.path]), [["d1", "/home/fran/Descargas/My clip.mp4"]]);
+  assert.equal("tag" in storage.data.downloads[0], false);
+  assert.equal("eta" in storage.data.downloads[0], false);
 });
 
 test("error persisted with message", async () => {
@@ -106,6 +112,35 @@ test("load restores finished", async () => {
   const second = new DownloadStore({ storage: first.storage });
   await second.load();
   assert.equal(second.get("d1").path, "/x.mp4");
+});
+
+test("load restores legacy records containing tag and eta", async () => {
+  const legacy = {
+    downloadId: "legacy-1",
+    itemKey: ITEM.key,
+    tabId: 3,
+    title: "Legacy clip",
+    tag: "",
+    thumbnail: "https://i/t.jpg",
+    duration: 245,
+    height: null,
+    state: "done",
+    percent: 100,
+    speed: null,
+    eta: 12,
+    path: "/legacy.mp4",
+    error: null,
+    request: { downloadId: "legacy-1", url: ITEM.url, kind: "site" },
+    createdAt: 1001,
+    finishedAt: 1002,
+  };
+  const { store } = setup({ downloads: [legacy] });
+  await store.load();
+  const restored = store.get("legacy-1");
+  assert.equal(restored.path, "/legacy.mp4");
+  assert.equal(restored.state, "done");
+  assert.equal(restored.tag, "");
+  assert.equal(restored.eta, 12);
 });
 
 test("test_fail_active", () => {
