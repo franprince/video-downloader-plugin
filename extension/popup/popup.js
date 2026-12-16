@@ -116,12 +116,18 @@ const errorText = (message, attrs = {}) => el("span", { className: "error", titl
 function applyErrorExpandedState(refs, expanded) {
   const { errorEl, toggleBtn, actionsEl } = refs;
   if (!errorEl || !toggleBtn) return;
-  errorEl.className = expanded ? "error expanded" : "error";
-  toggleBtn.textContent = expanded ? "Hide details" : "Show details";
-  toggleBtn.setAttribute("aria-expanded", String(expanded));
+  const nextErrorClass = expanded ? "error expanded" : "error";
+  if (errorEl.className !== nextErrorClass) errorEl.className = nextErrorClass;
+  const nextLabel = expanded ? "Hide details" : "Show details";
+  if (toggleBtn.textContent !== nextLabel) toggleBtn.textContent = nextLabel;
+  const nextAriaExpanded = String(expanded);
+  if (toggleBtn.getAttribute("aria-expanded") !== nextAriaExpanded) {
+    toggleBtn.setAttribute("aria-expanded", nextAriaExpanded);
+  }
   if (actionsEl) {
     const showDetails = expanded || !toggleBtn.hidden;
-    actionsEl.className = showDetails ? "actions has-error-details" : "actions";
+    const nextActionsClass = showDetails ? "actions has-error-details" : "actions";
+    if (actionsEl.className !== nextActionsClass) actionsEl.className = nextActionsClass;
   }
 }
 
@@ -143,22 +149,34 @@ function measureErrorOverflow(errorEl, message) {
   return text.length > 90 || text.includes("\n");
 }
 
-function syncErrorOverflow(key, entry) {
-  const { refs } = entry;
-  if (!refs?.errorEl || !refs.toggleBtn) return;
-  const expanded = expandedErrors.has(key);
-  if (expanded) {
-    refs.toggleBtn.hidden = false;
-    applyErrorExpandedState(refs, true);
-    entry.overflowChecked = true;
-    return;
+function syncErrorOverflowsBatch() {
+  const updates = [];
+  let pendingLayout = false;
+
+  for (const [key, entry] of rendered) {
+    const { refs } = entry;
+    if (!refs?.errorEl || !refs.toggleBtn) continue;
+    if (expandedErrors.has(key)) {
+      updates.push({ entry, expanded: true, hidden: false });
+      continue;
+    }
+    if (entry.overflowChecked) continue;
+    const overflows = measureErrorOverflow(refs.errorEl, refs.errorMessage);
+    if (overflows === null) {
+      pendingLayout = true;
+      continue;
+    }
+    updates.push({ entry, expanded: false, hidden: !overflows });
   }
-  if (entry.overflowChecked) return;
-  const overflows = measureErrorOverflow(refs.errorEl, refs.errorMessage);
-  if (overflows === null) return;
-  entry.overflowChecked = true;
-  refs.toggleBtn.hidden = !overflows;
-  applyErrorExpandedState(refs, false);
+
+  for (const { entry, expanded, hidden } of updates) {
+    const { refs } = entry;
+    entry.overflowChecked = true;
+    if (refs.toggleBtn.hidden !== hidden) refs.toggleBtn.hidden = hidden;
+    applyErrorExpandedState(refs, expanded);
+  }
+
+  return pendingLayout;
 }
 
 function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperReady = true, helperDisabledTitle = null }) {
@@ -819,16 +837,10 @@ function renderBanner(helper) {
 }
 
 function syncAllErrorOverflows() {
-  let pendingLayout = false;
-  for (const [key, entry] of rendered) {
-    syncErrorOverflow(key, entry);
-    if (entry.refs?.errorEl && entry.refs?.toggleBtn && !entry.overflowChecked) {
-      pendingLayout = true;
-    }
-  }
+  const pendingLayout = syncErrorOverflowsBatch();
   if (pendingLayout && typeof requestAnimationFrame === "function") {
     requestAnimationFrame(() => {
-      for (const [key, entry] of rendered) syncErrorOverflow(key, entry);
+      syncErrorOverflowsBatch();
     });
   }
 }

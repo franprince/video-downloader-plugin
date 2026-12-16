@@ -1783,3 +1783,218 @@ test("moving a download from Active downloads to Recent downloads updates both s
   assert.equal(sections[1].querySelector("ul.card-list").children.length, 1);
   assert.equal(getCards(list).length, 2);
 });
+
+function instrumentErrorOverflowDom(doc, geometryByText) {
+  const events = [];
+  const origCreateElement = doc.createElement.bind(doc);
+
+  doc.createElement = (tag) => {
+    const node = origCreateElement(tag);
+    let hiddenVal = node.hidden;
+    let classNameVal = node.className;
+
+    Object.defineProperty(node, "hidden", {
+      configurable: true,
+      get() {
+        return hiddenVal;
+      },
+      set(value) {
+        events.push({ type: "write", prop: "hidden", node });
+        hiddenVal = value;
+      },
+    });
+
+    Object.defineProperty(node, "className", {
+      configurable: true,
+      get() {
+        return classNameVal;
+      },
+      set(value) {
+        events.push({ type: "write", prop: "className", node });
+        classNameVal = value;
+      },
+    });
+
+    const origSetAttribute = node.setAttribute.bind(node);
+    node.setAttribute = (name, value) => {
+      events.push({ type: "write", prop: `attr:${name}`, node });
+      return origSetAttribute(name, value);
+    };
+
+    const protoTextDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "textContent");
+    Object.defineProperty(node, "textContent", {
+      configurable: true,
+      get() {
+        return protoTextDesc.get.call(this);
+      },
+      set(value) {
+        events.push({ type: "write", prop: "textContent", node });
+        protoTextDesc.set.call(this, value);
+      },
+    });
+
+    if (tag === "span") {
+      Object.defineProperty(node, "clientHeight", {
+        configurable: true,
+        get() {
+          const geom = geometryByText.get(node.textContent);
+          if (!geom) return undefined;
+          events.push({ type: "read", prop: "clientHeight", node, text: node.textContent });
+          return geom.clientHeight;
+        },
+      });
+      Object.defineProperty(node, "scrollHeight", {
+        configurable: true,
+        get() {
+          const geom = geometryByText.get(node.textContent);
+          if (!geom) return undefined;
+          events.push({ type: "read", prop: "scrollHeight", node, text: node.textContent });
+          return geom.scrollHeight;
+        },
+      });
+    }
+
+    return node;
+  };
+
+  return {
+    events,
+    clearEvents() {
+      events.length = 0;
+    },
+  };
+}
+
+test("syncAllErrorOverflows completes all layout reads before any DOM writes and skips redundant writes", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const geometryByText = new Map([
+    ["Overflow error A", { clientHeight: 32, scrollHeight: 84 }],
+    ["Short error B", { clientHeight: 16, scrollHeight: 16 }],
+    ["Overflow error C", { clientHeight: 32, scrollHeight: 72 }],
+    ["Expanded error D", { clientHeight: 32, scrollHeight: 96 }],
+  ]);
+  const tracker = instrumentErrorOverflowDom(doc, geometryByText);
+
+  // First render card D and expand it so it is already expanded before the mixed render.
+  const dlD = makeDownload("d-exp", { state: "error", error: "Expanded error D" });
+  emitState({ downloads: [dlD] });
+  const initialToggleD = getCards(list)[0].querySelector("button.error-toggle");
+  assert.equal(initialToggleD.hidden, false);
+  initialToggleD.click();
+  assert.equal(initialToggleD.getAttribute("aria-expanded"), "true");
+
+  tracker.clearEvents();
+
+  // Render mixed overflowing, non-overflowing, and already-expanded error cards together.
+  const dlA = makeDownload("d-ovf-a", { state: "error", error: "Overflow error A" });
+  const dlB = makeDownload("d-short-b", { state: "error", error: "Short error B" });
+  const dlC = makeDownload("d-ovf-c", { state: "error", error: "Overflow error C" });
+  emitState({ downloads: [dlA, dlB, dlC, dlD] });
+
+  const firstReadIdx = tracker.events.findIndex((e) => e.type === "read");
+  assert.ok(firstReadIdx >= 0, "Expected layout reads during syncAllErrorOverflows");
+  const syncEvents = tracker.events.slice(firstReadIdx);
+
+  const firstWriteAfterRead = syncEvents.findIndex((e) => e.type === "write");
+  assert.ok(firstWriteAfterRead > 0, "Expected batched writes after reads");
+  const readsAfterFirstWrite = syncEvents.slice(firstWriteAfterRead).filter((e) => e.type === "read");
+  assert.deepEqual(readsAfterFirstWrite, [], "No layout reads should occur after DOM writes begin");
+
+  // Expanded card D should not be measured again during phase 1.
+  const measuredTexts = new Set(syncEvents.filter((e) => e.type === "read").map((e) => e.text));
+  assert.deepEqual(measuredTexts, new Set(["Overflow error A", "Short error B", "Overflow error C"]));
+
+  // Verify final DOM state across all 4 cards.
+  const [cardA, cardB, cardC, cardD] = getCards(list);
+  assert.equal(cardA.querySelector("button.error-toggle").hidden, false);
+  assert.equal(cardA.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardB.querySelector("button.error-toggle").hidden, true);
+  assert.equal(cardB.querySelector(".actions").hasClass("has-error-details"), false);
+  assert.equal(cardC.querySelector("button.error-toggle").hidden, false);
+  assert.equal(cardC.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardD.querySelector("button.error-toggle").hidden, false);
+  assert.equal(cardD.querySelector("button.error-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(cardD.querySelector(".error").hasClass("expanded"), true);
+
+  // Verify guarded writes: non-overflowing card B and unchanged expanded card D had zero sync writes,
+  // while overflowing cards A and C only wrote hidden and actions className.
+  const writesForCard = (cardEl) => {
+    const nodes = new Set([
+      cardEl.querySelector(".error"),
+      cardEl.querySelector("button.error-toggle"),
+      cardEl.querySelector(".actions"),
+    ]);
+    return syncEvents.filter((e) => e.type === "write" && nodes.has(e.node)).map((e) => e.prop);
+  };
+  assert.deepEqual(writesForCard(cardA), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardB), []);
+  assert.deepEqual(writesForCard(cardC), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardD), []);
+});
+
+test("syncAllErrorOverflows batches deferred requestAnimationFrame pass for pre-layout cards and skips removed entries", async () => {
+  const originalRaf = globalThis.requestAnimationFrame;
+  const rafQueue = [];
+  globalThis.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+
+  try {
+    const { doc, list, emitState } = await mountPopup();
+    const geometryByText = new Map([
+      ["Deferred overflow 1", { clientHeight: 0, scrollHeight: 0 }],
+      ["Deferred short 2", { clientHeight: 0, scrollHeight: 0 }],
+      ["Deferred removed 3", { clientHeight: 0, scrollHeight: 0 }],
+      ["Still hidden 4", { clientHeight: 0, scrollHeight: 0 }],
+    ]);
+    const tracker = instrumentErrorOverflowDom(doc, geometryByText);
+
+    const dl1 = makeDownload("d-pre-1", { state: "error", error: "Deferred overflow 1" });
+    const dl2 = makeDownload("d-pre-2", { state: "error", error: "Deferred short 2" });
+    const dl3 = makeDownload("d-pre-3", { state: "error", error: "Deferred removed 3" });
+    const dl4 = makeDownload("d-pre-4", { state: "error", error: "Still hidden 4" });
+
+    emitState({ downloads: [dl1, dl2, dl3, dl4] });
+
+    // Pre-layout pass should schedule exactly one requestAnimationFrame and leave toggles hidden.
+    assert.equal(rafQueue.length, 1);
+    for (const cardEl of getCards(list)) {
+      assert.equal(cardEl.querySelector("button.error-toggle").hidden, true);
+    }
+
+    // Remove dl3 before the deferred callback runs; the new render also queues a rAF, so grab the first callback.
+    emitState({ downloads: [dl1, dl2, dl4] });
+    const deferredPass = rafQueue.shift();
+
+    // Simulate layout completing for dl1 and dl2 while dl4 stays at clientHeight === 0.
+    geometryByText.set("Deferred overflow 1", { clientHeight: 32, scrollHeight: 80 });
+    geometryByText.set("Deferred short 2", { clientHeight: 16, scrollHeight: 16 });
+    const rafCountBefore = rafQueue.length;
+
+    tracker.clearEvents();
+    deferredPass();
+
+    // All reads in the deferred pass must precede all writes.
+    const firstWriteIdx = tracker.events.findIndex((e) => e.type === "write");
+    assert.ok(firstWriteIdx > 0, "Expected reads followed by writes in deferred rAF pass");
+    const readsAfterWrite = tracker.events.slice(firstWriteIdx).filter((e) => e.type === "read");
+    assert.deepEqual(readsAfterWrite, [], "No layout reads should occur after DOM writes in deferred pass");
+
+    // Removed card dl3 should not be measured.
+    const measuredTexts = new Set(tracker.events.filter((e) => e.type === "read").map((e) => e.text));
+    assert.equal(measuredTexts.has("Deferred removed 3"), false);
+    assert.deepEqual(measuredTexts, new Set(["Deferred overflow 1", "Deferred short 2", "Still hidden 4"]));
+
+    // Remaining cards reflect measured overflow state, and dl4 staying at 0 does not schedule another rAF loop.
+    const [card1, card2, card4] = getCards(list);
+    assert.equal(card1.querySelector("button.error-toggle").hidden, false);
+    assert.equal(card1.querySelector(".actions").hasClass("has-error-details"), true);
+    assert.equal(card2.querySelector("button.error-toggle").hidden, true);
+    assert.equal(card2.querySelector(".actions").hasClass("has-error-details"), false);
+    assert.equal(card4.querySelector("button.error-toggle").hidden, true);
+    assert.equal(rafQueue.length, rafCountBefore);
+  } finally {
+    globalThis.requestAnimationFrame = originalRaf;
+  }
+});
