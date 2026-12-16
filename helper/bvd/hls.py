@@ -11,7 +11,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from .netguard import ConnectCancelled, connect_pinned, validate_public_url
+from .netguard import ConnectCancelled, connect_pinned, connect_pinned_with_addr, validate_public_url
 
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
@@ -113,6 +113,22 @@ def hls_summary(text: str) -> dict:
             "drm": drm}
 
 
+def _connect_pinned_with_addr(
+    addrs: tuple[str, ...],
+    port: int,
+    timeout,
+    source_address,
+    cancel_event: threading.Event | None = None,
+) -> tuple[socket.socket, str]:
+    return connect_pinned_with_addr(
+        addrs,
+        port,
+        timeout=timeout,
+        source_address=source_address,
+        cancel_event=cancel_event,
+    )
+
+
 def _connect_pinned(
     addrs: tuple[str, ...],
     port: int,
@@ -129,11 +145,15 @@ def _connect_pinned(
     )
 
 
+_DEFAULT_CONNECT_PINNED = _connect_pinned
+
+
 class _PinnedConnectionMixin:
     def __init__(self, host, *args, pinned_addrs: tuple[str, ...],
                  cancel_state: _FetchCancelState | None = None, **kwargs):
         self._pinned_addrs = pinned_addrs
         self._cancel_state = cancel_state
+        self.connected_addr: str | None = None
         super().__init__(host, *args, **kwargs)
 
     def connect(self):
@@ -141,21 +161,39 @@ class _PinnedConnectionMixin:
             self._cancel_state.check()
         sys.audit("http.client.connect", self, self.host, self.port)
         try:
-            if self._cancel_state is not None:
-                self.sock = _connect_pinned(
-                    self._pinned_addrs,
-                    self.port,
-                    self.timeout,
-                    self.source_address,
-                    cancel_event=self._cancel_state.event,
-                )
+            if _connect_pinned is _DEFAULT_CONNECT_PINNED:
+                if self._cancel_state is not None:
+                    self.sock, self.connected_addr = _connect_pinned_with_addr(
+                        self._pinned_addrs,
+                        self.port,
+                        self.timeout,
+                        self.source_address,
+                        cancel_event=self._cancel_state.event,
+                    )
+                else:
+                    self.sock, self.connected_addr = _connect_pinned_with_addr(
+                        self._pinned_addrs,
+                        self.port,
+                        self.timeout,
+                        self.source_address,
+                    )
             else:
-                self.sock = _connect_pinned(
-                    self._pinned_addrs,
-                    self.port,
-                    self.timeout,
-                    self.source_address,
-                )
+                if self._cancel_state is not None:
+                    self.sock = _connect_pinned(
+                        self._pinned_addrs,
+                        self.port,
+                        self.timeout,
+                        self.source_address,
+                        cancel_event=self._cancel_state.event,
+                    )
+                else:
+                    self.sock = _connect_pinned(
+                        self._pinned_addrs,
+                        self.port,
+                        self.timeout,
+                        self.source_address,
+                    )
+                self.connected_addr = self._pinned_addrs[0] if self._pinned_addrs else None
         except ConnectCancelled as e:
             raise FetchCancelled("HLS fetch cancelled") from e
         if self._cancel_state is not None:

@@ -1,12 +1,24 @@
 import base64
 import http.server
+import os
+import shutil
 import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 import unittest
 from unittest import mock
 
+from bvd import hls, thumbnail
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache
-from bvd.thumbnail import MAX_REDIRECTS, MAX_THUMBNAIL_BYTES, fetch_thumbnail
+from bvd.thumbnail import (
+    MAX_REDIRECTS,
+    MAX_THUMBNAIL_BYTES,
+    _ThumbnailConnectionPool,
+    close_thumbnail_pool,
+    fetch_thumbnail,
+)
 
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -25,8 +37,10 @@ class FetchThumbnailTest(unittest.TestCase):
     def setUp(self):
         clear_dns_cache()
         clear_failed_addr_cache()
+        close_thumbnail_pool()
         self.addCleanup(clear_dns_cache)
         self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(close_thumbnail_pool)
 
     def _route_public_ip_to_local(self, port_map: dict[tuple[str, int], int]):
         real_create_connection = socket.create_connection
@@ -407,15 +421,411 @@ class FetchThumbnailTest(unittest.TestCase):
         self.assertEqual(create_ctx.call_count, 1)
         self.assertEqual(wrapped_hostnames, ["public.example"] * 4)
 
+    def test_keep_alive_reuses_single_tcp_connection_across_six_requests(self):
+        accepted = []
+        seen_conn_headers = []
 
-if __name__ == "__main__":
-    unittest.main()
+        class CountingServer(http.server.HTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                seen_conn_headers.append(self.headers.get("Connection"))
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(PNG_1X1)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(close_thumbnail_pool)
+
+        expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            for i in range(6):
+                data_url = fetch_thumbnail(f"http://93.184.216.34:{port}/thumb-{i}.png")
+                self.assertEqual(data_url, expected)
+
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual([h.lower() for h in seen_conn_headers], ["keep-alive"] * 6)
+
+    def test_stale_pooled_socket_closed_between_requests_retries_and_succeeds(self):
+        accepted = []
+        server_sockets = []
+        drop_on_second_request = {"armed": False}
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                server_sockets.append(sock)
+                return sock, addr
+
+        class FlakyKeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if drop_on_second_request["armed"]:
+                    # Simulate a race where the peer closes right after receiving the request.
+                    drop_on_second_request["armed"] = False
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(PNG_1X1)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server = TrackingServer(("127.0.0.1", 0), FlakyKeepAliveHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(close_thumbnail_pool)
+
+        expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+        ):
+            # 1. Populate the pool with one keep-alive connection.
+            self.assertEqual(
+                fetch_thumbnail(f"http://cdn.example:{port}/a.png", pinned_addrs=("93.184.216.34",)),
+                expected,
+            )
+            self.assertEqual(len(accepted), 1)
+
+            # 2. Close the server-side socket while idle; liveness check discards it and opens a fresh one.
+            try:
+                server_sockets[0].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            server_sockets[0].close()
+
+            self.assertEqual(
+                fetch_thumbnail(f"http://cdn.example:{port}/b.png", pinned_addrs=("93.184.216.34",)),
+                expected,
+            )
+            self.assertEqual(len(accepted), 2)
+
+            # 3. Also verify mid-request stale retry: server drops reused socket without replying.
+            drop_on_second_request["armed"] = True
+            self.assertEqual(
+                fetch_thumbnail(f"http://cdn.example:{port}/c.png", pinned_addrs=("93.184.216.34",)),
+                expected,
+            )
+            self.assertEqual(len(accepted), 3)
+
+    def test_discards_pooled_connection_when_pinned_addrs_change(self):
+        accepted = []
+
+        class CountingServer(http.server.HTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(PNG_1X1)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(close_thumbnail_pool)
+
+        expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+        port_map = {
+            ("93.184.216.34", port): port,
+            ("93.184.216.35", port): port,
+        }
+        with mock.patch(
+            "bvd.hls.socket.create_connection",
+            side_effect=self._route_public_ip_to_local(port_map),
+        ):
+            self.assertEqual(
+                fetch_thumbnail(f"http://cdn.example:{port}/1.png", pinned_addrs=("93.184.216.34",)),
+                expected,
+            )
+            self.assertEqual(len(accepted), 1)
+
+            # Same host/port but different pinned IP must discard the pooled socket and reconnect.
+            self.assertEqual(
+                fetch_thumbnail(f"http://cdn.example:{port}/2.png", pinned_addrs=("93.184.216.35",)),
+                expected,
+            )
+            self.assertEqual(len(accepted), 2)
+
+            # Subsequent request matching the new pinned IP reuses connection 2.
+            self.assertEqual(
+                fetch_thumbnail(f"http://cdn.example:{port}/3.png", pinned_addrs=("93.184.216.35",)),
+                expected,
+            )
+            self.assertEqual(len(accepted), 2)
+
+    def test_follows_relative_and_303_redirects_and_closes_pool_cleanly(self):
+        accepted = []
+
+        class CountingServer(http.server.HTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class RelativeRedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if self.path == "/start/old.png":
+                    self.send_response(303)
+                    self.send_header("Location", "../final/thumb.png?v=1")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    return
+                if self.path == "/final/thumb.png?v=1":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG_1X1)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(PNG_1X1)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = CountingServer(("127.0.0.1", 0), RelativeRedirectHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(close_thumbnail_pool)
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "public.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch(
+                 "bvd.hls.socket.create_connection",
+                 side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+             ):
+            self.assertEqual(fetch_thumbnail(f"http://public.example:{port}/start/old.png"), expected)
+            self.assertEqual(len(accepted), 1)
+
+            # Closing the pool drops the idle socket, forcing a new TCP connection on the next fetch.
+            close_thumbnail_pool()
+            self.assertEqual(fetch_thumbnail(f"http://public.example:{port}/final/thumb.png?v=1"), expected)
+            self.assertEqual(len(accepted), 2)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl CLI required for loopback TLS test")
+    def test_https_keep_alive_reuses_tls_socket_and_separates_ssl_contexts(self):
+        accepted = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cert_path = os.path.join(tmpdir, "cert.pem")
+            key_path = os.path.join(tmpdir, "key.pem")
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", key_path, "-out", cert_path,
+                    "-days", "1", "-nodes",
+                    "-subj", "/CN=cdn.example",
+                    "-addext", "subjectAltName=DNS:cdn.example",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+            client_ctx_1 = ssl.create_default_context(cafile=cert_path)
+            client_ctx_2 = ssl.create_default_context(cafile=cert_path)
+
+            class TLSServer(http.server.ThreadingHTTPServer):
+                daemon_threads = True
+
+                def get_request(self):
+                    sock, addr = super().get_request()
+                    accepted.append(addr)
+                    return server_ctx.wrap_socket(sock, server_side=True), addr
+
+            class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                disable_nagle_algorithm = True
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG_1X1)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(PNG_1X1)
+
+                def log_message(self, *args):
+                    pass
+
+            server = TLSServer(("127.0.0.1", 0), KeepAliveHandler)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            self.addCleanup(close_thumbnail_pool)
+
+            expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
+            with mock.patch(
+                "bvd.hls.socket.create_connection",
+                side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
+            ):
+                with mock.patch.object(hls, "_DEFAULT_HTTPS_CONTEXT", client_ctx_1):
+                    for i in range(4):
+                        self.assertEqual(
+                            fetch_thumbnail(
+                                f"https://cdn.example:{port}/img-{i}.png",
+                                pinned_addrs=("93.184.216.34",),
+                            ),
+                            expected,
+                        )
+                    self.assertEqual(len(accepted), 1)
+
+                # Switching SSLContext must not reuse the socket pooled under client_ctx_1.
+                with mock.patch.object(hls, "_DEFAULT_HTTPS_CONTEXT", client_ctx_2):
+                    self.assertEqual(
+                        fetch_thumbnail(
+                            f"https://cdn.example:{port}/img-other-ctx.png",
+                            pinned_addrs=("93.184.216.34",),
+                        ),
+                        expected,
+                    )
+                    self.assertEqual(len(accepted), 2)
+
+    def test_pool_enforces_per_host_total_and_ttl_limits(self):
+        pool = _ThumbnailConnectionPool(max_per_host=2, max_total=3, idle_timeout=10.0)
+
+        def make_fake_conn(addr="93.184.216.34"):
+            conn = mock.Mock()
+            conn.sock = mock.Mock()
+            conn.connected_addr = addr
+            return conn
+
+        c1, c2, c3, c4 = (make_fake_conn() for _ in range(4))
+        with mock.patch("bvd.thumbnail._is_idle_socket_alive", return_value=True):
+            # Per-host cap of 2 evicts c1 when c3 is released.
+            pool.release("https", "a.example", 443, None, c1)
+            pool.release("https", "a.example", 443, None, c2)
+            pool.release("https", "a.example", 443, None, c3)
+            c1.close.assert_called_once()
+            c2.close.assert_not_called()
+
+            # Total cap of 3: adding b.example (c4) fits; adding c.example evicts LRU host (a.example's c2).
+            pool.release("https", "b.example", 443, None, c4)
+            c5 = make_fake_conn()
+            pool.release("https", "c.example", 443, None, c5)
+            c2.close.assert_called_once()
+
+            # Expired entries are purged on acquire.
+            with mock.patch("bvd.thumbnail.time.monotonic", return_value=1e12):
+                self.assertIsNone(pool.acquire("https", "c.example", 443, None, ("93.184.216.34",)))
+            c5.close.assert_called_once()
+
+            pool.close_all()
+            c3.close.assert_called_once()
+            c4.close.assert_called_once()
 
 
 class ThumbnailUserAgentTest(unittest.TestCase):
-    def test_opener_sends_a_browser_user_agent(self):
-        from bvd import thumbnail
-        agents = [value for name, value in thumbnail._THUMBNAIL_OPENER.addheaders if name.lower() == "user-agent"]
+    def setUp(self):
+        close_thumbnail_pool()
+        self.addCleanup(close_thumbnail_pool)
+
+    def test_fetcher_sends_a_browser_user_agent(self):
+        agents = [value for name, value in thumbnail._DEFAULT_REQUEST_HEADERS if name.lower() == "user-agent"]
         self.assertEqual(len(agents), 1)
         self.assertTrue(agents[0].startswith("Mozilla/"))
         self.assertNotIn("Python-urllib", agents[0])
+
+        seen_user_agents = []
+
+        class UAHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                seen_user_agents.append(self.headers.get("User-Agent"))
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(PNG_1X1)))
+                self.end_headers()
+                self.wfile.write(PNG_1X1)
+
+            def log_message(self, *args):
+                pass
+
+        server, port = _start_server(UAHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(close_thumbnail_pool)
+
+        real_create_connection = socket.create_connection
+
+        def route_local(address, *args, **kwargs):
+            if address == ("93.184.216.34", port):
+                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        with mock.patch("bvd.hls.socket.create_connection", side_effect=route_local):
+            fetch_thumbnail(f"http://cdn.example:{port}/ua.png", pinned_addrs=("93.184.216.34",))
+
+        self.assertEqual(len(seen_user_agents), 1)
+        self.assertTrue(seen_user_agents[0].startswith("Mozilla/"))
+        self.assertNotIn("Python-urllib", seen_user_agents[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
