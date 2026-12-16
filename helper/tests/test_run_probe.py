@@ -512,12 +512,13 @@ class RunProbeTest(unittest.TestCase):
         self.addCleanup(release.set)
         self.addCleanup(srv.close)
 
-        real_create_connection = socket.create_connection
+        from bvd import netguard as netguard_mod
+        real_create_nonblocking = netguard_mod._create_nonblocking_socket
 
-        def fake_create_connection(address, *args, **kwargs):
-            if address == ("93.184.216.34", port):
-                return real_create_connection(("127.0.0.1", port), *args, **kwargs)
-            return real_create_connection(address, *args, **kwargs)
+        def fake_create_nonblocking(addr, target_port, source_address=None):
+            if (addr, target_port) == ("93.184.216.34", port):
+                return real_create_nonblocking("127.0.0.1", port, source_address)
+            return real_create_nonblocking(addr, target_port, source_address)
 
         cancel = threading.Event()
         result = {}
@@ -535,7 +536,7 @@ class RunProbeTest(unittest.TestCase):
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
              mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns_stalled), \
-             mock.patch("bvd.hls.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
             t = threading.Thread(target=worker)
             t.start()
             self.assertTrue(accepted.wait(timeout=2.0), "server did not accept HLS connection")

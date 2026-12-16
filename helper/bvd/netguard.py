@@ -3,7 +3,11 @@
 from collections import OrderedDict
 import errno
 import ipaddress
+import os
+import select
+import selectors
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -15,6 +19,13 @@ _CONNECT_STAGGER_DELAY = 0.25
 _FAILED_ADDR_TTL = 60.0
 _FAILED_ADDR_MAX_ENTRIES = 512
 _CANCEL_POLL_INTERVAL = 0.05
+_CONNECT_IN_PROGRESS_ERRNOS = frozenset({
+    errno.EINPROGRESS,
+    errno.EWOULDBLOCK,
+    errno.EAGAIN,
+    getattr(errno, "WSAEWOULDBLOCK", 10035),
+})
+_CANCEL_SELECTOR_TOKEN = object()
 
 
 class ConnectCancelled(Exception):
@@ -274,6 +285,52 @@ def _dial_socket(
     return socket.create_connection((addr, port), timeout=timeout, source_address=source_address)
 
 
+def _os_error_from_errno(err_code: int) -> OSError:
+    return OSError(err_code, os.strerror(err_code))
+
+
+def _create_nonblocking_socket(
+    addr: str,
+    port: int,
+    source_address: tuple[str, int] | None = None,
+) -> tuple[socket.socket, tuple[str, int]]:
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        if source_address is not None:
+            sock.bind(source_address)
+    except BaseException:
+        _abort_socket(sock)
+        raise
+    return sock, (addr, port)
+
+
+def _resolve_cancel_fd(
+    cancel_event: threading.Event | None,
+    cancel_fd: int | socket.socket | None,
+) -> int | socket.socket | None:
+    if cancel_fd is not None:
+        return cancel_fd
+    if cancel_event is not None:
+        fileno_fn = getattr(cancel_event, "fileno", None)
+        if callable(fileno_fn):
+            fd = fileno_fn()
+            if isinstance(fd, int) and fd >= 0:
+                return fd
+    return None
+
+
+def _is_cancel_fd_signaled(cancel_fd: int | socket.socket | None) -> bool:
+    if cancel_fd is None:
+        return False
+    try:
+        readable, _, _ = select.select([cancel_fd], [], [], 0.0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
+
+
 def connect_pinned_with_addr(
     addrs: tuple[str, ...],
     port: int,
@@ -282,17 +339,27 @@ def connect_pinned_with_addr(
     source_address: tuple[str, int] | None = None,
     cancel_event: threading.Event | None = None,
     stagger_delay: float | None = None,
+    cancel_fd: int | socket.socket | None = None,
 ) -> tuple[socket.socket, str]:
     """Open a TCP socket directly to one of the already-validated public IP addresses."""
-    if cancel_event is not None and cancel_event.is_set():
+    resolved_cancel_fd = _resolve_cancel_fd(cancel_event, cancel_fd)
+
+    def _is_cancelled() -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if resolved_cancel_fd is not None and _is_cancel_fd_signaled(resolved_cancel_fd):
+            return True
+        return False
+
+    if _is_cancelled():
         raise ConnectCancelled("connect cancelled")
     if not addrs:
         raise OSError("no addresses to connect")
 
     effective_timeout = _normalize_timeout(timeout)
-    effective_stagger = _CONNECT_STAGGER_DELAY if stagger_delay is None else stagger_delay
+    effective_stagger = max(0.0, _CONNECT_STAGGER_DELAY if stagger_delay is None else float(stagger_delay))
 
-    if len(addrs) == 1 and cancel_event is None:
+    if len(addrs) == 1 and cancel_event is None and resolved_cancel_fd is None:
         addr = addrs[0]
         try:
             sock = _dial_socket(addr, port, effective_timeout, source_address)
@@ -305,133 +372,201 @@ def connect_pinned_with_addr(
 
     candidates = _order_connect_candidates(addrs, port) if len(addrs) > 1 else [addrs[0]]
     deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
-    done_cond = threading.Condition()
-    winner: socket.socket | None = None
-    winner_index: int | None = None
+    use_win32_select = sys.platform == "win32"
+    selector: selectors.BaseSelector | None = None if use_win32_select else selectors.DefaultSelector()
+
+    # Map active non-blocking sockets to (candidate_index, ip_addr).
+    pending: dict[socket.socket, tuple[int, str]] = {}
+    failed_addrs: list[str] = []
     last_err: OSError | None = None
-    completed_attempts = 0
-    cancelled = False
-    finished = False
-    attempt_failed = [False] * len(candidates)
+    next_idx = 0
+    last_launched_idx = -1
+    next_launch_at: float | None = None
 
-    def _is_cancelled() -> bool:
-        return cancel_event is not None and cancel_event.is_set()
-
-    def _attempt(idx: int, addr: str, attempt_timeout: float | None) -> None:
-        nonlocal winner, winner_index, last_err, completed_attempts
-        sock: socket.socket | None = None
-        err: OSError | None = None
+    def _finalize_winner(sock: socket.socket, idx: int, addr: str) -> tuple[socket.socket, str] | None:
+        nonlocal last_err
+        if _is_cancelled():
+            _abort_socket(sock)
+            raise ConnectCancelled("connect cancelled")
         try:
-            sock = _dial_socket(addr, port, attempt_timeout, source_address)
+            sock.settimeout(effective_timeout)
             _apply_tcp_nodelay(sock)
         except OSError as e:
-            sock = None
-            err = e
-
-        should_close = False
-        won = False
-        with done_cond:
-            completed_attempts += 1
-            if sock is not None:
-                if winner is None and not cancelled and not _is_cancelled():
-                    winner = sock
-                    winner_index = idx
-                    won = True
-                    done_cond.notify_all()
-                else:
-                    should_close = True
-            else:
-                attempt_failed[idx] = True
-                if err is not None:
-                    last_err = err
-                done_cond.notify_all()
-
-        if should_close and sock is not None:
             _abort_socket(sock)
-        elif won:
-            _clear_connect_failure(addr, port)
-        elif err is not None and not _is_cancelled():
-            _record_connect_failure(addr, port)
-
-    if cancel_event is not None:
-        def _watch_cancel() -> None:
-            while not finished:
-                if cancel_event.wait(timeout=_CANCEL_POLL_INTERVAL):
-                    with done_cond:
-                        done_cond.notify_all()
-                    return
-
-        threading.Thread(
-            target=_watch_cancel,
-            name="bvd-connect-cancel",
-            daemon=True,
-        ).start()
+            last_err = e
+            failed_addrs.append(addr)
+            return None
+        _clear_connect_failure(addr, port)
+        for failed_idx in range(idx):
+            _record_connect_failure(candidates[failed_idx], port)
+        for failed_addr in failed_addrs:
+            if failed_addr != addr:
+                _record_connect_failure(failed_addr, port)
+        return sock, addr
 
     try:
-        launched = 0
-        for idx, addr in enumerate(candidates):
+        if selector is not None and resolved_cancel_fd is not None:
+            selector.register(resolved_cancel_fd, selectors.EVENT_READ, _CANCEL_SELECTOR_TOKEN)
+
+        while True:
             if _is_cancelled():
+                raise ConnectCancelled("connect cancelled")
+
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 break
-            if deadline is None:
-                remaining: float | None = None
-            else:
-                remaining = deadline - time.monotonic()
+
+            while next_idx < len(candidates) and (
+                not pending or (next_launch_at is not None and now >= next_launch_at)
+            ):
+                if _is_cancelled():
+                    raise ConnectCancelled("connect cancelled")
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    break
+
+                idx = next_idx
+                addr = candidates[idx]
+                next_idx += 1
+                last_launched_idx = idx
+                sock: socket.socket | None = None
+                try:
+                    sock, target_addr = _create_nonblocking_socket(addr, port, source_address)
+                    err_code = sock.connect_ex(target_addr)
+                except OSError as e:
+                    if sock is not None:
+                        _abort_socket(sock)
+                    last_err = e
+                    failed_addrs.append(addr)
+                    next_launch_at = time.monotonic()
+                    continue
+
+                if err_code == 0:
+                    winner = _finalize_winner(sock, idx, addr)
+                    if winner is not None:
+                        return winner
+                    next_launch_at = time.monotonic()
+                    continue
+
+                if err_code in _CONNECT_IN_PROGRESS_ERRNOS:
+                    try:
+                        if selector is not None:
+                            selector.register(sock, selectors.EVENT_WRITE, (idx, addr))
+                        pending[sock] = (idx, addr)
+                    except (OSError, ValueError) as e:
+                        _abort_socket(sock)
+                        last_err = e if isinstance(e, OSError) else OSError(str(e))
+                        failed_addrs.append(addr)
+                        next_launch_at = time.monotonic()
+                        continue
+                    next_launch_at = (
+                        time.monotonic() + effective_stagger if next_idx < len(candidates) else None
+                    )
+                    break
+
+                _abort_socket(sock)
+                last_err = _os_error_from_errno(err_code)
+                failed_addrs.append(addr)
+                next_launch_at = time.monotonic()
+
+            if not pending:
+                break
+
+            now = time.monotonic()
+            wait_timeout: float | None = None
+            if deadline is not None:
+                remaining = deadline - now
                 if remaining <= 0:
                     break
-            t = threading.Thread(
-                target=_attempt,
-                args=(idx, addr, remaining),
-                name=f"bvd-connect-{idx}",
-                daemon=True,
-            )
-            t.start()
-            launched += 1
+                wait_timeout = remaining
+            if next_idx < len(candidates) and next_launch_at is not None:
+                until_next = next_launch_at - now
+                if until_next <= 0:
+                    continue
+                wait_timeout = until_next if wait_timeout is None else min(wait_timeout, until_next)
+            if cancel_event is not None and resolved_cancel_fd is None:
+                wait_timeout = (
+                    _CANCEL_POLL_INTERVAL
+                    if wait_timeout is None
+                    else min(wait_timeout, _CANCEL_POLL_INTERVAL)
+                )
 
-            if idx + 1 < len(candidates):
-                stagger_at = time.monotonic() + effective_stagger
-                stagger_deadline = stagger_at if deadline is None else min(deadline, stagger_at)
-                with done_cond:
-                    while winner is None and not attempt_failed[idx] and not _is_cancelled():
-                        wait_for = stagger_deadline - time.monotonic()
-                        if wait_for <= 0:
-                            break
-                        done_cond.wait(timeout=wait_for)
-                    if winner is not None or _is_cancelled():
-                        break
+            ready_socks: list[socket.socket] = []
+            cancel_signaled = False
+            if use_win32_select:
+                rlist = [resolved_cancel_fd] if resolved_cancel_fd is not None else []
+                wlist = list(pending)
+                readable, writable, exceptional = select.select(rlist, wlist, wlist, wait_timeout)
+                if readable:
+                    cancel_signaled = True
+                seen: set[socket.socket] = set()
+                for ready_sock in writable:
+                    if ready_sock not in seen:
+                        seen.add(ready_sock)
+                        ready_socks.append(ready_sock)
+                for ready_sock in exceptional:
+                    if ready_sock not in seen:
+                        seen.add(ready_sock)
+                        ready_socks.append(ready_sock)
+            else:
+                assert selector is not None
+                for key, _events in selector.select(timeout=wait_timeout):
+                    if key.data is _CANCEL_SELECTOR_TOKEN:
+                        cancel_signaled = True
+                    else:
+                        ready_socks.append(key.fileobj)  # type: ignore[arg-type]
 
-        with done_cond:
-            while winner is None and completed_attempts < launched and not _is_cancelled():
-                if deadline is None:
-                    done_cond.wait()
+            if cancel_signaled or _is_cancelled():
+                raise ConnectCancelled("connect cancelled")
+
+            for ready_sock in ready_socks:
+                entry = pending.pop(ready_sock, None)
+                if entry is None:
+                    continue
+                if selector is not None:
+                    try:
+                        selector.unregister(ready_sock)
+                    except (KeyError, ValueError):
+                        pass
+                idx, addr = entry
+                try:
+                    err_code = ready_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError as e:
+                    _abort_socket(ready_sock)
+                    last_err = e
+                    failed_addrs.append(addr)
+                    if idx == last_launched_idx and next_idx < len(candidates):
+                        next_launch_at = time.monotonic()
+                    continue
+
+                if err_code == 0:
+                    winner = _finalize_winner(ready_sock, idx, addr)
+                    if winner is not None:
+                        return winner
                 else:
-                    wait_for = deadline - time.monotonic()
-                    if wait_for <= 0:
-                        break
-                    done_cond.wait(timeout=wait_for)
-            cancelled = True
-            was_cancelled = _is_cancelled()
-            result_sock = winner
-            result_idx = winner_index
-            final_err = last_err
-    finally:
-        finished = True
+                    _abort_socket(ready_sock)
+                    last_err = _os_error_from_errno(err_code)
+                    failed_addrs.append(addr)
 
-    if was_cancelled:
-        if result_sock is not None:
-            _abort_socket(result_sock)
+                if idx == last_launched_idx and next_idx < len(candidates):
+                    next_launch_at = time.monotonic()
+    finally:
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
+        for sock in list(pending):
+            _abort_socket(sock)
+        pending.clear()
+
+    if _is_cancelled():
         raise ConnectCancelled("connect cancelled")
 
-    if result_sock is not None:
-        if result_idx is not None:
-            for failed_idx in range(result_idx):
-                _record_connect_failure(candidates[failed_idx], port)
-            return result_sock, candidates[result_idx]
-        return result_sock, candidates[0]
-
-    for failed_idx in range(launched):
+    for failed_idx in range(next_idx):
         _record_connect_failure(candidates[failed_idx], port)
-    if final_err is not None:
-        raise final_err
+    if last_err is not None:
+        raise last_err
     raise TimeoutError(f"timed out connecting to {candidates!r} on port {port}")
 
 
@@ -443,6 +578,7 @@ def connect_pinned(
     source_address: tuple[str, int] | None = None,
     cancel_event: threading.Event | None = None,
     stagger_delay: float | None = None,
+    cancel_fd: int | socket.socket | None = None,
 ) -> socket.socket:
     """Open a TCP socket directly to one of the already-validated public IP addresses."""
     sock, _addr = connect_pinned_with_addr(
@@ -452,5 +588,6 @@ def connect_pinned(
         source_address=source_address,
         cancel_event=cancel_event,
         stagger_delay=stagger_delay,
+        cancel_fd=cancel_fd,
     )
     return sock

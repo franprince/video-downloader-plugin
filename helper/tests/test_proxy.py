@@ -1,7 +1,9 @@
 import base64
 import concurrent.futures
+import errno
 import http.client
 import http.server
+import os
 import socket
 import threading
 import time
@@ -1306,10 +1308,76 @@ class NetguardDnsCacheTest(unittest.TestCase):
         self.assertEqual(len(netguard._DNS_CACHE), 0)
 
 
+class _StalledConnectSocket:
+    """Real OS socketpair endpoint with a full send buffer so EVENT_WRITE blocks."""
+
+    def __init__(self, cleanup_peers: list[socket.socket]) -> None:
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        while True:
+            try:
+                a.send(b"x" * 4096)
+            except BlockingIOError:
+                break
+        cleanup_peers.append(b)
+        self._sock = a
+        self.closed = False
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def connect_ex(self, _address) -> int:
+        return errno.EINPROGRESS
+
+    def getsockopt(self, level: int, optname: int) -> int:
+        return self._sock.getsockopt(level, optname)
+
+    def setsockopt(self, *args, **kwargs) -> None:
+        self._sock.setsockopt(*args, **kwargs)
+
+    def settimeout(self, value: float | None) -> None:
+        self._sock.settimeout(value)
+
+    def shutdown(self, how: int) -> None:
+        self._sock.shutdown(how)
+
+    def close(self) -> None:
+        self.closed = True
+        self._sock.close()
+
+
 class ConnectPinnedRacingTest(unittest.TestCase):
     def setUp(self):
         clear_failed_addr_cache()
         self.addCleanup(clear_failed_addr_cache)
+        self._cleanup_sockets: list[socket.socket] = []
+        self.addCleanup(self._close_cleanup_sockets)
+
+    def _close_cleanup_sockets(self):
+        for s in self._cleanup_sockets:
+            try:
+                s.close()
+            except OSError:
+                pass
+        self._cleanup_sockets.clear()
+
+    def _start_loopback_listener(self) -> tuple[socket.socket, int]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(64)
+        self._cleanup_sockets.append(srv)
+        return srv, srv.getsockname()[1]
+
+    def _closed_loopback_port(self) -> int:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.close()
+        return port
 
     def test_interleaves_ipv6_and_ipv4_and_demotes_recently_failed(self):
         addrs = ("93.184.216.34", "93.184.216.35", "2606:2800:220:1::1", "2606:2800:220:1::2")
@@ -1319,87 +1387,298 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         )
 
     def test_staggered_multi_ip_fallback_and_late_socket_cleanup(self):
-        dead_release = threading.Event()
-        late_sock = mock.MagicMock(spec=socket.socket)
-        good_sock = mock.MagicMock(spec=socket.socket)
-        attempts = []
+        _srv, ok_port = self._start_loopback_listener()
+        real_create = netguard._create_nonblocking_socket
+        stalled_socks: list[_StalledConnectSocket] = []
+        attempts: list[tuple[str, int]] = []
 
-        def fake_create_connection(address, timeout=None):
-            attempts.append(address)
-            if address[0] == "198.51.100.1":
-                dead_release.wait(timeout=5.0)
-                return late_sock
-            if address[0] == "198.51.100.2":
-                return good_sock
-            raise AssertionError(f"unexpected address {address}")
+        def fake_create(addr, port, source_address=None):
+            attempts.append((addr, port))
+            if addr == "198.51.100.1":
+                stalled = _StalledConnectSocket(self._cleanup_sockets)
+                stalled_socks.append(stalled)
+                return stalled, (addr, port)
+            if addr == "198.51.100.2":
+                return real_create("127.0.0.1", ok_port, source_address)
+            raise AssertionError(f"unexpected address {(addr, port)}")
 
         with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create):
             started = time.monotonic()
             sock = _connect_pinned(("198.51.100.1", "198.51.100.2"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
+        self.addCleanup(sock.close)
 
-        self.assertIs(sock, good_sock)
         self.assertGreaterEqual(elapsed, 0.06)
         self.assertLess(elapsed, 1.0)
-        good_sock.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.assertEqual(sock.getpeername(), ("127.0.0.1", ok_port))
+        self.assertNotEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
+        self.assertEqual(sock.gettimeout(), 3.0)
         self.assertEqual(attempts, [("198.51.100.1", 443), ("198.51.100.2", 443)])
 
-        # Release the slow losing attempt and verify its late socket is closed cleanly.
-        dead_release.set()
-        deadline = time.monotonic() + 2.0
-        while not late_sock.close.called and time.monotonic() < deadline:
-            time.sleep(0.01)
-        late_sock.close.assert_called()
+        # The losing stalled socket must be closed immediately before returning.
+        self.assertEqual(len(stalled_socks), 1)
+        self.assertTrue(stalled_socks[0].closed)
+        self.assertEqual(stalled_socks[0].fileno(), -1)
 
     def test_demotes_unreachable_ip_across_consecutive_requests(self):
-        hang = threading.Event()
-        self.addCleanup(hang.set)
-        attempts = []
+        _srv, ok_port = self._start_loopback_listener()
+        real_create = netguard._create_nonblocking_socket
+        attempts: list[tuple[str, int]] = []
 
-        def fake_create_connection(address, timeout=None):
-            attempts.append(address)
-            if address[0] == "198.51.100.10":
-                hang.wait(timeout=5.0)
-                raise TimeoutError("blackhole")
-            return mock.MagicMock(spec=socket.socket)
+        def fake_create(addr, port, source_address=None):
+            attempts.append((addr, port))
+            if addr == "198.51.100.10":
+                return _StalledConnectSocket(self._cleanup_sockets), (addr, port)
+            return real_create("127.0.0.1", ok_port, source_address)
 
         with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.08), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create):
             # First request hits dead IP first, then falls back after stagger delay.
-            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            sock1 = _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            self.addCleanup(sock1.close)
             self.assertEqual(attempts, [("198.51.100.10", 443), ("198.51.100.11", 443)])
 
             # Second request tries the healthy IP immediately without stalling on the dead IP.
             attempts.clear()
             started = time.monotonic()
-            _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
+            sock2 = _connect_pinned(("198.51.100.10", "198.51.100.11"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
+            self.addCleanup(sock2.close)
 
         self.assertLess(elapsed, 0.05)
         self.assertEqual(attempts, [("198.51.100.11", 443)])
 
     def test_fast_failure_launches_next_ip_immediately_and_all_failed_raises(self):
-        good_sock = mock.MagicMock(spec=socket.socket)
+        _srv, ok_port = self._start_loopback_listener()
+        closed_port = self._closed_loopback_port()
+        real_create = netguard._create_nonblocking_socket
 
-        def refuse_first(address, timeout=None):
-            if address[0] == "198.51.100.20":
-                raise ConnectionRefusedError("refused")
-            return good_sock
+        def refuse_first(addr, port, source_address=None):
+            if addr == "198.51.100.20":
+                return real_create("127.0.0.1", closed_port, source_address)
+            return real_create("127.0.0.1", ok_port, source_address)
 
         with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 1.0), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=refuse_first):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=refuse_first):
             started = time.monotonic()
             sock = _connect_pinned(("198.51.100.20", "198.51.100.21"), 443, timeout=3.0)
             elapsed = time.monotonic() - started
+        self.addCleanup(sock.close)
 
-        self.assertIs(sock, good_sock)
+        self.assertEqual(sock.getpeername(), ("127.0.0.1", ok_port))
         self.assertLess(elapsed, 0.2)
 
+        def refuse_all(_addr, _port, source_address=None):
+            return real_create("127.0.0.1", closed_port, source_address)
+
         with mock.patch("bvd.proxy._CONNECT_STAGGER_DELAY", 0.05), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=ConnectionRefusedError("all down")):
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=refuse_all):
             with self.assertRaises(ConnectionRefusedError):
                 _connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
+
+    def test_concurrent_fallback_and_cancelled_connects_leave_no_threads_or_fds(self):
+        _srv, ok_port = self._start_loopback_listener()
+        real_create = netguard._create_nonblocking_socket
+        peers_lock = threading.Lock()
+        stalled_sockets: list[_StalledConnectSocket] = []
+        peer_sockets: list[socket.socket] = []
+
+        def count_fds() -> int | None:
+            if os.path.isdir("/proc/self/fd"):
+                return len(os.listdir("/proc/self/fd"))
+            return None
+
+        def connect_threads() -> list[str]:
+            return [t.name for t in threading.enumerate() if t.name.startswith("bvd-connect")]
+
+        def fake_fallback_create(addr, port, source_address=None):
+            if addr == "2606:2800:220:1::dead":
+                local_peers: list[socket.socket] = []
+                stalled = _StalledConnectSocket(local_peers)
+                with peers_lock:
+                    stalled_sockets.append(stalled)
+                    peer_sockets.extend(local_peers)
+                return stalled, (addr, port)
+            return real_create("127.0.0.1", ok_port, source_address)
+
+        # 1. Concurrent dual-IP fallback connects.
+        fd_before = count_fds()
+        observed_connect_threads: list[str] = []
+
+        def run_fallback(i: int) -> None:
+            sock, winning_addr = netguard.connect_pinned_with_addr(
+                ("2606:2800:220:1::dead", f"198.51.100.{i + 1}"),
+                443,
+                timeout=3.0,
+                stagger_delay=0.05,
+            )
+            observed_connect_threads.extend(connect_threads())
+            self.assertEqual(winning_addr, f"198.51.100.{i + 1}")
+            sock.close()
+
+        with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_fallback_create):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                list(pool.map(run_fallback, range(16)))
+
+        self.assertEqual(observed_connect_threads, [])
+        self.assertEqual(connect_threads(), [])
+        self.assertEqual(len(stalled_sockets), 16)
+        self.assertTrue(all(s.closed and s.fileno() == -1 for s in stalled_sockets))
+        for p in peer_sockets:
+            p.close()
+        peer_sockets.clear()
+        stalled_sockets.clear()
+        if fd_before is not None:
+            self.assertEqual(count_fds(), fd_before)
+
+        # 2. Concurrent cancelled connects.
+        clear_failed_addr_cache()
+        entered_count = 0
+        all_entered = threading.Event()
+        cancel_event = threading.Event()
+        num_cancel = 12
+
+        def fake_stalled_create(addr, port, source_address=None):
+            nonlocal entered_count
+            local_peers: list[socket.socket] = []
+            stalled = _StalledConnectSocket(local_peers)
+            with peers_lock:
+                stalled_sockets.append(stalled)
+                peer_sockets.extend(local_peers)
+                entered_count += 1
+                if entered_count >= num_cancel:
+                    all_entered.set()
+            return stalled, (addr, port)
+
+        def run_cancelled(_i: int) -> str:
+            try:
+                netguard.connect_pinned_with_addr(
+                    ("2606:2800:220:1::dead", "198.51.100.99"),
+                    443,
+                    timeout=15.0,
+                    cancel_event=cancel_event,
+                    stagger_delay=1.0,
+                )
+            except netguard.ConnectCancelled:
+                return "cancelled"
+            return "unexpected"
+
+        fd_before_cancel = count_fds()
+        with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_stalled_create):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_cancel) as pool:
+                futures = [pool.submit(run_cancelled, i) for i in range(num_cancel)]
+                self.assertTrue(all_entered.wait(timeout=2.0))
+                self.assertEqual(connect_threads(), [])
+                cancel_event.set()
+                outcomes = [f.result(timeout=2.0) for f in futures]
+
+        self.assertEqual(outcomes, ["cancelled"] * num_cancel)
+        self.assertEqual(connect_threads(), [])
+        self.assertEqual(len(netguard._FAILED_ADDRS), 0)
+        self.assertTrue(all(s.closed and s.fileno() == -1 for s in stalled_sockets))
+        for p in peer_sockets:
+            p.close()
+        if fd_before_cancel is not None:
+            self.assertEqual(count_fds(), fd_before_cancel)
+
+    def test_wakeable_cancel_fd_interrupts_stalled_connect_quickly(self):
+        cancel_r, cancel_w = socket.socketpair()
+        self._cleanup_sockets.extend([cancel_r, cancel_w])
+        entered = threading.Event()
+        stalled_socks: list[_StalledConnectSocket] = []
+
+        def fake_create(addr, port, source_address=None):
+            stalled = _StalledConnectSocket(self._cleanup_sockets)
+            stalled_socks.append(stalled)
+            entered.set()
+            return stalled, (addr, port)
+
+        outcome: dict[str, BaseException] = {}
+
+        def worker():
+            try:
+                netguard.connect_pinned_with_addr(
+                    ("2606:2800:220:1::dead", "198.51.100.1"),
+                    443,
+                    timeout=15.0,
+                    stagger_delay=5.0,
+                    cancel_fd=cancel_r,
+                )
+            except BaseException as exc:
+                outcome["exc"] = exc
+
+        with mock.patch("bvd.netguard._CANCEL_POLL_INTERVAL", 5.0), \
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create):
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            started = time.monotonic()
+            cancel_w.send(b"x")
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - started
+
+        self.assertFalse(t.is_alive())
+        self.assertIsInstance(outcome.get("exc"), netguard.ConnectCancelled)
+        self.assertLess(elapsed, 0.05)
+        self.assertEqual(len(netguard._FAILED_ADDRS), 0)
+        self.assertEqual(len(stalled_socks), 1)
+        self.assertTrue(stalled_socks[0].closed)
+        self.assertEqual(stalled_socks[0].fileno(), -1)
+
+    def test_win32_select_exceptfds_wakes_failed_connect_immediately(self):
+        _srv, ok_port = self._start_loopback_listener()
+        real_create = netguard._create_nonblocking_socket
+        attempts: list[str] = []
+
+        class _Win32RefusedSocket:
+            def __init__(self):
+                self.closed = False
+
+            def connect_ex(self, _address):
+                return 10035  # WSAEWOULDBLOCK
+
+            def getsockopt(self, level, optname):
+                if level == socket.SOL_SOCKET and optname == socket.SO_ERROR:
+                    return errno.ECONNREFUSED
+                return 0
+
+            def shutdown(self, _how):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        first_sock = _Win32RefusedSocket()
+
+        def fake_create(addr, port, source_address=None):
+            attempts.append(addr)
+            if addr == "198.51.100.40":
+                return first_sock, (addr, port)
+            return real_create("127.0.0.1", ok_port, source_address)
+
+        def fake_select(rlist, wlist, xlist, timeout):
+            if first_sock in xlist:
+                return ([], [], [first_sock])
+            return ([], list(wlist), [])
+
+        with mock.patch("bvd.netguard.sys.platform", "win32"), \
+             mock.patch("bvd.netguard.select.select", side_effect=fake_select), \
+             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create):
+            started = time.monotonic()
+            sock, winning_addr = netguard.connect_pinned_with_addr(
+                ("198.51.100.40", "198.51.100.41"),
+                443,
+                timeout=5.0,
+                stagger_delay=2.0,
+            )
+            elapsed = time.monotonic() - started
+        self.addCleanup(sock.close)
+
+        self.assertEqual(winning_addr, "198.51.100.41")
+        self.assertEqual(attempts, ["198.51.100.40", "198.51.100.41"])
+        self.assertTrue(first_sock.closed)
+        self.assertLess(elapsed, 0.2)
 
     def test_failed_addr_cache_sweeps_expired_evicts_lru_and_updates_in_place_at_capacity(self):
         now = [2000.0]
