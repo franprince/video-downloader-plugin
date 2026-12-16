@@ -7,7 +7,7 @@ import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
-import { createTabThumbnailCache, readPageMeta } from "./lib/pagemeta.js";
+import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
   broadcastState,
@@ -89,7 +89,8 @@ chrome.webRequest.onHeadersReceived.addListener(
     const media = classifyRequest({
       url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
-    if (media) probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
+    if (!media || !tabs.canAddStream(d.tabId, media.url)) return;
+    probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
   },
   STREAM_REQUEST_FILTER,
   ["responseHeaders", "extraHeaders"],
@@ -98,15 +99,14 @@ chrome.webRequest.onHeadersReceived.addListener(
 const thumbnailCache = createTabThumbnailCache({
   fetchThumbnail: async (tabId) => {
     const [frame] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: readPageMeta });
-    const thumbnail = frame?.result?.thumbnail ?? null;
-    return thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null;
+    return pickThumbnail(frame?.result);
   },
 });
 
 async function addThumbnail(tabId, key) {
   try {
     const thumbnail = await thumbnailCache.get(tabId);
-    tabs.setItemMeta(tabId, key, { thumbnail: thumbnail && !isLocalOrPrivateUrl(thumbnail) ? thumbnail : null });
+    tabs.setItemMeta(tabId, key, { thumbnail });
   } catch {
     // Some pages can't be scripted; the popup shows a placeholder instead.
   }

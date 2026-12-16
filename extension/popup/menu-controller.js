@@ -209,10 +209,6 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     return { caret, menu, menuId };
   }
 
-  function sync(key) {
-    applyState(key);
-  }
-
   function syncActiveItem(key, itemEl) {
     if (openKey !== key || !itemEl) return false;
     const entry = menus.get(key);
@@ -250,10 +246,6 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     return openKey === key;
   }
 
-  function getOpenKey() {
-    return openKey;
-  }
-
   function isTargetInsideEntry(entry, target) {
     return Boolean(entry && target && (entry.caret.contains?.(target) || entry.menu.contains?.(target)));
   }
@@ -280,5 +272,5 @@ export function createMenuController({ doc = typeof document !== "undefined" ? d
     });
   }
 
-  return { attach, sync, syncActiveItem, focusActiveItem, open, close, toggle, unregister, isOpen, getOpenKey };
+  return { attach, syncActiveItem, focusActiveItem, open, close, toggle, unregister, isOpen };
 }

@@ -7,7 +7,7 @@ import {
   MAX_CONCURRENT_PROBES_PER_TAB,
   ProbeScheduler,
 } from "./probes.js";
-import { isLocalOrPrivateUrl } from "./request.js";
+import { isLocalOrPrivateUrl } from "./url.js";
 
 export function requestFields(item) {
   return {
@@ -58,14 +58,6 @@ export function createProbeController({
 
   function isActiveTab(tabId) {
     return activeTabs.isActiveTab(tabId);
-  }
-
-  function promoteTab(tabId) {
-    scheduler.promoteTab(tabId);
-  }
-
-  function demoteTab(tabId) {
-    scheduler.demoteTab(tabId);
   }
 
   function onTabActivated(activeInfo) {
@@ -121,6 +113,7 @@ export function createProbeController({
 
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
+    if (!tabs.canAddStream(tabId, media.url)) return;
     const tab = await getTab(tabId).catch(() => null);
     if (!tab) return;
     const item = tabs.addStream(tabId, {
@@ -174,8 +167,6 @@ export function createProbeController({
     cancelTab,
     clear,
     isActiveTab,
-    promoteTab,
-    demoteTab,
     onTabActivated,
     onTabRemoved,
     syncActiveTabs,

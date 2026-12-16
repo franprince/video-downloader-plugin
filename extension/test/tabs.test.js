@@ -29,7 +29,7 @@ test("duplicate stream ignored", () => {
   const store = new TabStore();
   stream(store, MASTER);
   assert.equal(stream(store, MASTER), null);
-  assert.equal(store.count(1), 1);
+  assert.equal(store.items(1).length, 1);
 });
 
 test("site hides streams", () => {
@@ -106,7 +106,7 @@ test("playlist probe removes item", () => {
   const url = "https://www.youtube.com/@x/videos";
   store.addSite(1, { url, pageUrl: url, referer: null, extractor: "YoutubeTab" });
   store.setProbe(1, url, { ok: true, info: info({ isPlaylist: true }) });
-  assert.equal(store.count(1), 0);
+  assert.equal(store.items(1).length, 0);
 });
 
 test("failed probe keeps error and drm", () => {
@@ -128,17 +128,17 @@ test("resetSite keeps streams", () => {
   store.resetSite(1);
   assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
   store.reset(1);
-  assert.equal(store.count(1), 0);
+  assert.equal(store.items(1).length, 0);
 });
 
 test("tabs isolated", () => {
   const store = new TabStore();
   stream(store, MASTER, 1);
-  assert.equal(store.count(2), 0);
+  assert.equal(store.items(2).length, 0);
   assert.equal(stream(store, MASTER, 2).key, MASTER);
   store.removeTab(1);
-  assert.equal(store.count(1), 0);
-  assert.equal(store.count(2), 1);
+  assert.equal(store.items(1).length, 0);
+  assert.equal(store.items(2).length, 1);
 });
 
 test("a stream keeps the title it was found with, even after an SPA navigation", () => {
@@ -174,11 +174,11 @@ test("stream cap limits tracked streams per tab without blocking sites or other 
   assert.ok(stream(store, "https://cdn/2.m3u8", 1));
   assert.ok(stream(store, "https://cdn/3.m3u8", 1));
   assert.equal(stream(store, "https://cdn/4.m3u8", 1), null);
-  assert.equal(store.count(1), 3);
+  assert.equal(store.items(1).length, 3);
 
   // Other tabs still have their own budget.
   assert.ok(stream(store, "https://cdn/4.m3u8", 2));
-  assert.equal(store.count(2), 1);
+  assert.equal(store.items(2).length, 1);
 
   // Site items are not blocked by stream spam.
   const site = store.addSite(1, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
@@ -346,7 +346,7 @@ test("reset skips onChange on unknown or already-cleared tabs and fires once whe
   store.reset(1);
   store.reset(1);
   assert.deepEqual(changed, [1]);
-  assert.equal(store.count(1), 0);
+  assert.equal(store.items(1).length, 0);
 });
 
 test("resetSite skips onChange when no site item is removed and cleans up empty tab entries", () => {
@@ -363,7 +363,7 @@ test("resetSite skips onChange when no site item is removed and cleans up empty 
   changed.length = 0;
   store.resetSite(1);
   assert.deepEqual(changed, []);
-  assert.equal(store.count(1), 1);
+  assert.equal(store.items(1).length, 1);
 
   // Site-only tab: removes site, deletes empty entry, fires once; subsequent reset is a no-op.
   store.addSite(2, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
@@ -457,7 +457,7 @@ test("playlist setProbe deletes empty tab entry and still emits onChange", () =>
   store.setProbe(1, url, { ok: true, info: info({ isPlaylist: true }) });
   assert.deepEqual(changed, [1]);
   assert.equal(store._tabs.has(1), false);
-  assert.equal(store.count(1), 0);
+  assert.equal(store.items(1).length, 0);
 
   // Subsequent reset is a no-op because empty entry was removed.
   store.reset(1);
@@ -496,3 +496,58 @@ test("batch coalesces notifications per tab, supports nesting, and recovers on e
   stream(store, "https://cdn/6.m3u8", 3);
   assert.deepEqual(changed, [3, 3]);
 });
+
+test("canAddStream checks unknown tabs, duplicate keys, site collisions, cap with site items, isolation, and lifecycle methods", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+
+  // Unknown tab allows streams.
+  assert.equal(store.canAddStream(1, MASTER), true);
+
+  // Duplicate stream URL is rejected; distinct stream URL is allowed.
+  assert.ok(stream(store, MASTER, 1));
+  assert.equal(store.canAddStream(1, MASTER), false);
+  assert.equal(store.canAddStream(1, MEDIA), true);
+
+  // URL matching an existing site key is rejected, and site items do not consume stream capacity.
+  assert.ok(store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" }));
+  assert.equal(store.canAddStream(1, siteUrl), false);
+  assert.equal(store.canAddStream(1, MEDIA), true);
+
+  // Fill up to MAX_STREAMS_PER_TAB (1 stream already added, add MAX_STREAMS_PER_TAB - 1 more).
+  for (let i = 1; i < MAX_STREAMS_PER_TAB; i++) {
+    const url = `https://cdn.bitfan.net/live/stream-${i}.m3u8`;
+    assert.equal(store.canAddStream(1, url), true);
+    assert.ok(stream(store, url, 1));
+  }
+
+  // At MAX_STREAMS_PER_TAB with a site item present, new streams are rejected on tab 1.
+  assert.equal(store.canAddStream(1, "https://cdn.bitfan.net/live/overflow.m3u8"), false);
+  assert.equal(stream(store, "https://cdn.bitfan.net/live/overflow.m3u8", 1), null);
+
+  // Per-tab isolation: tab 2 still accepts the same URLs and has its own budget.
+  assert.equal(store.canAddStream(2, MASTER), true);
+  assert.equal(store.canAddStream(2, "https://cdn.bitfan.net/live/overflow.m3u8"), true);
+  assert.ok(stream(store, MASTER, 2));
+  assert.equal(store.canAddStream(2, MASTER), false);
+
+  // resetSite removes the site key without freeing stream capacity on tab 1.
+  store.resetSite(1);
+  assert.equal(store.canAddStream(1, "https://cdn.bitfan.net/live/overflow.m3u8"), false);
+  // On a tab below cap, resetSite allows a URL that previously collided with a site key.
+  assert.ok(store.addSite(2, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" }));
+  assert.equal(store.canAddStream(2, siteUrl), false);
+  store.resetSite(2);
+  assert.equal(store.canAddStream(2, siteUrl), true);
+  assert.equal(store.canAddStream(2, MASTER), false);
+
+  // reset restores stream capacity and clears duplicate keys on tab 1.
+  store.reset(1);
+  assert.equal(store.canAddStream(1, MASTER), true);
+  assert.equal(store.canAddStream(1, "https://cdn.bitfan.net/live/overflow.m3u8"), true);
+
+  // removeTab restores capacity and clears duplicate keys on tab 2.
+  store.removeTab(2);
+  assert.equal(store.canAddStream(2, MASTER), true);
+});
+

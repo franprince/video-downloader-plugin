@@ -9,8 +9,8 @@ import {
   formatBannerMessage,
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
-import { safeThumbnailDataUrl } from "../lib/popup-state.js";
-import { isLocalOrPrivateUrl } from "../lib/request.js";
+import { safeThumbnailDataUrl } from "../lib/thumbnail.js";
+import { isLocalOrPrivateUrl, parseHttpUrl } from "../lib/url.js";
 import { buildSections } from "../lib/rows.js";
 import { createMenuController } from "./menu-controller.js";
 
@@ -83,14 +83,8 @@ function scopedButton(label, className, onclick, id, titleId, attrs = {}) {
 }
 
 export function safeThumbnailUrl(value) {
-  if (typeof value !== "string" || !value.trim()) return null;
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return isLocalOrPrivateUrl(parsed) ? null : parsed.href;
-  } catch {
-    return null;
-  }
+  const parsed = parseHttpUrl(value);
+  return parsed && !isLocalOrPrivateUrl(parsed) ? parsed.href : null;
 }
 
 function thumbnailImg(dataUrl, sourceUrl) {
@@ -141,6 +135,15 @@ function clearThumbnailObservations() {
   observedThumbnails.clear();
 }
 
+function ensureThumbnailMounted(entry, createImg, element = entry.element) {
+  const thumbBox = entry.refs?.thumbBox || element?.querySelector(".thumb");
+  if (!thumbBox || thumbBox.querySelector("img")) return true;
+  const img = createImg();
+  if (!img) return false;
+  thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+  return true;
+}
+
 function getThumbnailObserver() {
   if (thumbnailObserver) return thumbnailObserver;
   if (typeof IntersectionObserver !== "function") return null;
@@ -152,10 +155,7 @@ function getThumbnailObserver() {
         const rowEntry = observedThumbnails.get(ioEntry.target);
         if (!rowEntry || !currentHelperReady) continue;
         unobserveThumbnail(ioEntry.target);
-        const thumbBox = rowEntry.refs?.thumbBox || ioEntry.target.querySelector(".thumb");
-        if (!thumbBox || thumbBox.querySelector("img")) continue;
-        const img = requestThumbnail(rowEntry.thumbUrl, currentHelperReady);
-        if (img) thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+        ensureThumbnailMounted(rowEntry, () => requestThumbnail(rowEntry.thumbUrl, currentHelperReady), ioEntry.target);
       }
     },
     { root, rootMargin: THUMBNAIL_ROOT_MARGIN, threshold: 0 },
@@ -170,14 +170,7 @@ function scheduleThumbnail(entry, helperReady) {
     unobserveThumbnail(entry.element);
     return;
   }
-  const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
-  if (!thumbBox || thumbBox.querySelector("img")) {
-    unobserveThumbnail(entry.element);
-    return;
-  }
-  const cachedImg = cachedThumbnailImg(safeThumb);
-  if (cachedImg) {
-    thumbBox.insertBefore(cachedImg, thumbBox.childNodes[0] ?? null);
+  if (ensureThumbnailMounted(entry, () => cachedThumbnailImg(safeThumb))) {
     unobserveThumbnail(entry.element);
     return;
   }
@@ -213,14 +206,11 @@ function handleThumbnailResponse({ url, dataUrl }) {
   for (const entry of rendered.values()) {
     if (entry.thumbUrl !== url) continue;
     unobserveThumbnail(entry.element);
-    const thumbBox = entry.refs?.thumbBox || entry.element.querySelector(".thumb");
-    if (!thumbBox || thumbBox.querySelector("img")) continue;
-    const img = thumbnailImg(safeData, url);
-    if (img) thumbBox.insertBefore(img, thumbBox.childNodes[0] ?? null);
+    ensureThumbnailMounted(entry, () => thumbnailImg(safeData, url));
   }
 }
 
-function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
+function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
@@ -234,7 +224,7 @@ function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag 
         qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null,
-      el("div", { className: actionsClass }, actions)),
+      el("div", { className: "actions" }, actions)),
     onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
   return { element, thumbBox, thumbUrl: safeThumb };
 }
@@ -242,7 +232,7 @@ function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag 
 const errorText = (message, attrs = {}) => el("span", { className: "error", title: message, ...attrs }, message);
 
 function applyErrorExpandedState(refs, expanded) {
-  const { errorEl, toggleBtn, actionsEl } = refs;
+  const { errorEl, toggleBtn } = refs;
   if (!errorEl || !toggleBtn) return;
   const nextErrorClass = expanded ? "error expanded" : "error";
   if (errorEl.className !== nextErrorClass) errorEl.className = nextErrorClass;
@@ -251,11 +241,6 @@ function applyErrorExpandedState(refs, expanded) {
   const nextAriaExpanded = String(expanded);
   if (toggleBtn.getAttribute("aria-expanded") !== nextAriaExpanded) {
     toggleBtn.setAttribute("aria-expanded", nextAriaExpanded);
-  }
-  if (actionsEl) {
-    const showDetails = expanded || !toggleBtn.hidden;
-    const nextActionsClass = showDetails ? "actions has-error-details" : "actions";
-    if (actionsEl.className !== nextActionsClass) actionsEl.className = nextActionsClass;
   }
 }
 
@@ -336,7 +321,6 @@ function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperRea
   );
   return {
     actions: [errorEl, el("div", { className: "error-actions" }, toggleBtn, retryBtn)],
-    actionsClass: expanded ? "actions has-error-details" : "actions",
     refs: { errorEl, toggleBtn, errorMessage: message },
   };
 }
@@ -365,7 +349,7 @@ function progressBar({ label, percent, indeterminate = false }) {
   }
   const fillPercent = clampPercent(percent);
   const pctValue = Math.floor(fillPercent);
-  const fill = el("div", { className: "fill", "aria-hidden": "true", style: `width: ${fillPercent}%` });
+  const fill = el("div", { className: "fill", "aria-hidden": "true", style: `transform: scaleX(${fillPercent / 100})` });
   const pct = el("span", { className: "pct" }, `${pctValue}%`);
   const bar = el("div", {
     className: "bar",
@@ -545,7 +529,7 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         helperReady
           ? () => {
               if (revealErrors.delete(d.downloadId) && prevState) render(prevState);
-              send({ type: "reveal", downloadId: d.downloadId, path: d.path });
+              send({ type: "reveal", downloadId: d.downloadId });
             }
           : null,
         `${idPrefix}-reveal`,
@@ -588,7 +572,7 @@ function patchDownloadProgress(entry, percent, speed) {
   if (entry.lastPercent !== fillPercent) {
     const pctValue = Math.floor(fillPercent);
     refs.bar.setAttribute("aria-valuenow", String(pctValue));
-    refs.fill.setAttribute("style", `width: ${fillPercent}%`);
+    refs.fill.setAttribute("style", `transform: scaleX(${fillPercent / 100})`);
     refs.pct.textContent = `${pctValue}%`;
     entry.lastPercent = fillPercent;
   }
@@ -664,16 +648,14 @@ function snapshotItem(item, helperReady, helperDisabledTitle) {
 function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   const idPrefix = rowIdPrefix(key);
   const titleId = `${idPrefix}-title`;
-  const { actions, actionsClass, refs } = buildActions({ idPrefix, titleId });
+  const { actions, refs } = buildActions({ idPrefix, titleId });
   const { element, thumbBox, thumbUrl } = card({
     ...cardProps,
     titleId,
     dismissId: `${idPrefix}-dismiss`,
     actions,
-    actionsClass,
   });
   refs.thumbBox = thumbBox;
-  if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
   return {
     snapshot,
     element,
@@ -708,7 +690,6 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
             downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle }),
           cardProps: {
             thumbnail: d.thumbnail,
-            helperReady,
             duration: d.duration,
             tag: downloadTag(d),
             qualityTag: qualityLabel(d.height),
@@ -744,7 +725,6 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
           itemActions(item, { key, title, idPrefix, titleId, helperReady, helperDisabledTitle }),
         cardProps: {
           thumbnail: item.thumbnail,
-          helperReady,
           duration: item.info?.duration,
           tag: typeTag(item),
           live: item.info?.live,
@@ -953,7 +933,25 @@ function resetCopyButton() {
     clearTimeout(copyResetTimer);
     copyResetTimer = null;
   }
-  if (copyCommandBtn) copyCommandBtn.textContent = "Copy command";
+  if (copyCommandBtn) {
+    copyCommandBtn.textContent = "Copy command";
+    copyCommandBtn.removeAttribute("data-copy-state");
+  }
+}
+
+function selectBannerFixCommand() {
+  const codeEl = banner.querySelector(".banner-fix")?.querySelector("code");
+  if (!codeEl || typeof document.createRange !== "function" || typeof globalThis.getSelection !== "function") {
+    return;
+  }
+  const selection = globalThis.getSelection();
+  if (!selection || typeof selection.removeAllRanges !== "function" || typeof selection.addRange !== "function") {
+    return;
+  }
+  const range = document.createRange();
+  range.selectNodeContents(codeEl);
+  selection.removeAllRanges();
+  selection.addRange(range);
 }
 
 function renderBanner(helper) {
@@ -1091,24 +1089,10 @@ function render(state) {
   liveAnnouncer.announce(announcements);
 }
 
-function handleRevealError({ downloadId, message }) {
+function handleTransientDownloadError({ downloadId, message }, errorMap, fallbackMessage) {
   if (!downloadId) return;
-  const text = (typeof message === "string" && message.trim()) || "Could not open folder";
-  revealErrors.set(downloadId, text);
-  if (prevState) {
-    render(prevState);
-    const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
-    const title = download?.title || download?.request?.url || "Download";
-    liveAnnouncer.announce([{ politeness: "assertive", text: `${title}: ${text}` }]);
-  } else {
-    liveAnnouncer.announce([{ politeness: "assertive", text }]);
-  }
-}
-
-function handleCancelError({ downloadId, message }) {
-  if (!downloadId) return;
-  const text = (typeof message === "string" && message.trim()) || "Could not cancel download";
-  cancelErrors.set(downloadId, text);
+  const text = (typeof message === "string" && message.trim()) || fallbackMessage;
+  errorMap.set(downloadId, text);
   if (prevState) {
     render(prevState);
     const download = (prevState.downloads || []).find((d) => d.downloadId === downloadId);
@@ -1129,11 +1113,17 @@ if (copyCommandBtn) {
       copyCommandBtn.textContent = "Copied";
       liveAnnouncer.announce([{ politeness: "polite", text: "Command copied to clipboard" }]);
       copyResetTimer = setTimeout(() => {
-        copyCommandBtn.textContent = "Copy command";
-        copyResetTimer = null;
+        resetCopyButton();
       }, 2000);
     } catch {
-      liveAnnouncer.announce([{ politeness: "polite", text: "Could not copy command" }]);
+      resetCopyButton();
+      copyCommandBtn.textContent = "Copy failed";
+      copyCommandBtn.setAttribute("data-copy-state", "error");
+      selectBannerFixCommand();
+      liveAnnouncer.announce([{ politeness: "assertive", text: "Could not copy command" }]);
+      copyResetTimer = setTimeout(() => {
+        resetCopyButton();
+      }, 2000);
     }
   });
 }
@@ -1155,9 +1145,9 @@ async function init() {
       const entry = rendered.get(`download:${msg.downloadId}`);
       if (entry?.refs?.bar) patchDownloadProgress(entry, msg.percent, msg.speed);
     } else if (msg.type === "reveal_error") {
-      handleRevealError(msg);
+      handleTransientDownloadError(msg, revealErrors, "Could not open folder");
     } else if (msg.type === "cancel_error") {
-      handleCancelError(msg);
+      handleTransientDownloadError(msg, cancelErrors, "Could not cancel download");
     } else if (msg.type === "thumbnail") {
       handleThumbnailResponse(msg);
     }

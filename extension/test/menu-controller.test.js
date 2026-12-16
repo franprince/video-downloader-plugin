@@ -267,7 +267,8 @@ test("opening another card menu closes the previous one, and outside click close
   doc.dispatch("click", { target: outside });
   assert.equal(second.menu.hidden, true);
   assert.equal(second.caret.getAttribute("aria-expanded"), "false");
-  assert.equal(controller.getOpenKey(), null);
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(controller.isOpen("video-2"), false);
 });
 
 test("unregister clears open menu state", () => {
@@ -280,60 +281,6 @@ test("unregister clears open menu state", () => {
 
   controller.unregister("video-1");
   assert.equal(controller.isOpen("video-1"), false);
-  assert.equal(controller.getOpenKey(), null);
-});
-
-test("sync is idempotent when menu state and DOM are unchanged", () => {
-  const doc = createFakeDoc();
-  const controller = createMenuController({ doc });
-  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
-
-  // Closed state: repeated sync performs zero DOM writes and zero menuitem queries.
-  const closedCaretWrites = caret.writeCounts.setAttribute;
-  const closedItemWrites = items.map((i) => i.writeCounts.setAttribute);
-  const closedQueries = menu.queryCounts.menuitem;
-
-  controller.sync("video-1");
-  controller.sync("video-1");
-
-  assert.equal(caret.writeCounts.setAttribute, closedCaretWrites);
-  assert.deepEqual(items.map((i) => i.writeCounts.setAttribute), closedItemWrites);
-  assert.equal(menu.queryCounts.menuitem, closedQueries);
-
-  // Open state: repeated sync performs zero DOM writes and zero menuitem queries.
-  controller.open("video-1");
-  const openCaretWrites = caret.writeCounts.setAttribute;
-  const openItemWrites = items.map((i) => i.writeCounts.setAttribute);
-  const openQueries = menu.queryCounts.menuitem;
-
-  controller.sync("video-1");
-  controller.sync("video-1");
-
-  assert.equal(caret.writeCounts.setAttribute, openCaretWrites);
-  assert.deepEqual(items.map((i) => i.writeCounts.setAttribute), openItemWrites);
-  assert.equal(menu.queryCounts.menuitem, openQueries);
-});
-
-test("sync restores DOM state when menu.hidden or aria-expanded drifted from openKey", () => {
-  const doc = createFakeDoc();
-  const controller = createMenuController({ doc });
-  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
-
-  // Drift while closed: menu.hidden externally flipped to false and an item made tabbable.
-  menu.hidden = false;
-  items[1].setAttribute("tabindex", "0");
-  controller.sync("video-1");
-  assert.equal(menu.hidden, true);
-  assert.equal(caret.getAttribute("aria-expanded"), "false");
-  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "-1"]);
-
-  // Drift while open: aria-expanded externally flipped to "false" and menu hidden.
-  controller.open("video-1");
-  menu.hidden = true;
-  caret.setAttribute("aria-expanded", "false");
-  controller.sync("video-1");
-  assert.equal(menu.hidden, false);
-  assert.equal(caret.getAttribute("aria-expanded"), "true");
 });
 
 test("open scrolls the revealed menu into view with block nearest and respects reduced motion", () => {
@@ -363,8 +310,7 @@ test("open scrolls the revealed menu into view with block nearest and respects r
     behavior: "smooth",
   });
 
-  // sync and close must not trigger scrollIntoView.
-  controller.sync("video-1");
+  // close must not trigger scrollIntoView.
   controller.close();
   assert.equal(scrollCalls.length, 1);
 
@@ -511,7 +457,7 @@ test("outside focusin closes open menu without stealing focus, while focusin ins
   downloadBtn.focus();
   doc.dispatch("focusin", { target: downloadBtn });
   assert.equal(controller.isOpen("video-1"), false);
-  assert.equal(controller.getOpenKey(), null);
+  assert.equal(controller.isOpen("video-2"), false);
   assert.equal(first.menu.hidden, true);
   assert.equal(first.caret.getAttribute("aria-expanded"), "false");
   assert.equal(doc.activeElement, downloadBtn);
@@ -531,7 +477,8 @@ test("outside focusin closes open menu without stealing focus, while focusin ins
 
   // Nullish target on focusin/click closes safely without throwing.
   assert.doesNotThrow(() => doc.dispatch("focusin", { target: null }));
-  assert.equal(controller.getOpenKey(), null);
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(controller.isOpen("video-2"), false);
 });
 
 test("document Escape closes an open menu with preventDefault and stopPropagation and is a no-op when closed", () => {
@@ -544,7 +491,7 @@ test("document Escape closes an open menu with preventDefault and stopPropagatio
   const closedEsc = doc.dispatch("keydown", { key: "Escape", target: outside });
   assert.equal(closedEsc.defaultPrevented, false);
   assert.equal(closedEsc.propagationStopped, false);
-  assert.equal(controller.getOpenKey(), null);
+  assert.equal(controller.isOpen("video-1"), false);
 
   // Menu open with focus outside: Escape closes menu, prevents default, stops propagation, and does not steal focus.
   controller.open("video-1");

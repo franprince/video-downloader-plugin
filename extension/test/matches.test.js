@@ -504,6 +504,6 @@ test("createSiteMatcher filters local/private/non-HTTP URLs and ignores stale re
   pending.get("https://old.example/video").resolve("Youtube");
   await staleCheck;
 
-  assert.equal(tabs.count(5), 0);
+  assert.equal(tabs.items(5).length, 0);
   assert.equal(probed.length, 0);
 });
