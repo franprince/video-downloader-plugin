@@ -1582,3 +1582,83 @@ test("downloading to merging keeps focus on Cancel button and updates #live-poli
   assert.equal(doc.activeElement, cancelAfter);
   assert.equal(livePolite.textContent, "Ocean Documentary: Merging…");
 });
+
+test("download cards render inline resolution tags beside source tags across all states and rebuild when height changes", async () => {
+  const { list, emitState } = await mountPopup();
+
+  const dlActive = makeDownload("d-active", { state: "downloading", height: 1080, percent: 45 });
+  const dlMerging = makeDownload("d-merge", { state: "merging", height: 720 });
+  const dlDone = makeDownload("d-done", { state: "done", height: null, path: "/tmp/best.mp4" });
+  const dlLegacyError = makeDownload("d-err", { state: "error", error: "Connection reset" });
+  delete dlLegacyError.height;
+  const tabItem = makeItem("tab-item");
+
+  emitState({
+    downloads: [dlActive, dlMerging, dlDone, dlLegacyError],
+    items: [tabItem],
+  });
+
+  const cards = list.children.filter((el) => el.hasClass("card"));
+  assert.equal(cards.length, 5);
+
+  const checkDownloadTags = (cardEl, expectedSource, expectedQuality) => {
+    const titleChildren = cardEl.querySelector("h3.title").children;
+    assert.equal(titleChildren[0].hasClass("tag"), true);
+    assert.equal(titleChildren[0].textContent, expectedSource);
+    assert.equal(titleChildren[1].hasClass("tag"), true);
+    assert.equal(titleChildren[1].hasClass("quality-tag"), true);
+    assert.equal(titleChildren[1].textContent, expectedQuality);
+  };
+
+  checkDownloadTags(cards[0], "YouTube", "1080p");
+  checkDownloadTags(cards[1], "YouTube", "720p");
+  // Tab item card does not render a resolution tag in the title line.
+  assert.equal(cards[2].querySelector(".quality-tag"), null);
+  checkDownloadTags(cards[3], "YouTube", "Best");
+  checkDownloadTags(cards[4], "YouTube", "Best");
+
+  // Changing height on a download triggers a rebuild and updates the resolution tag.
+  const activeCardBefore = cards[0];
+  emitState({
+    downloads: [{ ...dlActive, height: 480 }, dlMerging, dlDone, dlLegacyError],
+    items: [tabItem],
+  });
+  const activeCardAfter = list.children.filter((el) => el.hasClass("card"))[0];
+  assert.notEqual(activeCardAfter, activeCardBefore);
+  checkDownloadTags(activeCardAfter, "YouTube", "480p");
+});
+
+test("completed cards render Saved beside Show in folder, swap to reveal_error, and restore Saved on retry", async () => {
+  const { list, emitState, emitMessage } = await mountPopup();
+  const doneDl = makeDownload("d-done", { state: "done", height: 720, path: "/tmp/keynote.mp4" });
+  const errDl = makeDownload("d-err", { state: "error", height: 1080, error: "Connection reset" });
+
+  emitState({ downloads: [doneDl, errDl] });
+
+  const doneCard = list.children[1];
+  const errCard = list.children[2];
+
+  const savedEl = doneCard.querySelector(".status-saved");
+  assert.ok(savedEl);
+  assert.equal(savedEl.textContent, "Saved");
+  assert.equal(doneCard.querySelector(".reveal-error"), null);
+
+  // Saved appears before Show in folder in .actions
+  const actionChildren = doneCard.querySelector(".actions").children;
+  assert.equal(actionChildren[0], savedEl);
+  assert.equal(actionChildren[1].textContent, "Show in folder");
+
+  // Failed cards do not show Saved
+  assert.equal(errCard.querySelector(".status-saved"), null);
+
+  // reveal_error replaces Saved until Show in folder is clicked again
+  emitMessage({ type: "reveal_error", downloadId: "d-done", message: "File not found" });
+  const updatedDoneCard = list.children[1];
+  assert.equal(updatedDoneCard.querySelector(".status-saved"), null);
+  assert.equal(updatedDoneCard.querySelector(".reveal-error").textContent, "File not found");
+
+  updatedDoneCard.querySelector("button.reveal").click();
+  const restoredDoneCard = list.children[1];
+  assert.equal(restoredDoneCard.querySelector(".reveal-error"), null);
+  assert.equal(restoredDoneCard.querySelector(".status-saved").textContent, "Saved");
+});
