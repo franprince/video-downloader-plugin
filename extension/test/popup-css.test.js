@@ -49,8 +49,32 @@ test("prefers-reduced-motion disables .fill transitions and indeterminate slide 
   assert.match(indeterminateBlock, /\banimation\s*:\s*none\b/i);
   assert.match(indeterminateBlock, /\bleft\s*:\s*0\b/i);
   assert.match(indeterminateBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
+  assert.match(indeterminateBlock, /\btransform\s*:\s*none\b/i);
   assert.match(indeterminateBlock, /\bbackground-image\s*:\s*repeating-linear-gradient\(/i);
   assert.doesNotMatch(indeterminateBlock, /\bopacity\s*:\s*0?\.\d+\b/i);
+});
+
+test("progress bars composite with CSS transforms and layout/paint containment", () => {
+  const barBlock = extractBlock(css, /(?:^|\n)\s*\.bar\s*\{/);
+  assert.match(barBlock, /\bcontain\s*:\s*layout\s+paint\b/i);
+
+  const fillBlock = extractBlock(css, /(?:^|\n)\s*\.fill\s*\{/);
+  assert.match(fillBlock, /\bwidth\s*:\s*100%\s*(?:;|$)/i);
+  assert.match(fillBlock, /\btransform-origin\s*:\s*left\s+center\b/i);
+  assert.match(fillBlock, /\btransition\s*:\s*transform\s+0\.3s\b/i);
+  assert.match(fillBlock, /\bwill-change\s*:\s*transform\b/i);
+  assert.doesNotMatch(fillBlock, /\btransition\s*:[^;]*\bwidth\b/i);
+
+  const indeterminateBlock = extractBlock(css, /(?:^|\n)\s*\.bar\.indeterminate\s+\.fill\s*\{/);
+  assert.match(indeterminateBlock, /\bleft\s*:\s*0\b/i);
+  assert.match(indeterminateBlock, /\bwidth\s*:\s*35%\s*(?:;|$)/i);
+  assert.match(indeterminateBlock, /\banimation\s*:\s*slide\s+1\.2s\s+ease-in-out\s+infinite\b/i);
+  assert.match(indeterminateBlock, /\bwill-change\s*:\s*transform\b/i);
+
+  const slideBlock = extractBlock(css, /@keyframes\s+slide\s*\{/);
+  assert.match(slideBlock, /\btransform\s*:\s*translateX\(-100%\)/i);
+  assert.match(slideBlock, /\btransform\s*:\s*translateX\(285\.714%\)/i);
+  assert.doesNotMatch(slideBlock, /\bleft\s*:/i);
 });
 
 test(".banner.connecting uses calm card styling without an error border", () => {
