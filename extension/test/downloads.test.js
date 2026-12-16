@@ -336,6 +336,69 @@ test("explicit height selection and empty heights behave as expected", () => {
   assert.equal(fallback.request.height, null);
 });
 
+test("replace atomically removes old download, inserts replacement, strips cookies, persists, and emits one onChange", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1
+  store.apply({ event: "error", downloadId: "d1", message: "HTTP Error 403" });
+  await flush();
+  assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d1"]);
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  const replaced = store.replace("d1", {
+    item: ITEM,
+    tabId: 3,
+    height: 720,
+    request: {
+      downloadId: "d2",
+      url: ITEM.url,
+      kind: "site",
+      cookies: [{ name: "sid", value: "secret" }],
+    },
+  });
+  await flush();
+
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0], undefined);
+  assert.equal(store.get("d1"), undefined);
+  assert.equal(store.get("d2"), replaced);
+  assert.equal(replaced.downloadId, "d2");
+  assert.equal(replaced.itemKey, ITEM.key);
+  assert.equal(replaced.state, "downloading");
+  assert.equal(replaced.height, 720);
+  assert.equal("cookies" in replaced.request, false);
+  assert.deepEqual(store.list().map((d) => d.downloadId), ["d2"]);
+  assert.deepEqual(storage.data.downloads, []);
+  assert.equal(JSON.stringify(storage.data).includes("secret"), false);
+});
+
+test("replace with unknown oldDownloadId inserts new download without persisting and emits one onChange", async () => {
+  let setCalls = 0;
+  const storage = {
+    async get() { return {}; },
+    async set() { setCalls += 1; },
+  };
+  let clock = 1000;
+  const store = new DownloadStore({ storage, now: () => ++clock });
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  const d = store.replace("missing", {
+    item: ITEM,
+    tabId: 3,
+    height: null,
+    request: { downloadId: "d1", url: ITEM.url, kind: "site" },
+  });
+  await flush();
+
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0], undefined);
+  assert.equal(setCalls, 0);
+  assert.equal(store.get("d1"), d);
+});
+
 test("markCancelling and revertCancelling transition active downloads and restore prior state", () => {
   const { store, create } = setup();
   create(); // d1: downloading

@@ -1,344 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-
-let instanceCounter = 0;
-
-function matchesSimpleSelector(node, selector) {
-  if (!node || typeof node === "string") return false;
-  if (selector === '[role="menuitem"]') {
-    return node.getAttribute("role") === "menuitem";
-  }
-  const notDisabled = selector.includes(":not(:disabled)");
-  const notDismiss = selector.includes(":not(.dismiss)");
-  const base = selector.replace(/:not\([^)]*\)/g, "");
-
-  if (notDisabled && node.getAttribute("disabled") !== null) return false;
-  if (notDismiss && node.hasClass("dismiss")) return false;
-
-  const parts = base.split(".");
-  const tag = parts[0];
-  const classes = parts.slice(1).filter(Boolean);
-
-  if (tag && node.tagName.toLowerCase() !== tag.toLowerCase()) return false;
-  for (const cls of classes) {
-    if (!node.hasClass(cls)) return false;
-  }
-  return true;
-}
-
-function createNodeList(items) {
-  const nodeList = {
-    length: items.length,
-    item(index) {
-      return index >= 0 && index < items.length ? items[index] : null;
-    },
-    forEach(callback, thisArg) {
-      for (let i = 0; i < items.length; i++) {
-        callback.call(thisArg, items[i], i, nodeList);
-      }
-    },
-    entries() {
-      return items.entries();
-    },
-    keys() {
-      return items.keys();
-    },
-    values() {
-      return items.values();
-    },
-    [Symbol.iterator]() {
-      return items[Symbol.iterator]();
-    },
-  };
-  for (let i = 0; i < items.length; i++) {
-    nodeList[i] = items[i];
-  }
-  return nodeList;
-}
-
-function createFakeDom() {
-  const counts = {
-    createElement: 0,
-    replaceWith: 0,
-    listAppend: 0,
-    listInsertBefore: 0,
-    menuitemQueries: 0,
-  };
-
-  class FakeElement {
-    constructor(tagName, doc) {
-      this.tagName = tagName.toUpperCase();
-      this.doc = doc;
-      this.id = "";
-      this.className = "";
-      this.hidden = false;
-      this.parentNode = null;
-      this.childNodes = [];
-      this.attrs = new Map();
-      this.listeners = new Map();
-      this.writeCounts = { setAttribute: 0, textContent: 0 };
-    }
-
-    get children() {
-      return this.childNodes.filter((n) => n instanceof FakeElement);
-    }
-
-    get textContent() {
-      return this.childNodes
-        .map((n) => (typeof n === "string" ? n : n.textContent))
-        .join("");
-    }
-
-    set textContent(value) {
-      this.writeCounts.textContent++;
-      for (const child of this.childNodes) {
-        if (child instanceof FakeElement) child.parentNode = null;
-      }
-      this.childNodes = value === "" || value === null || value === undefined ? [] : [String(value)];
-    }
-
-    hasClass(name) {
-      return this.className.split(/\s+/).includes(name);
-    }
-
-    setAttribute(name, value) {
-      this.writeCounts.setAttribute++;
-      if (name === "id") this.id = String(value);
-      if (name === "class") this.className = String(value);
-      this.attrs.set(name, String(value));
-    }
-
-    getAttribute(name) {
-      if (name === "id" && this.id) return this.id;
-      if (name === "class" && this.className) return this.className;
-      return this.attrs.has(name) ? this.attrs.get(name) : null;
-    }
-
-    _detachChild(node) {
-      if (node instanceof FakeElement && node.parentNode) {
-        const idx = node.parentNode.childNodes.indexOf(node);
-        if (idx >= 0) node.parentNode.childNodes.splice(idx, 1);
-        node.parentNode = null;
-      }
-    }
-
-    append(...nodes) {
-      if (this === list || this.hasClass("card-list")) counts.listAppend++;
-      for (const raw of nodes) {
-        const node = raw instanceof FakeElement ? raw : String(raw);
-        this._detachChild(node);
-        if (node instanceof FakeElement) node.parentNode = this;
-        this.childNodes.push(node);
-      }
-    }
-
-    insertBefore(node, refNode) {
-      if (this === list || this.hasClass("card-list")) counts.listInsertBefore++;
-      this._detachChild(node);
-      if (node instanceof FakeElement) node.parentNode = this;
-      if (refNode === null || refNode === undefined) {
-        this.childNodes.push(node);
-        return node;
-      }
-      const idx = this.childNodes.indexOf(refNode);
-      if (idx < 0) {
-        this.childNodes.push(node);
-      } else {
-        this.childNodes.splice(idx, 0, node);
-      }
-      return node;
-    }
-
-    replaceWith(newNode) {
-      counts.replaceWith++;
-      if (!this.parentNode) return;
-      const parent = this.parentNode;
-      const idx = parent.childNodes.indexOf(this);
-      if (idx < 0) return;
-      this._detachChild(newNode);
-      if (newNode instanceof FakeElement) newNode.parentNode = parent;
-      parent.childNodes.splice(idx, 1, newNode);
-      this.parentNode = null;
-    }
-
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
-      this.parentNode = null;
-    }
-
-    addEventListener(type, fn) {
-      if (typeof fn !== "function") return;
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-
-    dispatch(type, props = {}) {
-      const event = {
-        target: this,
-        defaultPrevented: false,
-        propagationStopped: false,
-        preventDefault() { this.defaultPrevented = true; },
-        stopPropagation() { this.propagationStopped = true; },
-        ...props,
-      };
-      for (const fn of this.listeners.get(type) || []) fn(event);
-      return event;
-    }
-
-    click() {
-      return this.dispatch("click");
-    }
-
-    focus() {
-      for (let cur = this; cur; cur = cur.parentNode) {
-        if (cur.hidden) return;
-      }
-      this.doc.activeElement = this;
-    }
-
-    contains(target) {
-      if (target === this) return true;
-      for (const child of this.children) {
-        if (child.contains(target)) return true;
-      }
-      return false;
-    }
-
-    querySelectorAll(selector) {
-      if (selector === '[role="menuitem"]') counts.menuitemQueries++;
-      const results = [];
-      const walk = (node) => {
-        for (const child of node.children) {
-          if (matchesSimpleSelector(child, selector)) results.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return createNodeList(results);
-    }
-
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] ?? null;
-    }
-  }
-
-  const docListeners = new Map();
-  const doc = {
-    activeElement: null,
-    createElement(tag) {
-      counts.createElement++;
-      return new FakeElement(tag, doc);
-    },
-    getElementById(id) {
-      return byId.get(id) ?? null;
-    },
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push(fn);
-    },
-    dispatch(type, event = {}) {
-      for (const fn of docListeners.get(type) || []) fn(event);
-    },
-  };
-
-  const list = new FakeElement("div", doc);
-  list.id = "list";
-  list.className = "sections";
-  const empty = new FakeElement("section", doc);
-  empty.id = "empty";
-  const banner = new FakeElement("section", doc);
-  banner.id = "banner";
-  const bannerMessage = new FakeElement("p", doc);
-  bannerMessage.className = "banner-message";
-  const bannerFix = new FakeElement("p", doc);
-  bannerFix.className = "banner-fix";
-  const bannerCode = new FakeElement("code", doc);
-  bannerFix.append(bannerCode);
-  const bannerActions = new FakeElement("div", doc);
-  bannerActions.className = "banner-actions";
-  const copyCommand = new FakeElement("button", doc);
-  copyCommand.id = "copy-command";
-  copyCommand.textContent = "Copy command";
-  const reconnect = new FakeElement("button", doc);
-  reconnect.id = "reconnect";
-  reconnect.textContent = "Try again";
-  bannerActions.append(copyCommand, reconnect);
-  banner.append(bannerMessage, bannerFix, bannerActions);
-
-  const livePolite = new FakeElement("div", doc);
-  livePolite.id = "live-polite";
-  const liveAssertive = new FakeElement("div", doc);
-  liveAssertive.id = "live-assertive";
-
-  const byId = new Map([
-    ["list", list],
-    ["empty", empty],
-    ["banner", banner],
-    ["copy-command", copyCommand],
-    ["reconnect", reconnect],
-    ["live-polite", livePolite],
-    ["live-assertive", liveAssertive],
-  ]);
-
-  function resetCounts() {
-    counts.createElement = 0;
-    counts.replaceWith = 0;
-    counts.listAppend = 0;
-    counts.listInsertBefore = 0;
-    counts.menuitemQueries = 0;
-  }
-
-  return { doc, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
-}
-
-async function mountPopup() {
-  const dom = createFakeDom();
-  const sent = [];
-  const messageListeners = [];
-
-  globalThis.document = dom.doc;
-  globalThis.location = { search: "?tab=7" };
-  globalThis.chrome = {
-    tabs: { query: async () => [{ id: 7 }] },
-    runtime: {
-      connect() {
-        return {
-          postMessage(msg) {
-            sent.push(msg);
-          },
-          onMessage: {
-            addListener(fn) {
-              messageListeners.push(fn);
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await import(`../popup/popup.js?case=${++instanceCounter}`);
-  // Flush microtasks for init() to connect and subscribe.
-  await Promise.resolve();
-
-  function emitState({ helper = { status: "ok" }, items = [], downloads = [] }) {
-    const msg = { type: "state", helper, items, downloads };
-    for (const fn of messageListeners) fn(msg);
-  }
-
-  function emitProgress({ downloadId, percent, speed }) {
-    const msg = { type: "progress", downloadId, percent, speed };
-    for (const fn of messageListeners) fn(msg);
-  }
-
-  function emitMessage(msg) {
-    for (const fn of messageListeners) fn(msg);
-  }
-
-  return { ...dom, sent, emitState, emitProgress, emitMessage };
-}
+import { mountPopup } from "./helpers/popup-dom.js";
 
 function makeDownload(id, extra = {}) {
   return {
@@ -846,6 +509,100 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   // 4. Removing all cards falls back to focusing the visible empty container.
   emitState({ downloads: [], items: [] });
   assert.equal(doc.activeElement, empty);
+});
+
+test("restoreFocusAfterRender follows retried download by itemKey instead of jumping to an unrelated card", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  // Render an unrelated finished download alongside a failed download.
+  emitState({
+    downloads: [
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+      makeDownload("dl-err", { itemKey: "item-target", state: "error", error: "Network error" }),
+    ],
+    items: [makeItem("item-target")],
+  });
+
+  const cardsBefore = getCards(list);
+  const failedCard = cardsBefore.find((c) => c.querySelector(".error"));
+  const retryBtn = Array.from(failedCard.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  // Atomic retry replaces dl-err with a new active download sharing itemKey "item-target".
+  emitState({
+    downloads: [
+      makeDownload("dl-retry", { itemKey: "item-target", state: "downloading", percent: 0 }),
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+    ],
+    items: [makeItem("item-target")],
+  });
+
+  const cardsAfter = getCards(list);
+  // Active downloads section is first, so cardsAfter[0] is the retried active download.
+  const cancelBtn = cardsAfter[0].querySelector("button.danger");
+  assert.ok(cancelBtn);
+  assert.equal(doc.activeElement, cancelBtn);
+});
+
+test("restoreFocusAfterRender falls back to nearest card on retry when failed download has null itemKey", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+      makeDownload("dl-err-null", { itemKey: null, state: "error", error: "Network error" }),
+    ],
+    items: [],
+  });
+
+  const cardsBefore = getCards(list);
+  const retryBtn = Array.from(cardsBefore[1].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  emitState({
+    downloads: [
+      makeDownload("dl-retry-null", { itemKey: null, state: "downloading", percent: 0 }),
+      makeDownload("dl-done", { itemKey: "item-other", state: "done", path: "/tmp/other.mp4", percent: 100 }),
+    ],
+    items: [],
+  });
+
+  // Falls back to card at index 1 (dl-done's primary/reveal button) since itemKey is null.
+  const cardsAfter = getCards(list);
+  const revealBtn = cardsAfter[1].querySelector("button.primary");
+  assert.ok(revealBtn);
+  assert.equal(doc.activeElement, revealBtn);
+});
+
+test("atomic retry of sole failed download keeps focus on retried card without empty-state announcement", async () => {
+  const { doc, list, empty, livePolite, emitState } = await mountPopup();
+
+  emitState({
+    downloads: [
+      makeDownload("dl-only-err", { itemKey: "item-only", state: "error", error: "HTTP 500" }),
+    ],
+    items: [],
+  });
+
+  const retryBtn = Array.from(getCards(list)[0].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+
+  emitState({
+    downloads: [
+      makeDownload("dl-only-retry", { itemKey: "item-only", state: "downloading", percent: 0 }),
+    ],
+    items: [],
+  });
+  await Promise.resolve();
+
+  assert.equal(empty.hidden, true);
+  assert.equal(list.hidden, false);
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+  assert.equal(livePolite.textContent.includes("Waiting for media"), false);
 });
 
 test("progress delta messages patch bar, fill, pct, and speed in place with zero DOM rebuilds", async () => {

@@ -48,6 +48,7 @@ class Host:
         self._downloads_dir = downloads_dir
         self._work_dir = work_dir
         self._write_lock = threading.Lock()
+        self._hello_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hello")
         self._match_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="match")
         self._reveal_pool = ThreadPoolExecutor(max_workers=REVEAL_WORKERS, thread_name_prefix="reveal")
         self._max_pending_probes = max_pending_probes
@@ -66,7 +67,6 @@ class Host:
         self._proxy = SSRFGuardProxy()
         self._manager = DownloadManager(self._send, downloads_dir, work_dir, ytdlp_cmd, proxy_url=self._proxy.url)
         self._inline: dict[str, Callable[[dict], dict]] = {
-            "hello": self._hello,
             "download": self._download,
             "cancel": self._cancel,
             "cancel_probe": self._cancel_probe,
@@ -93,6 +93,7 @@ class Host:
             self._proxy.close()
             self._reveal_pool.shutdown(wait=True, cancel_futures=True)
             self._match_pool.shutdown(wait=True, cancel_futures=True)
+            self._hello_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(self._work_dir, ignore_errors=True)
         return 0
 
@@ -111,6 +112,8 @@ class Host:
         kind = msg.get("type")
         if kind in self._inline:
             self._reply(msg, self._inline[kind])
+        elif kind == "hello":
+            self._hello_pool.submit(self._reply, msg, self._hello)
         elif kind == "match":
             self._match_pool.submit(self._reply, msg, self._match)
         elif kind == "probe":
