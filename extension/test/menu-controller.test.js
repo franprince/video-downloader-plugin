@@ -1,0 +1,227 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createMenuController } from "../popup/menu-controller.js";
+
+function createFakeDoc() {
+  const doc = {
+    activeElement: null,
+    listeners: new Map(),
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(event);
+    },
+  };
+  return doc;
+}
+
+function createFakeEl(doc, { tag = "button", role = null, children = [] } = {}) {
+  const attrs = new Map();
+  if (role) attrs.set("role", role);
+  const listeners = new Map();
+  const el = {
+    tag,
+    id: "",
+    hidden: false,
+    children,
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, props = {}) {
+      const event = {
+        target: el,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...props,
+      };
+      for (const fn of listeners.get(type) || []) fn(event);
+      return event;
+    },
+    focus() {
+      doc.activeElement = el;
+    },
+    contains(target) {
+      return target === el || children.some((c) => c === target || c.contains?.(target));
+    },
+    querySelectorAll(selector) {
+      if (selector === '[role="menuitem"]') {
+        return children.filter((c) => c.getAttribute("role") === "menuitem");
+      }
+      return [];
+    },
+  };
+  return el;
+}
+
+function setupMenu(controller, doc, key, labels = ["1080p", "720p", "480p"]) {
+  const caret = createFakeEl(doc, { tag: "button" });
+  const items = labels.map(() => createFakeEl(doc, { tag: "button", role: "menuitem" }));
+  const menu = createFakeEl(doc, { tag: "div", role: "menu", children: items });
+  controller.attach(key, { caret, menu });
+  return { caret, menu, items };
+}
+
+test("attach sets ARIA semantics, unique menu id, and hidden closed state", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
+
+  assert.ok(menu.id.startsWith("quality-menu-"));
+  assert.equal(menu.getAttribute("role"), "menu");
+  assert.equal(menu.getAttribute("aria-label"), "Other qualities");
+  assert.equal(menu.hidden, true);
+
+  assert.equal(caret.getAttribute("aria-haspopup"), "menu");
+  assert.equal(caret.getAttribute("aria-controls"), menu.id);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+
+  for (const item of items) {
+    assert.equal(item.getAttribute("tabindex"), "-1");
+  }
+});
+
+test("caret Enter, Space, ArrowDown, and ArrowUp open menu with focus and roving tabindex", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
+
+  // Enter opens and focuses first item
+  let e = caret.dispatch("keydown", { key: "Enter" });
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(menu.hidden, false);
+  assert.equal(caret.getAttribute("aria-expanded"), "true");
+  assert.equal(doc.activeElement, items[0]);
+  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["0", "-1", "-1"]);
+
+  // Enter again toggles closed and restores focus to caret
+  e = caret.dispatch("keydown", { key: "Enter" });
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, caret);
+
+  // Space opens and focuses first item
+  e = caret.dispatch("keydown", { key: " " });
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(menu.hidden, false);
+  assert.equal(doc.activeElement, items[0]);
+
+  controller.close();
+
+  // ArrowUp opens and focuses last item
+  e = caret.dispatch("keydown", { key: "ArrowUp" });
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(menu.hidden, false);
+  assert.equal(doc.activeElement, items[2]);
+  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "-1", "0"]);
+
+  controller.close();
+
+  // ArrowDown opens and focuses first item
+  e = caret.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(doc.activeElement, items[0]);
+});
+
+test("menu supports ArrowDown, ArrowRight, ArrowUp, ArrowLeft, Home, End, Escape, and Tab", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
+
+  caret.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(doc.activeElement, items[0]);
+
+  // ArrowDown moves 0 -> 1
+  menu.dispatch("keydown", { key: "ArrowDown", target: items[0] });
+  assert.equal(doc.activeElement, items[1]);
+  assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
+
+  // ArrowRight moves 1 -> 2
+  menu.dispatch("keydown", { key: "ArrowRight", target: items[1] });
+  assert.equal(doc.activeElement, items[2]);
+
+  // ArrowDown wraps 2 -> 0
+  menu.dispatch("keydown", { key: "ArrowDown", target: items[2] });
+  assert.equal(doc.activeElement, items[0]);
+
+  // ArrowUp wraps 0 -> 2
+  menu.dispatch("keydown", { key: "ArrowUp", target: items[0] });
+  assert.equal(doc.activeElement, items[2]);
+
+  // ArrowLeft moves 2 -> 1
+  menu.dispatch("keydown", { key: "ArrowLeft", target: items[2] });
+  assert.equal(doc.activeElement, items[1]);
+
+  // Home moves to 0
+  menu.dispatch("keydown", { key: "Home", target: items[1] });
+  assert.equal(doc.activeElement, items[0]);
+
+  // End moves to 2
+  menu.dispatch("keydown", { key: "End", target: items[0] });
+  assert.equal(doc.activeElement, items[2]);
+
+  // Escape closes and returns focus to caret
+  const esc = menu.dispatch("keydown", { key: "Escape", target: items[2] });
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, caret);
+
+  // Tab closes without preventDefault and focuses caret so natural Tab continues
+  caret.dispatch("keydown", { key: "ArrowDown" });
+  const tab = menu.dispatch("keydown", { key: "Tab", target: items[0] });
+  assert.equal(tab.defaultPrevented, false);
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, caret);
+});
+
+test("opening another card menu closes the previous one, and outside click closes", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const first = setupMenu(controller, doc, "video-1");
+  const second = setupMenu(controller, doc, "video-2");
+
+  assert.notEqual(first.menu.id, second.menu.id);
+
+  first.caret.dispatch("click");
+  assert.equal(first.menu.hidden, false);
+  assert.equal(second.menu.hidden, true);
+
+  second.caret.dispatch("click");
+  assert.equal(first.menu.hidden, true);
+  assert.equal(first.caret.getAttribute("aria-expanded"), "false");
+  assert.equal(second.menu.hidden, false);
+  assert.equal(second.caret.getAttribute("aria-expanded"), "true");
+
+  // Click outside closes second menu
+  const outside = createFakeEl(doc, { tag: "div" });
+  doc.dispatch("click", { target: outside });
+  assert.equal(second.menu.hidden, true);
+  assert.equal(second.caret.getAttribute("aria-expanded"), "false");
+  assert.equal(controller.getOpenKey(), null);
+});
+
+test("unregister clears open menu state", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  setupMenu(controller, doc, "video-1");
+
+  controller.open("video-1");
+  assert.equal(controller.isOpen("video-1"), true);
+
+  controller.unregister("video-1");
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(controller.getOpenKey(), null);
+});
