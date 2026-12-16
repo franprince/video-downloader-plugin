@@ -1,7 +1,18 @@
 import unittest
 from pathlib import Path
 
-from bvd.commands import DONE_PRINT, PARTS_PRINT, PROGRESS_TEMPLATE, build_download_cmd, build_probe_cmd
+from bvd.commands import (
+    ALLOWED_PROTOCOLS_FILTER,
+    DONE_PRINT,
+    FFMPEG_PROTOCOL_WHITELIST,
+    PARTS_PRINT,
+    PROBE_PLAYLIST_PRINT,
+    PROBE_PRINT,
+    PROGRESS_TEMPLATE,
+    build_download_cmd,
+    build_probe_cmd,
+)
+from bvd.probe import _parse_probe_stdout, parse_probe
 from bvd.ytdlp_plugins import PLUGIN_DIR
 
 URL = "https://vimeo.com/76979871"
@@ -20,9 +31,14 @@ class ProbeCmdTest(unittest.TestCase):
     def test_probe_site_no_cookies(self):
         cmd = build_probe_cmd(site(), None)
         self.assertEqual(cmd[:4], ["yt-dlp", "--ignore-config", "--js-runtimes", "node"])
-        self.assertIn("-J", cmd)
-        self.assertIn("--flat-playlist", cmd)
-        self.assertIn("--no-playlist", cmd)
+        self.assertNotIn("-J", cmd)
+        for flag in ("--skip-download", "--quiet", "--flat-playlist", "--no-playlist"):
+            self.assertIn(flag, cmd)
+        # DRM and sign-in failures must stay errors (non-zero exit), not warnings.
+        self.assertNotIn("--ignore-no-formats-error", cmd)
+        self.assertTrue(adjacent(cmd, "--playlist-end", "1"))
+        self.assertTrue(adjacent(cmd, "--print", PROBE_PRINT))
+        self.assertTrue(adjacent(cmd, "--print", PROBE_PLAYLIST_PRINT))
         self.assertEqual(cmd[-2:], ["--", URL])
         self.assertNotIn("--cookies", cmd)
         self.assertNotIn("--force-generic-extractor", cmd)
@@ -53,6 +69,84 @@ class ProbeCmdTest(unittest.TestCase):
         download = build_download_cmd(site(), None, Path("/tmp/x"), False)
         for command in (probe, download):
             self.assertTrue(adjacent(command, "--plugin-dirs", str(PLUGIN_DIR)))
+
+    def test_probe_and_download_include_proxy_and_protocol_restrictions(self):
+        proxy = "http://bvd:secret@127.0.0.1:12345"
+        probe = build_probe_cmd(site(), None, proxy_url=proxy)
+        download = build_download_cmd(site(), None, Path("/tmp/x"), False, proxy_url=proxy)
+        for command in (probe, download):
+            self.assertTrue(adjacent(command, "--proxy", proxy))
+            self.assertTrue(adjacent(command, "--match-filters", ALLOWED_PROTOCOLS_FILTER))
+            self.assertTrue(adjacent(command, "--downloader-args", FFMPEG_PROTOCOL_WHITELIST))
+
+    def test_protocol_filter_is_valid_ytdlp_syntax_and_filters_protocols(self):
+        from yt_dlp.utils import match_filter_func
+
+        matcher = match_filter_func([ALLOWED_PROTOCOLS_FILTER])
+
+        def rejected(info):
+            return matcher({"id": "x", "title": "T", **info}, incomplete=False) is not None
+
+        for protocol in ("https", "http", "m3u8_native", "https+https", "m3u8_native+https",
+                         "http_dash_segments+http_dash_segments", "bvd_http_ranges+bvd_http_ranges"):
+            with self.subTest(protocol=protocol):
+                self.assertFalse(rejected({"protocol": protocol}))
+        # Entries without a protocol (flat playlist entries) are not filtered out.
+        self.assertFalse(rejected({}))
+        for protocol in ("rtmp", "file", "https+rtmp", "ftp", "mms", "rtsp", "xhttps", "https+"):
+            with self.subTest(protocol=protocol):
+                self.assertTrue(rejected({"protocol": protocol}))
+
+    def test_probe_print_templates_match_full_payload_parse_probe(self):
+        from yt_dlp import YoutubeDL
+
+        full_video = {
+            "id": "abc123",
+            "title": "Sample Video",
+            "thumbnail": "https://i.ytimg.com/vi/abc123/maxresdefault.jpg",
+            "duration": 3725,
+            "extractor_key": "Youtube",
+            "extractor": "youtube",
+            "is_live": False,
+            "live_status": "not_live",
+            "description": "Huge description " * 200,
+            "automatic_captions": {"en": [{"url": "https://example.com/cap.vtt", "ext": "vtt"}] * 50},
+            "subtitles": {"es": [{"url": "https://example.com/es.vtt", "ext": "vtt"}] * 10},
+            "thumbnails": [{"url": f"https://i.ytimg.com/{i}.jpg", "width": 1280} for i in range(40)],
+            "heatmap": [{"start_time": i, "end_time": i + 1, "value": 0.5} for i in range(100)],
+            "formats": [
+                {"format_id": "315", "height": 2160, "vcodec": "vp9", "protocol": "https",
+                 "url": "https://cdn/2160.webm", "tbr": 15000, "http_headers": {"User-Agent": "UA"}},
+                {"format_id": "299", "height": 1080, "vcodec": "avc1", "protocol": "m3u8_native",
+                 "url": "https://cdn/1080.m3u8", "has_drm": False, "filesize": 50_000_000},
+                {"format_id": "drm-1080", "height": 1080, "vcodec": "avc1", "protocol": "https",
+                 "url": "https://cdn/drm.mp4", "has_drm": True},
+                {"format_id": "140", "vcodec": "none", "acodec": "mp4a", "protocol": "https",
+                 "url": "https://cdn/audio.m4a"},
+            ],
+        }
+        full_playlist = {
+            "_type": "playlist",
+            "id": "PL123",
+            "title": "My Playlist",
+            "extractor_key": "YoutubeTab",
+            "extractor": "youtube:tab",
+            "entries": [{"id": "e1", "title": "Entry 1"}],
+        }
+
+        video_tmpl = PROBE_PRINT.split(":", 1)[1]
+        playlist_tmpl = PROBE_PLAYLIST_PRINT.split(":", 1)[1]
+        with YoutubeDL({"quiet": True}) as ydl:
+            video_line = ydl.evaluate_outtmpl(video_tmpl, full_video)
+            playlist_line = ydl.evaluate_outtmpl(playlist_tmpl, full_playlist)
+
+        projected_video = _parse_probe_stdout(video_line)
+        self.assertIsNotNone(projected_video)
+        self.assertEqual(parse_probe(projected_video, "site"), parse_probe(full_video, "site"))
+
+        projected_playlist = _parse_probe_stdout(f"{video_line}\n{playlist_line}\n")
+        self.assertIsNotNone(projected_playlist)
+        self.assertEqual(parse_probe(projected_playlist, "site"), parse_probe(full_playlist, "site"))
 
 
 class DownloadCmdTest(unittest.TestCase):

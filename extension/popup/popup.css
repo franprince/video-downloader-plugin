@@ -9,6 +9,7 @@
   --danger: #b82329;
   --danger-hover: #d0343a;
   --error-text: #ff8086;
+  --success-text: #4de082;
   --track: #3a3c42;
   --tag: #45474e;
   --radius: 10px;
@@ -151,9 +152,19 @@ h3.title { margin: 0; font-size: inherit; font-weight: inherit; }
   vertical-align: 1px;
 }
 .tag.live { background: var(--danger); color: #fff; }
+.tag.quality-tag {
+  background: #52555e;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; min-height: 28px; }
 .actions .reveal { margin-left: auto; flex-shrink: 0; }
+.status-saved {
+  color: var(--success-text);
+  font-size: 12px;
+  font-weight: 600;
+}
 .quality { margin-left: auto; color: var(--muted); font-weight: 600; }
 .muted { color: var(--muted); }
 .error {

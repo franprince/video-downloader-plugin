@@ -239,7 +239,7 @@ class BilibiliHelperIntegrationTest(unittest.TestCase):
         localized_url = "https://www.bilibili.com/en/video/BV1xx411c7mD/"
         captured = {}
 
-        def fake_ytdlp_json(cmd, timeout, cancel_event=None):
+        def fake_ytdlp_json(cmd, timeout, cancel_event=None, **kwargs):
             captured["cmd"] = cmd
             return {
                 "title": "Bilibili clip",
