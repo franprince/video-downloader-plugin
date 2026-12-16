@@ -516,6 +516,51 @@ test("restoreFocusAfterRender restores focus on rebuild, item-to-download transi
   assert.equal(doc.activeElement, empty);
 });
 
+test("restoreFocusAfterRender clamps start index when tail cards are removed", async () => {
+  const { doc, list, sent, emitState } = await mountPopup();
+
+  // 1. Dismissing the second card (index 1) with one card left focuses the remaining card.
+  const tabItem = makeItem("a");
+  const doneDl = makeDownload("dl-done", { itemKey: "done-item", state: "done", path: "/tmp/done.mp4", percent: 100 });
+  emitState({ downloads: [doneDl], items: [tabItem] });
+  const dismissBtn = getCards(list)[1].querySelector("button.dismiss");
+  assert.ok(dismissBtn);
+  dismissBtn.focus();
+  dismissBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "dismiss", downloadId: "dl-done" });
+
+  emitState({ downloads: [], items: [tabItem] });
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.primary"));
+  assert.notEqual(doc.activeElement, list);
+
+  // 2. Removing two tail cards from four while focused on the fourth card focuses the new last card.
+  emitState({ downloads: [], items: [makeItem("a"), makeItem("b"), makeItem("c"), makeItem("d")] });
+  const fourthBtn = getCards(list)[3].querySelector("button.primary");
+  fourthBtn.focus();
+  assert.equal(doc.activeElement, fourthBtn);
+
+  emitState({ downloads: [], items: [makeItem("a"), makeItem("b")] });
+  assert.equal(doc.activeElement, getCards(list)[1].querySelector("button.primary"));
+  assert.notEqual(doc.activeElement, list);
+
+  // 3. When the clamped last card has no focusable button, outward scan falls back to an earlier focusable card.
+  const liveItem = makeItem("b", { info: { duration: null, live: true, drm: false, heights: [] } });
+  emitState({
+    downloads: [],
+    items: [makeItem("a"), liveItem, makeItem("c")],
+  });
+  const thirdBtn = getCards(list)[2].querySelector("button.primary");
+  thirdBtn.focus();
+  assert.equal(doc.activeElement, thirdBtn);
+
+  emitState({
+    downloads: [],
+    items: [makeItem("a"), liveItem],
+  });
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.primary"));
+  assert.notEqual(doc.activeElement, list);
+});
+
 test("restoreFocusAfterRender follows retried download by itemKey instead of jumping to an unrelated card", async () => {
   const { doc, list, emitState } = await mountPopup();
 
@@ -785,6 +830,27 @@ test("renders labeled section regions with dedicated card lists, Clear finished 
   emitState({ downloads: [], items: [] });
   assert.equal(list.hidden, true);
   assert.equal(doc.activeElement, empty);
+});
+
+test("Clear finished focuses the remaining card when only one card is left", async () => {
+  const { doc, list, sent, emitState } = await mountPopup();
+  const tabItem = makeItem("tab-only");
+  const doneDl = makeDownload("dl-done-only", { itemKey: "done-item", state: "done", path: "/tmp/done.mp4", percent: 100 });
+
+  emitState({ downloads: [doneDl], items: [tabItem] });
+  const clearBtn = getSections(list)[1].querySelector(".section-action");
+  assert.ok(clearBtn);
+  assert.equal(clearBtn.textContent, "Clear finished");
+
+  clearBtn.focus();
+  clearBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "clearFinished" });
+
+  emitState({ downloads: [], items: [tabItem] });
+  const remainingBtn = getCards(list)[0].querySelector("button.primary");
+  assert.ok(remainingBtn);
+  assert.equal(doc.activeElement, remainingBtn);
+  assert.notEqual(doc.activeElement, list);
 });
 
 test("banner handles missing, deps, and connecting statuses exclusively without showing empty state", async () => {

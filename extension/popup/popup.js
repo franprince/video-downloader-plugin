@@ -906,13 +906,16 @@ function restoreFocusAfterRender(focusCtx, views) {
   }
 
   const cards = allCardElements();
-  for (let offset = 0; offset < cards.length; offset++) {
-    const candidates = offset === 0
-      ? [focusCtx.index]
-      : [focusCtx.index + offset, focusCtx.index - offset];
-    for (const idx of candidates) {
-      if (idx < 0 || idx >= cards.length) continue;
-      if (focusCard(cards[idx])) return;
+  if (cards.length > 0) {
+    const startIndex = Math.min(Math.max(focusCtx.index, 0), cards.length - 1);
+    for (let offset = 0; offset < cards.length; offset++) {
+      const candidates = offset === 0
+        ? [startIndex]
+        : [startIndex + offset, startIndex - offset];
+      for (const idx of candidates) {
+        if (idx < 0 || idx >= cards.length) continue;
+        if (focusCard(cards[idx])) return;
+      }
     }
   }
 
