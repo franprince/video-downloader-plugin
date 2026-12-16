@@ -55,21 +55,46 @@ export class ProbeScheduler {
     return promise;
   }
 
-  cancelTab(tabId) {
+  cancelTab(tabId, options) {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
-    const dropped = tab.queue.splice(0, tab.queue.length);
+    const source = options?.source ?? null;
+    if (source == null) {
+      const dropped = tab.queue.splice(0, tab.queue.length);
+      for (const queued of dropped) queued.resolve();
+      const requestIds = [];
+      for (const entry of tab.active.values()) {
+        entry.cancelled = true;
+        if (entry.requestId !== null) requestIds.push(entry.requestId);
+      }
+      tab.active.clear();
+      this._tabs.delete(tabId);
+      if (requestIds.length > 0) {
+        this._cancelRequests(requestIds);
+      }
+      return;
+    }
+
+    const keptQueue = [];
+    const dropped = [];
+    for (const queued of tab.queue) {
+      if (queued.item.source === source) dropped.push(queued);
+      else keptQueue.push(queued);
+    }
+    tab.queue = keptQueue;
     for (const queued of dropped) queued.resolve();
+
     const requestIds = [];
-    for (const entry of tab.active.values()) {
+    for (const [key, entry] of tab.active) {
+      if (entry.source !== source) continue;
       entry.cancelled = true;
       if (entry.requestId !== null) requestIds.push(entry.requestId);
+      tab.active.delete(key);
     }
-    tab.active.clear();
-    this._tabs.delete(tabId);
     if (requestIds.length > 0) {
       this._cancelRequests(requestIds);
     }
+    this._drain(tabId);
   }
 
   activeCount(tabId) {
@@ -81,7 +106,7 @@ export class ProbeScheduler {
   }
 
   _start(tabId, tab, item, priority) {
-    const entry = { requestId: null, cancelled: false, promise: null };
+    const entry = { source: item.source, requestId: null, cancelled: false, promise: null };
     tab.active.set(item.key, entry);
     const promise = (async () => {
       let result = null;

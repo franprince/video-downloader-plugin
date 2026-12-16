@@ -20,6 +20,8 @@ export function createProbeController({
   tabs, getTab, addThumbnail, collectCookies, helper, checkSite,
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
 }) {
+  const navGenerations = new Map(); // tabId -> number
+
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
     runProbe: async (tabId, item, { priority, isCancelled, onRequestId }) => {
@@ -67,8 +69,9 @@ export function createProbeController({
     return scheduler.enqueue(tabId, item, options);
   }
 
-  function cancelTab(tabId) {
-    scheduler.cancelTab(tabId);
+  function cancelTab(tabId, options) {
+    if (!options?.source) navGenerations.delete(tabId);
+    scheduler.cancelTab(tabId, options);
   }
 
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
@@ -89,9 +92,17 @@ export function createProbeController({
 
   async function onHistoryStateUpdated(d) {
     if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
-    if (d.frameId === 0) tabs.resetSite(d.tabId);
+    let navGen = null;
+    if (d.frameId === 0) {
+      navGen = (navGenerations.get(d.tabId) ?? 0) + 1;
+      navGenerations.set(d.tabId, navGen);
+      cancelTab(d.tabId, { source: "site" });
+      tabs.resetSite(d.tabId);
+    }
     await checkSite(d.tabId, d.frameId, d.url);
-    if (!tabs.hasSite(d.tabId)) await flushDeferredStreams(d.tabId);
+    if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
+      await flushDeferredStreams(d.tabId);
+    }
   }
 
   function reprobeAll() {
