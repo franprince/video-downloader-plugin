@@ -1,0 +1,348 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  DRM_MESSAGE,
+  EMPTY_MESSAGE,
+  LIVE_MESSAGE,
+  createLiveAnnouncer,
+  diffAnnouncements,
+  formatBannerMessage,
+} from "../lib/announcements.js";
+
+const OK_HELPER = { status: "ok", message: null, fix: null };
+
+function makeState({ helper = OK_HELPER, items = [], downloads = [] } = {}) {
+  return { type: "state", helper, items, downloads };
+}
+
+function makeItem(overrides = {}) {
+  return {
+    key: "https://example.com/video",
+    source: "site",
+    kind: "site",
+    url: "https://example.com/video",
+    extractor: "Youtube",
+    title: "Demo Video",
+    thumbnail: null,
+    status: "probing",
+    error: null,
+    drm: false,
+    info: null,
+    ...overrides,
+  };
+}
+
+function makeDownload(overrides = {}) {
+  return {
+    downloadId: "dl-1",
+    itemKey: "https://example.com/video",
+    title: "Demo Video",
+    thumbnail: null,
+    duration: 120,
+    state: "downloading",
+    percent: 0,
+    speed: 1024 * 1024,
+    path: null,
+    error: null,
+    request: { kind: "site", url: "https://example.com/video" },
+    ...overrides,
+  };
+}
+
+// --------------------------------------------------------------- helper errors
+
+test("announces helper missing error assertively on initial open", () => {
+  const state = makeState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (Native host not found).",
+      fix: "./install.sh",
+    },
+  });
+
+  const events = diffAnnouncements(null, state);
+  assert.deepEqual(events, [
+    {
+      politeness: "assertive",
+      text: "The helper isn't installed or didn't start (Native host not found). Run ./install.sh in the brave-video-downloader folder.",
+    },
+  ]);
+});
+
+test("announces helper deps error assertively on initial open", () => {
+  const state = makeState({
+    helper: {
+      status: "deps",
+      message: "Missing: yt-dlp, ffmpeg",
+      fix: "sudo dnf install yt-dlp ffmpeg",
+    },
+  });
+
+  const events = diffAnnouncements(null, state);
+  assert.deepEqual(events, [
+    {
+      politeness: "assertive",
+      text: "Missing: yt-dlp, ffmpeg. Install with: sudo dnf install yt-dlp ffmpeg",
+    },
+  ]);
+});
+
+test("deduplicates unchanged helper errors and re-announces on reconnect failure", () => {
+  const missing = makeState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (exited).",
+      fix: "./install.sh",
+    },
+  });
+  const connecting = makeState({
+    helper: { status: "connecting", message: null, fix: null },
+  });
+
+  // Same missing state on next render: silent
+  assert.deepEqual(diffAnnouncements(missing, missing), []);
+
+  // Reconnecting: silent
+  assert.deepEqual(diffAnnouncements(missing, connecting), []);
+
+  // Disconnects again after reconnect attempt: announces again
+  const retryEvents = diffAnnouncements(connecting, missing);
+  assert.equal(retryEvents.length, 1);
+  assert.equal(retryEvents[0].politeness, "assertive");
+  assert.match(retryEvents[0].text, /The helper isn't installed or didn't start/);
+});
+
+test("initial open with ok or connecting helper emits no announcements", () => {
+  assert.deepEqual(diffAnnouncements(null, makeState()), []);
+  assert.deepEqual(
+    diffAnnouncements(null, makeState({ helper: { status: "connecting", message: null, fix: null } })),
+    [],
+  );
+});
+
+test("formatBannerMessage matches missing and deps copy", () => {
+  assert.equal(
+    formatBannerMessage({ status: "missing", message: "Helper missing." }),
+    "Helper missing. Run this in the brave-video-downloader folder:",
+  );
+  assert.equal(
+    formatBannerMessage({ status: "deps", message: "Missing: ffmpeg" }),
+    "Missing: ffmpeg. Install with:",
+  );
+});
+
+// --------------------------------------------------------------- probe transitions
+
+test("announces probing -> ready politely with title and top quality", () => {
+  const prev = makeState({ items: [makeItem({ status: "probing" })] });
+  const next = makeState({
+    items: [makeItem({ status: "ready", info: { duration: 60, live: false, drm: false, heights: [1080, 720] } })],
+  });
+
+  assert.deepEqual(diffAnnouncements(prev, next), [
+    { politeness: "polite", text: "Demo Video: Ready to download (1080p)" },
+  ]);
+
+  // Repeated render with same ready item is deduplicated
+  assert.deepEqual(diffAnnouncements(next, next), []);
+});
+
+test("announces probing -> ready without heights cleanly", () => {
+  const prev = makeState({ items: [makeItem({ status: "probing" })] });
+  const next = makeState({
+    items: [makeItem({ status: "ready", info: { duration: 60, live: false, drm: false, heights: [] } })],
+  });
+
+  assert.deepEqual(diffAnnouncements(prev, next), [
+    { politeness: "polite", text: "Demo Video: Ready to download" },
+  ]);
+});
+
+test("announces probing -> DRM politely for both info.drm and failed drm", () => {
+  const prev = makeState({ items: [makeItem({ status: "probing" })] });
+
+  const readyDrm = makeState({
+    items: [makeItem({ status: "ready", info: { duration: 60, live: false, drm: true, heights: [] } })],
+  });
+  assert.deepEqual(diffAnnouncements(prev, readyDrm), [
+    { politeness: "polite", text: `Demo Video: ${DRM_MESSAGE}` },
+  ]);
+
+  const failedDrm = makeState({
+    items: [makeItem({ status: "failed", drm: true, error: "DRM error" })],
+  });
+  assert.deepEqual(diffAnnouncements(prev, failedDrm), [
+    { politeness: "polite", text: `Demo Video: ${DRM_MESSAGE}` },
+  ]);
+});
+
+test("announces probing -> live politely with item title", () => {
+  const prev = makeState({ items: [makeItem({ status: "probing" })] });
+  const next = makeState({
+    items: [makeItem({ status: "ready", info: { duration: null, live: true, drm: false, heights: [] } })],
+  });
+
+  assert.deepEqual(diffAnnouncements(prev, next), [
+    { politeness: "polite", text: `Demo Video: ${LIVE_MESSAGE}` },
+  ]);
+});
+
+test("announces probing -> failed assertively with item title and error", () => {
+  const prev = makeState({ items: [makeItem({ status: "probing" })] });
+  const next = makeState({
+    items: [makeItem({ status: "failed", drm: false, error: "HTTP 403 Forbidden" })],
+  });
+
+  assert.deepEqual(diffAnnouncements(prev, next), [
+    { politeness: "assertive", text: "Demo Video: HTTP 403 Forbidden" },
+  ]);
+
+  // Staying failed does not re-announce
+  assert.deepEqual(diffAnnouncements(next, next), []);
+});
+
+test("pre-existing items on initial open do not trigger probe announcements", () => {
+  const initial = makeState({
+    items: [
+      makeItem({ key: "a", status: "ready", info: { heights: [720] } }),
+      makeItem({ key: "b", status: "failed", error: "Network error" }),
+    ],
+  });
+  assert.deepEqual(diffAnnouncements(null, initial), []);
+});
+
+// --------------------------------------------------------------- download transitions
+
+test("suppresses progress and speed ticks during downloading", () => {
+  const tick1 = makeState({ downloads: [makeDownload({ state: "downloading", percent: 12.4, speed: 500_000 })] });
+  const tick2 = makeState({ downloads: [makeDownload({ state: "downloading", percent: 48.9, speed: 2_400_000 })] });
+  const tick3 = makeState({ downloads: [makeDownload({ state: "downloading", percent: 99.1, speed: 1_100_000 })] });
+
+  assert.deepEqual(diffAnnouncements(null, tick1), []);
+  assert.deepEqual(diffAnnouncements(tick1, tick2), []);
+  assert.deepEqual(diffAnnouncements(tick2, tick3), []);
+});
+
+test("announces downloading -> merging -> done politely and deduplicates repeats", () => {
+  const downloading = makeState({ downloads: [makeDownload({ state: "downloading", percent: 90 })] });
+  const merging = makeState({ downloads: [makeDownload({ state: "merging", percent: 100 })] });
+  const done = makeState({ downloads: [makeDownload({ state: "done", percent: 100, path: "/tmp/demo.mp4" })] });
+
+  assert.deepEqual(diffAnnouncements(downloading, merging), [
+    { politeness: "polite", text: "Demo Video: Merging…" },
+  ]);
+  assert.deepEqual(diffAnnouncements(merging, merging), []);
+
+  assert.deepEqual(diffAnnouncements(merging, done), [
+    { politeness: "polite", text: "Demo Video: Download complete" },
+  ]);
+  assert.deepEqual(diffAnnouncements(done, done), []);
+});
+
+test("announces download error assertively with title and error text", () => {
+  const downloading = makeState({ downloads: [makeDownload({ state: "downloading", percent: 45 })] });
+  const errored = makeState({ downloads: [makeDownload({ state: "error", error: "Disk full" })] });
+
+  assert.deepEqual(diffAnnouncements(downloading, errored), [
+    { politeness: "assertive", text: "Demo Video: Download failed — Disk full" },
+  ]);
+
+  // Staying in same error state is deduplicated
+  assert.deepEqual(diffAnnouncements(errored, errored), []);
+});
+
+test("pre-existing finished or failed downloads on initial open do not announce", () => {
+  const initial = makeState({
+    downloads: [
+      makeDownload({ downloadId: "d1", state: "done", path: "/tmp/a.mp4" }),
+      makeDownload({ downloadId: "d2", state: "error", error: "Timeout" }),
+    ],
+  });
+  assert.deepEqual(diffAnnouncements(null, initial), []);
+});
+
+// --------------------------------------------------------------- empty-state transition
+
+test("announces Waiting for media… politely when transitioning from non-empty to empty", () => {
+  const nonEmpty = makeState({
+    downloads: [makeDownload({ state: "done", path: "/tmp/demo.mp4" })],
+  });
+  const empty = makeState({ items: [], downloads: [] });
+
+  assert.deepEqual(diffAnnouncements(nonEmpty, empty), [
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
+
+  // Staying empty does not re-announce
+  assert.deepEqual(diffAnnouncements(empty, empty), []);
+});
+
+test("initial open in empty state does not announce Waiting for media…", () => {
+  assert.deepEqual(diffAnnouncements(null, makeState()), []);
+});
+
+// --------------------------------------------------------------- createLiveAnnouncer
+
+test("createLiveAnnouncer routes polite and assertive events and joins same-channel batches", () => {
+  const politeEl = { textContent: "" };
+  const assertiveEl = { textContent: "" };
+  const announcer = createLiveAnnouncer({ politeEl, assertiveEl, schedule: (fn) => fn() });
+
+  announcer.announce([
+    { politeness: "polite", text: "Video A: Ready to download (1080p)" },
+    { politeness: "polite", text: "Video B: Download complete" },
+    { politeness: "assertive", text: "Video C: Network error" },
+  ]);
+
+  assert.equal(politeEl.textContent, "Video A: Ready to download (1080p) Video B: Download complete");
+  assert.equal(assertiveEl.textContent, "Video C: Network error");
+});
+
+test("createLiveAnnouncer clears and re-assigns identical consecutive messages across scheduler", () => {
+  const politeEl = { textContent: "" };
+  const assertiveEl = { textContent: "" };
+  const queue = [];
+  const announcer = createLiveAnnouncer({
+    politeEl,
+    assertiveEl,
+    schedule: (fn) => queue.push(fn),
+  });
+
+  // First error sets text immediately
+  announcer.announce([{ politeness: "assertive", text: "Demo Video: Download failed — Disk full" }]);
+  assert.equal(assertiveEl.textContent, "Demo Video: Download failed — Disk full");
+  assert.equal(queue.length, 0);
+
+  // Identical repeated error clears immediately and schedules re-assignment
+  announcer.announce([{ politeness: "assertive", text: "Demo Video: Download failed — Disk full" }]);
+  assert.equal(assertiveEl.textContent, "");
+  assert.equal(queue.length, 1);
+
+  // Running scheduled callback restores the text so AT re-announces
+  queue.shift()();
+  assert.equal(assertiveEl.textContent, "Demo Video: Download failed — Disk full");
+});
+
+test("createLiveAnnouncer cancels stale scheduled re-assignment when newer message arrives", () => {
+  const politeEl = { textContent: "" };
+  const assertiveEl = { textContent: "" };
+  const queue = [];
+  const announcer = createLiveAnnouncer({
+    politeEl,
+    assertiveEl,
+    schedule: (fn) => queue.push(fn),
+  });
+
+  announcer.announce([{ politeness: "assertive", text: "Error A" }]);
+  announcer.announce([{ politeness: "assertive", text: "Error A" }]);
+  assert.equal(assertiveEl.textContent, "");
+  assert.equal(queue.length, 1);
+
+  // Newer message arrives before scheduled callback fires
+  announcer.announce([{ politeness: "assertive", text: "Error B" }]);
+  assert.equal(assertiveEl.textContent, "Error B");
+
+  // Stale callback must not overwrite Error B
+  queue.shift()();
+  assert.equal(assertiveEl.textContent, "Error B");
+});

@@ -1,19 +1,28 @@
 // Popup: renders the service worker's state and sends user actions back to it.
 
+import {
+  DRM_MESSAGE,
+  LIVE_MESSAGE,
+  createLiveAnnouncer,
+  diffAnnouncements,
+  formatBannerMessage,
+} from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
 import { buildRows } from "../lib/rows.js";
 import { createMenuController } from "./menu-controller.js";
 
-const DRM_MESSAGE = "DRM-protected — can't be downloaded";
-const LIVE_MESSAGE = "Live now — download once the archive is up";
-
 const list = document.getElementById("list");
 const empty = document.getElementById("empty");
 const banner = document.getElementById("banner");
+const liveAnnouncer = createLiveAnnouncer({
+  politeEl: document.getElementById("live-polite"),
+  assertiveEl: document.getElementById("live-assertive"),
+});
 list.setAttribute("tabindex", "-1");
 
 let port;
 let tabId;
+let prevState = null;
 const menuController = createMenuController({ doc: document });
 const rendered = new Map(); // row key -> {signature, element, refs, lastPercent, lastSpeed}
 
@@ -328,8 +337,7 @@ function renderBanner(helper) {
   const show = helper.status === "missing" || helper.status === "deps";
   banner.hidden = !show;
   if (!show) return;
-  banner.querySelector(".banner-message").textContent =
-    helper.status === "missing" ? `${helper.message} Run this in the brave-video-downloader folder:` : `${helper.message}. Install with:`;
+  banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
   banner.querySelector("code").textContent = helper.fix;
 }
 
@@ -365,6 +373,9 @@ function render(state) {
   list.hidden = views.length === 0;
   empty.hidden = views.length > 0;
   restoreFocusAfterRender(focusCtx, views);
+  const announcements = diffAnnouncements(prevState, state);
+  prevState = state;
+  liveAnnouncer.announce(announcements);
 }
 
 document.getElementById("reconnect").addEventListener("click", () => send({ type: "reconnect" }));
