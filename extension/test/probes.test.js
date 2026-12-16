@@ -176,6 +176,108 @@ test("manual priority reprobe bypasses per-tab concurrency cap", () => {
   assert.equal(scheduler.queuedCount(1), 0);
 });
 
+function siteItem(url) {
+  return { key: url, url, source: "site", kind: "site", pageUrl: url };
+}
+
+test("cancelTab with source filter cancels only matching active and queued probes and drains remaining queue", async () => {
+  const started = [];
+  const pending = new Map();
+  const cancelled = [];
+  const results = [];
+  let nextId = 100;
+
+  const scheduler = new ProbeScheduler({
+    maxConcurrentPerTab: 2,
+    runProbe: (_tabId, it, { onRequestId }) => {
+      const id = nextId++;
+      onRequestId(id);
+      started.push({ id, url: it.url, source: it.source });
+      const d = deferred();
+      pending.set(it.url, d);
+      return d.promise;
+    },
+    cancelRequests: (ids) => cancelled.push(...ids),
+    onResult: (tabId, key, result) => results.push({ tabId, key, result }),
+  });
+
+  const site1Promise = scheduler.enqueue(7, siteItem("https://yt/1"));
+  const stream1Promise = scheduler.enqueue(7, item("https://cdn/1.m3u8"));
+  const site2Promise = scheduler.enqueue(7, siteItem("https://yt/2")); // queued site
+  const stream2Promise = scheduler.enqueue(7, item("https://cdn/2.m3u8")); // queued stream
+
+  assert.equal(scheduler.activeCount(7), 2);
+  assert.equal(scheduler.queuedCount(7), 2);
+
+  scheduler.cancelTab(7, { source: "site" });
+
+  // Only site1's active request ID is cancelled; stream1 stays active; site2 is dropped; stream2 drains into freed slot.
+  assert.deepEqual(cancelled, [100]);
+  assert.equal(scheduler.activeCount(7), 2);
+  assert.equal(scheduler.activeCount(), 2);
+  assert.equal(scheduler.queuedCount(7), 0);
+  assert.equal(scheduler.queuedCount(), 0);
+  assert.deepEqual(started.map((s) => s.url), [
+    "https://yt/1",
+    "https://cdn/1.m3u8",
+    "https://cdn/2.m3u8",
+  ]);
+  assert.equal(pending.has("https://yt/2"), false);
+
+  // Queued site2 promise resolves immediately without hanging.
+  await site2Promise;
+
+  // Late reply from cancelled site1 is ignored.
+  pending.get("https://yt/1").resolve({ info: { title: "stale site" } });
+  await site1Promise;
+  assert.equal(results.length, 0);
+
+  // Active stream1 and drained stream2 complete normally.
+  pending.get("https://cdn/1.m3u8").resolve({ info: { title: "stream 1" } });
+  pending.get("https://cdn/2.m3u8").resolve({ info: { title: "stream 2" } });
+  await Promise.all([stream1Promise, stream2Promise]);
+
+  assert.deepEqual(results.map((r) => r.key), ["https://cdn/1.m3u8", "https://cdn/2.m3u8"]);
+  assert.equal(scheduler.activeCount(7), 0);
+  assert.equal(scheduler.activeCount(), 0);
+  assert.equal(scheduler.queuedCount(7), 0);
+});
+
+test("cancelTab with source filter cleans up tab state when no non-matching probes remain", async () => {
+  const pending = new Map();
+  const cancelled = [];
+  let nextId = 1;
+
+  const scheduler = new ProbeScheduler({
+    maxConcurrentPerTab: 2,
+    runProbe: (_tabId, it, { onRequestId }) => {
+      onRequestId(nextId++);
+      const d = deferred();
+      pending.set(it.url, d);
+      return d.promise;
+    },
+    cancelRequests: (ids) => cancelled.push(...ids),
+    onResult: () => {},
+  });
+
+  const p1 = scheduler.enqueue(9, siteItem("https://yt/a"));
+  const p2 = scheduler.enqueue(9, siteItem("https://yt/b"));
+  const p3 = scheduler.enqueue(9, siteItem("https://yt/c"));
+
+  scheduler.cancelTab(9, { source: "site" });
+
+  assert.deepEqual(cancelled, [1, 2]);
+  assert.equal(scheduler.activeCount(9), 0);
+  assert.equal(scheduler.activeCount(), 0);
+  assert.equal(scheduler.queuedCount(9), 0);
+  assert.equal(scheduler.queuedCount(), 0);
+
+  pending.get("https://yt/a").reject(new Error("Probe cancelled"));
+  pending.get("https://yt/b").reject(new Error("Probe cancelled"));
+  await Promise.all([p1, p2, p3]);
+  assert.equal(pending.has("https://yt/c"), false);
+});
+
 test("enforces global concurrency cap of 4 across tabs and drains all queued probes", async () => {
   assert.equal(MAX_CONCURRENT_PROBES_GLOBAL, 4);
   let inFlight = 0;
