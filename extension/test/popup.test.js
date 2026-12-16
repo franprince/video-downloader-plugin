@@ -2163,17 +2163,18 @@ test("syncAllErrorOverflows completes all layout reads before any DOM writes and
   // Verify final DOM state across all 4 cards.
   const [cardA, cardB, cardC, cardD] = getCards(list);
   assert.equal(cardA.querySelector("button.error-toggle").hidden, false);
-  assert.equal(cardA.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardA.querySelector(".actions").hasClass("has-error-details"), false);
   assert.equal(cardB.querySelector("button.error-toggle").hidden, true);
   assert.equal(cardB.querySelector(".actions").hasClass("has-error-details"), false);
   assert.equal(cardC.querySelector("button.error-toggle").hidden, false);
-  assert.equal(cardC.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardC.querySelector(".actions").hasClass("has-error-details"), false);
   assert.equal(cardD.querySelector("button.error-toggle").hidden, false);
   assert.equal(cardD.querySelector("button.error-toggle").getAttribute("aria-expanded"), "true");
   assert.equal(cardD.querySelector(".error").hasClass("expanded"), true);
+  assert.equal(cardD.querySelector(".actions").hasClass("has-error-details"), false);
 
   // Verify guarded writes: non-overflowing card B and unchanged expanded card D had zero sync writes,
-  // while overflowing cards A and C only wrote hidden and actions className.
+  // while overflowing cards A and C only wrote hidden (no actions className write).
   const writesForCard = (cardEl) => {
     const nodes = new Set([
       cardEl.querySelector(".error"),
@@ -2182,9 +2183,9 @@ test("syncAllErrorOverflows completes all layout reads before any DOM writes and
     ]);
     return syncEvents.filter((e) => e.type === "write" && nodes.has(e.node)).map((e) => e.prop);
   };
-  assert.deepEqual(writesForCard(cardA), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardA), ["hidden"]);
   assert.deepEqual(writesForCard(cardB), []);
-  assert.deepEqual(writesForCard(cardC), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardC), ["hidden"]);
   assert.deepEqual(writesForCard(cardD), []);
 });
 
@@ -2245,7 +2246,7 @@ test("syncAllErrorOverflows batches deferred requestAnimationFrame pass for pre-
     // Remaining cards reflect measured overflow state, and dl4 staying at 0 does not schedule another rAF loop.
     const [card1, card2, card4] = getCards(list);
     assert.equal(card1.querySelector("button.error-toggle").hidden, false);
-    assert.equal(card1.querySelector(".actions").hasClass("has-error-details"), true);
+    assert.equal(card1.querySelector(".actions").hasClass("has-error-details"), false);
     assert.equal(card2.querySelector("button.error-toggle").hidden, true);
     assert.equal(card2.querySelector(".actions").hasClass("has-error-details"), false);
     assert.equal(card4.querySelector("button.error-toggle").hidden, true);

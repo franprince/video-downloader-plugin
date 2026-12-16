@@ -220,7 +220,7 @@ function handleThumbnailResponse({ url, dataUrl }) {
   }
 }
 
-function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, actionsClass = "actions", onDismiss }) {
+function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
@@ -234,7 +234,7 @@ function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag 
         qualityTag ? el("span", { className: "tag quality-tag" }, qualityTag) : null,
         el("span", { id: titleId }, title)),
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null,
-      el("div", { className: actionsClass }, actions)),
+      el("div", { className: "actions" }, actions)),
     onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
   return { element, thumbBox, thumbUrl: safeThumb };
 }
@@ -242,7 +242,7 @@ function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag 
 const errorText = (message, attrs = {}) => el("span", { className: "error", title: message, ...attrs }, message);
 
 function applyErrorExpandedState(refs, expanded) {
-  const { errorEl, toggleBtn, actionsEl } = refs;
+  const { errorEl, toggleBtn } = refs;
   if (!errorEl || !toggleBtn) return;
   const nextErrorClass = expanded ? "error expanded" : "error";
   if (errorEl.className !== nextErrorClass) errorEl.className = nextErrorClass;
@@ -251,11 +251,6 @@ function applyErrorExpandedState(refs, expanded) {
   const nextAriaExpanded = String(expanded);
   if (toggleBtn.getAttribute("aria-expanded") !== nextAriaExpanded) {
     toggleBtn.setAttribute("aria-expanded", nextAriaExpanded);
-  }
-  if (actionsEl) {
-    const showDetails = expanded || !toggleBtn.hidden;
-    const nextActionsClass = showDetails ? "actions has-error-details" : "actions";
-    if (actionsEl.className !== nextActionsClass) actionsEl.className = nextActionsClass;
   }
 }
 
@@ -336,7 +331,6 @@ function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperRea
   );
   return {
     actions: [errorEl, el("div", { className: "error-actions" }, toggleBtn, retryBtn)],
-    actionsClass: expanded ? "actions has-error-details" : "actions",
     refs: { errorEl, toggleBtn, errorMessage: message },
   };
 }
@@ -664,16 +658,14 @@ function snapshotItem(item, helperReady, helperDisabledTitle) {
 function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   const idPrefix = rowIdPrefix(key);
   const titleId = `${idPrefix}-title`;
-  const { actions, actionsClass, refs } = buildActions({ idPrefix, titleId });
+  const { actions, refs } = buildActions({ idPrefix, titleId });
   const { element, thumbBox, thumbUrl } = card({
     ...cardProps,
     titleId,
     dismissId: `${idPrefix}-dismiss`,
     actions,
-    actionsClass,
   });
   refs.thumbBox = thumbBox;
-  if (refs.errorEl) refs.actionsEl = element.querySelector(".actions");
   return {
     snapshot,
     element,
