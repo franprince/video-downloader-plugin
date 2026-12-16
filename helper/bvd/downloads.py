@@ -15,6 +15,7 @@ from pathlib import Path
 from .commands import build_download_cmd
 from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
+from .netguard import validate_public_url
 from .probe import is_drm_error, short_error
 from .progress import ProgressTracker
 
@@ -98,6 +99,11 @@ class DownloadManager:
 
     def _attempt(self, download: _Download, cookie_path: Path | None, subs: bool) -> tuple[bool, str]:
         """Run yt-dlp once. Returns (True, path of the finished file) or (False, error message)."""
+        try:
+            validate_public_url(download.req["url"])
+        except ValueError as e:
+            log.warning("refusing to download %s: %s", download.req.get("url"), e)
+            return False, str(e)
         cmd = build_download_cmd(download.req, cookie_path, download.temp, subs, self._ytdlp_cmd)
         tracker = ProgressTracker()
         other_lines: deque[str] = deque(maxlen=50)

@@ -65,9 +65,10 @@ export class HelperClient {
     return hello;
   }
 
-  request(type, fields) {
+  request(type, fields, { onId } = {}) {
     if (!this._port) return Promise.reject(new Error("Helper stopped: not connected"));
     const id = this._nextId++;
+    if (onId) onId(id);
     return new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject });
       this._port.postMessage({ id, type, ...fields });
