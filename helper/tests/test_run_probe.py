@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from bvd.hls import fetch_text as real_fetch_text
+from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
@@ -27,6 +28,8 @@ def req(**kw):
 
 class RunProbeTest(unittest.TestCase):
     def setUp(self):
+        clear_dns_cache()
+        self.addCleanup(clear_dns_cache)
         self._tmp = tempfile.TemporaryDirectory()
         self.work = Path(self._tmp.name) / "work"
         self.work.mkdir()
