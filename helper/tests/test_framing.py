@@ -2,7 +2,16 @@ import io
 import struct
 import unittest
 
-from bvd.framing import MAX_INCOMING, MAX_OUTGOING, FramingError, MessageTooLarge, read_message, write_message
+from bvd.framing import (
+    MAX_INCOMING,
+    MAX_OUTGOING,
+    FramingError,
+    MessageTooLarge,
+    encode_message,
+    read_message,
+    write_encoded_message,
+    write_message,
+)
 
 
 class _ChunkedReader:
@@ -75,6 +84,44 @@ class FramingTest(unittest.TestCase):
         buf = io.BytesIO()
         with self.assertRaises(MessageTooLarge):
             write_message(buf, {"x": "a" * MAX_OUTGOING})
+        self.assertEqual(buf.getvalue(), b"")
+
+    def test_encode_message_compact_utf8_and_limit(self):
+        body = encode_message({"id": 1, "t": "会員限定"})
+        self.assertEqual(body, '{"id":1,"t":"会員限定"}'.encode("utf-8"))
+
+        prefix = b'{"x":"'
+        suffix = b'"}'
+        pad = "a" * (MAX_OUTGOING - len(prefix) - len(suffix))
+        max_body = encode_message({"x": pad})
+        self.assertEqual(len(max_body), MAX_OUTGOING)
+
+        with self.assertRaises(MessageTooLarge):
+            encode_message({"x": pad + "a"})
+
+    def test_write_encoded_message_writes_header_and_body_separately_and_flushes(self):
+        writes: list[bytes] = []
+        flushes = 0
+
+        class _RecordingStream:
+            def write(self, data: bytes) -> int:
+                writes.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                nonlocal flushes
+                flushes += 1
+
+        body = encode_message({"id": 7, "ok": True, "t": "会員限定"})
+        write_encoded_message(_RecordingStream(), body)
+        self.assertEqual(writes, [struct.pack("=I", len(body)), body])
+        self.assertEqual(flushes, 1)
+        self.assertEqual(read_message(io.BytesIO(b"".join(writes))), {"id": 7, "ok": True, "t": "会員限定"})
+
+    def test_write_encoded_message_rejects_oversized_body(self):
+        buf = io.BytesIO()
+        with self.assertRaises(MessageTooLarge):
+            write_encoded_message(buf, b"x" * (MAX_OUTGOING + 1))
         self.assertEqual(buf.getvalue(), b"")
 
 
