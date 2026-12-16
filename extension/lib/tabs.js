@@ -1,15 +1,29 @@
 // Per-tab list of detected videos (Item shape: see the plan's Shared contracts).
 
+const MULTIPLE = Symbol("multiple");
+
 // Which items the popup and badge show: site matches (path A) win over sniffed
 // streams (path B), and a master playlist hides the media playlists it lists.
 export function visibleItems(items) {
-  const hasSite = items.some((i) => i.source === "site");
-  const isChildOfAnother = (item) =>
-    items.some((other) => other !== item && other.info?.childUrls?.includes(item.url));
-  return [
-    ...items.filter((i) => i.source === "site"),
-    ...items.filter((i) => i.source === "stream" && !hasSite && !isChildOfAnother(i)),
-  ];
+  const sites = items.filter((i) => i.source === "site");
+  if (sites.length > 0) return sites;
+
+  const childOwner = new Map();
+  for (const other of items) {
+    const urls = other.info?.childUrls;
+    if (!urls) continue;
+    for (const url of urls) {
+      const owner = childOwner.get(url);
+      if (owner === undefined) childOwner.set(url, other);
+      else if (owner !== other) childOwner.set(url, MULTIPLE);
+    }
+  }
+
+  return items.filter((item) => {
+    if (item.source !== "stream") return false;
+    const owner = childOwner.get(item.url);
+    return owner === undefined || owner === item;
+  });
 }
 
 function baseItem(fields) {
