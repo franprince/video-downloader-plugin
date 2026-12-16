@@ -43,6 +43,14 @@ class _ThumbnailRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+def _user_agent() -> str:
+    try:
+        from yt_dlp.utils.networking import std_headers
+        return std_headers["User-Agent"]
+    except (ImportError, KeyError):
+        return "Mozilla/5.0"
+
+
 def _build_thumbnail_opener() -> urllib.request.OpenerDirector:
     opener = urllib.request.OpenerDirector()
     for handler in (
@@ -53,6 +61,8 @@ def _build_thumbnail_opener() -> urllib.request.OpenerDirector:
         urllib.request.HTTPErrorProcessor(),
     ):
         opener.add_handler(handler)
+    # Image CDNs (e.g. Wikimedia) refuse the default "Python-urllib" agent; use yt-dlp's browser UA.
+    opener.addheaders = [("User-Agent", _user_agent())]
     return opener
 
 

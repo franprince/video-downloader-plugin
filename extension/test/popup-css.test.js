@@ -176,3 +176,104 @@ test(".reveal-error spans full row width above Show in folder", () => {
   const block = extractBlock(css, /(?:^|\n)\s*\.reveal-error\s*\{/);
   assert.match(block, /\bflex\s*:\s*1\s+1\s+100%\s*(?:;|$)/i);
 });
+
+test("shared primitives declare transparent 1px borders for forced-colors mode", () => {
+  for (const selector of [
+    /(?:^|\n)\s*button\s*\{/,
+    /(?:^|\n)\s*\.tag\s*\{/,
+    /(?:^|\n)\s*\.card\s*\{/,
+    /(?:^|\n)\s*\.duration\s*\{/,
+  ]) {
+    const block = extractBlock(css, selector);
+    assert.match(block, /\bborder\s*:\s*1px\s+solid\s+transparent\b/i);
+  }
+});
+
+test("forced-colors media query restores progress fill, pct backplate, and button state contrast", () => {
+  const mediaBlock = extractBlock(css, /@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{/);
+
+  const fillBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.fill\s*\{/);
+  assert.match(fillBlock, /\bforced-color-adjust\s*:\s*none\b/i);
+  assert.match(fillBlock, /\bbackground-color\s*:\s*Highlight\b/i);
+
+  const pctBlock = extractBlock(mediaBlock, /(?:^|\n)\s*\.pct\s*\{/);
+  assert.match(pctBlock, /\bwidth\s*:\s*fit-content\b/i);
+  assert.match(pctBlock, /\bmargin\s*:\s*0\s+auto\b/i);
+  assert.match(pctBlock, /\bpadding\s*:\s*0\s+4px\b/i);
+  assert.match(pctBlock, /\bbackground-color\s*:\s*Canvas\b/i);
+  assert.match(pctBlock, /\bcolor\s*:\s*CanvasText\b/i);
+
+  const disabledBlock = extractBlock(
+    mediaBlock,
+    /(?:^|\n)\s*button:disabled,\s*\n\s*button\[aria-disabled="true"\]\s*\{/,
+  );
+  assert.match(disabledBlock, /\bopacity\s*:\s*1\b/i);
+  assert.match(disabledBlock, /\bcolor\s*:\s*GrayText\b/i);
+  assert.match(disabledBlock, /\bborder-color\s*:\s*GrayText\b/i);
+
+  const activeHoverBlock = extractBlock(
+    mediaBlock,
+    /(?:^|\n)\s*button:not\(:disabled\):not\(\[aria-disabled="true"\]\):hover,\s*\n\s*\.split\s+\.caret\[aria-expanded="true"\]\s*\{/,
+  );
+  assert.match(activeHoverBlock, /\bbackground-color\s*:\s*Highlight\b/i);
+  assert.match(activeHoverBlock, /\bcolor\s*:\s*HighlightText\b/i);
+  assert.match(activeHoverBlock, /\bborder-color\s*:\s*Highlight\b/i);
+
+  for (const forbidden of [
+    /(?:^|\n)\s*body\s*\{/,
+    /(?:^|\n)\s*\.card\s*\{/,
+    /(?:^|\n)\s*button\s*\{/,
+  ]) {
+    const block = extractBlock(css, forbidden);
+    assert.doesNotMatch(block, /\bforced-color-adjust\s*:\s*none\b/i);
+  }
+});
+
+test("forced-colors combined with prefers-reduced-motion styles indeterminate progress with system stripes", () => {
+  const mediaBlock = extractBlock(
+    css,
+    /@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s+and\s+\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/,
+  );
+  const indeterminateBlock = extractBlock(mediaBlock, /\.bar\.indeterminate\s+\.fill\s*\{/);
+  assert.match(indeterminateBlock, /\bforced-color-adjust\s*:\s*none\b/i);
+  assert.match(indeterminateBlock, /\bbackground-image\s*:\s*repeating-linear-gradient\(/i);
+  assert.match(indeterminateBlock, /\bHighlight\b/);
+  assert.match(indeterminateBlock, /\bCanvas\b/);
+});
+
+test("typography rules use rem units instead of hardcoded px font sizes", () => {
+  const uncommented = css.replace(/\/\*[\s\S]*?\*\//g, "");
+
+  const fontSizeDecls = uncommented.match(/\bfont-size\s*:\s*[^;{}]+/gi) ?? [];
+  assert.ok(fontSizeDecls.length > 0, "Expected font-size declarations in popup.css");
+  for (const decl of fontSizeDecls) {
+    assert.doesNotMatch(decl, /\b\d+(?:\.\d+)?px\b/i, `Unexpected px unit in ${decl}`);
+  }
+
+  const fontShorthandDecls = uncommented.match(/(?:^|[;{\s])font\s*:\s*[^;{}]+/gi) ?? [];
+  assert.ok(fontShorthandDecls.length > 0, "Expected font shorthand declarations in popup.css");
+  for (const decl of fontShorthandDecls) {
+    assert.doesNotMatch(decl, /\b\d+(?:\.\d+)?px\b/i, `Unexpected px unit in ${decl}`);
+  }
+
+  const bodyBlock = extractBlock(css, /(?:^|\n)\s*body\s*\{/);
+  assert.match(bodyBlock, /\bfont\s*:\s*0\.8125rem\//i);
+
+  const dismissBlock = extractBlock(css, /(?:^|\n)\s*\.dismiss\s*\{/);
+  assert.match(dismissBlock, /\bfont-size\s*:\s*1rem\b/i);
+});
+
+test(".bar uses flexible min-height and .pct uses unitless line-height", () => {
+  const barBlock = extractBlock(css, /(?:^|\n)\s*\.bar\s*\{/);
+  assert.doesNotMatch(barBlock, /(?:^|[;\s])height\s*:/i);
+  assert.match(barBlock, /\bmin-height\s*:\s*\d+(?:\.\d+)?rem\b/i);
+
+  const pctBlock = extractBlock(css, /(?:^|\n)\s*\.pct\s*\{/);
+  assert.doesNotMatch(pctBlock, /\bline-height\s*:\s*\d+(?:\.\d+)?px\b/i);
+  assert.match(pctBlock, /\bline-height\s*:\s*\d+(?:\.\d+)?\s*(?:;|$)/i);
+});
+
+test("button allows text wrapping at enlarged font sizes", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*button\s*\{/);
+  assert.doesNotMatch(block, /\bwhite-space\s*:\s*nowrap\b/i);
+});

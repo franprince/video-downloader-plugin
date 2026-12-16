@@ -353,3 +353,12 @@ class FetchThumbnailTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThumbnailUserAgentTest(unittest.TestCase):
+    def test_opener_sends_a_browser_user_agent(self):
+        from bvd import thumbnail
+        agents = [value for name, value in thumbnail._THUMBNAIL_OPENER.addheaders if name.lower() == "user-agent"]
+        self.assertEqual(len(agents), 1)
+        self.assertTrue(agents[0].startswith("Mozilla/"))
+        self.assertNotIn("Python-urllib", agents[0])
