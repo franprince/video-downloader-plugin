@@ -138,3 +138,17 @@ test(".section-action meets 24px minimum target height", () => {
   const block = extractBlock(css, /(?:^|\n)\s*\.section-action\s*\{/);
   assert.ok(parsePx(block, "min-height") >= 24);
 });
+
+test(".split .caret transitions transform and styles expanded state with active background and rotation", () => {
+  const caretBlock = extractBlock(css, /\.split\s+\.caret\s*\{/);
+  assert.match(caretBlock, /\btransition\s*:[^;]*\btransform\b/i);
+
+  const expandedBlock = extractBlock(css, /\.split\s+\.caret\[aria-expanded="true"\]\s*\{/);
+  assert.match(expandedBlock, /\bbackground\s*:\s*var\(--accent-hover\)/i);
+  assert.match(expandedBlock, /\btransform\s*:\s*rotate\(180deg\)/i);
+
+  const mediaBlock = extractBlock(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/);
+  const reducedCaretBlock = extractBlock(mediaBlock, /\.split\s+\.caret\s*\{/);
+  assert.match(reducedCaretBlock, /\btransition\s*:\s*none\b/i);
+});
+
