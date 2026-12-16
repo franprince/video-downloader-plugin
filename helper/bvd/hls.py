@@ -7,7 +7,7 @@ import urllib.request
 from pathlib import Path
 
 from .http_fetch import FetchCancelled, build_pinned_opener
-from .netguard import validate_public_url
+from .netguard import abort_socket, validate_public_url
 
 _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
@@ -16,17 +16,6 @@ _CANCEL_POLL_SECONDS = 0.05
 _KEY = re.compile(r"^#EXT-X-(?:SESSION-)?KEY:(.*)$", re.MULTILINE)
 _METHOD = re.compile(r"METHOD=([A-Z0-9-]+)")
 _KEYFORMAT = re.compile(r'KEYFORMAT="([^"]*)"')
-
-
-def _abort_socket(sock: socket.socket) -> None:
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
 
 
 class _FetchCancelState:
@@ -54,7 +43,7 @@ class _FetchCancelState:
             else:
                 self._sock = sock
         if close_now:
-            _abort_socket(sock)
+            abort_socket(sock)
             if self.is_cancelled():
                 raise FetchCancelled("HLS fetch cancelled")
 
@@ -64,7 +53,7 @@ class _FetchCancelState:
             sock = self._sock
             self._sock = None
         if sock is not None:
-            _abort_socket(sock)
+            abort_socket(sock)
 
     def mark_closed(self) -> None:
         with self._lock:

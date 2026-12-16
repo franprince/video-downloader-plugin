@@ -15,12 +15,11 @@ from bvd.http_fetch import (
     _PinnedHTTPSConnection,
     _PinnedHTTPSHandler,
     _PublicRedirectHandler,
-    _connect_pinned,
     _get_default_https_context,
     _pinned_addrs_for,
     build_pinned_opener,
 )
-from bvd.netguard import clear_dns_cache, clear_failed_addr_cache
+from bvd.netguard import clear_dns_cache, clear_failed_addr_cache, connect_pinned
 
 
 class PinnedTransportTest(unittest.TestCase):
@@ -49,21 +48,24 @@ class PinnedTransportTest(unittest.TestCase):
         context.wrap_socket.side_effect = record_wrap
 
         def record_audit(event, *args):
-            events.append(("audit", event, args))
+            # sys.audit is process-wide: keep only the connect event under test, not unrelated
+            # events such as the import audit that mock.patch's target lookup raises.
+            if event == "http.client.connect":
+                events.append(("audit", event, args))
 
-        def record_connect(addrs, port, timeout, source_address):
-            events.append(("connect_pinned", addrs, port))
+        def record_connect(address, timeout=None, source_address=None):
+            events.append(("create_connection", address))
             return raw_sock
 
         conn = _PinnedHTTPSConnection("cdn.example", 443, context=context, pinned_addrs=("93.184.216.34",))
         with mock.patch("bvd.http_fetch.sys.audit", side_effect=record_audit), \
-             mock.patch("bvd.http_fetch._connect_pinned", side_effect=record_connect):
+             mock.patch("bvd.netguard.socket.create_connection", side_effect=record_connect):
             conn.connect()
 
         self.assertIs(conn.sock, wrapped_sock)
         self.assertEqual(events, [
             ("audit", "http.client.connect", (conn, "cdn.example", 443)),
-            ("connect_pinned", ("93.184.216.34",), 443),
+            ("create_connection", ("93.184.216.34", 443)),
             ("setsockopt", socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
             ("wrap_socket", raw_sock, "cdn.example"),
         ])
@@ -79,7 +81,7 @@ class PinnedTransportTest(unittest.TestCase):
                 kwargs = {"context": context} if scheme == "https" else {}
                 conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
                                 pinned_addrs=("93.184.216.34",), **kwargs)
-                with mock.patch("bvd.http_fetch._connect_pinned", return_value=raw_sock):
+                with mock.patch("bvd.netguard.socket.create_connection", return_value=raw_sock):
                     conn.connect()
                 if scheme == "https":
                     context.wrap_socket.assert_called_once_with(raw_sock, server_hostname="cdn.example")
@@ -94,7 +96,7 @@ class PinnedTransportTest(unittest.TestCase):
                 kwargs = {"context": context} if scheme == "https" else {}
                 conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
                                 pinned_addrs=("93.184.216.34",), **kwargs)
-                with mock.patch("bvd.http_fetch._connect_pinned", return_value=raw_sock):
+                with mock.patch("bvd.netguard.socket.create_connection", return_value=raw_sock):
                     with self.assertRaises(OSError) as cm:
                         conn.connect()
                 self.assertEqual(cm.exception.errno, errno.EINVAL)
@@ -134,7 +136,7 @@ class PinnedTransportTest(unittest.TestCase):
                         return good_sock
 
                     with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection):
-                        sock = _connect_pinned(addrs, 443, timeout_arg, ("127.0.0.1", 0))
+                        sock = connect_pinned(addrs, 443, timeout=timeout_arg, source_address=("127.0.0.1", 0))
 
                     self.assertIs(sock, good_sock)
                     self.assertEqual(seen_calls[0][0], (addrs[0], 443))

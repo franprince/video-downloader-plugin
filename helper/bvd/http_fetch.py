@@ -1,10 +1,8 @@
 """Shared DNS-pinned, SSRF-guarded urllib HTTP(S) transport."""
 
 from collections.abc import Iterable
-import errno
 import http.client
 import http.cookiejar
-import socket
 import ssl
 import sys
 import threading
@@ -17,22 +15,6 @@ _DEFAULT_STRIP_REDIRECT_HEADERS = frozenset({"host"})
 
 class FetchCancelled(Exception):
     """Raised when an in-flight HTTP fetch is cancelled."""
-
-
-def _connect_pinned(
-    addrs: tuple[str, ...],
-    port: int,
-    timeout,
-    source_address,
-    cancel_event: threading.Event | None = None,
-):
-    return connect_pinned(
-        addrs,
-        port,
-        timeout=timeout,
-        source_address=source_address,
-        cancel_event=cancel_event,
-    )
 
 
 class _PinnedConnectionMixin:
@@ -53,30 +35,17 @@ class _PinnedConnectionMixin:
             self._cancel_state.check()
         sys.audit("http.client.connect", self, self.host, self.port)
         try:
-            if self._cancel_state is not None:
-                self.sock = _connect_pinned(
-                    self._pinned_addrs,
-                    self.port,
-                    self.timeout,
-                    self.source_address,
-                    cancel_event=self._cancel_state.event,
-                )
-            else:
-                self.sock = _connect_pinned(
-                    self._pinned_addrs,
-                    self.port,
-                    self.timeout,
-                    self.source_address,
-                )
+            self.sock = connect_pinned(
+                self._pinned_addrs,
+                self.port,
+                timeout=self.timeout,
+                source_address=self.source_address,
+                cancel_event=self._cancel_state.event if self._cancel_state is not None else None,
+            )
         except ConnectCancelled as e:
             raise FetchCancelled("HLS fetch cancelled") from e
         if self._cancel_state is not None:
             self._cancel_state.register_socket(self.sock)
-        try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError as e:
-            if e.errno != errno.ENOPROTOOPT:
-                raise
 
 
 class _PinnedHTTPConnection(_PinnedConnectionMixin, http.client.HTTPConnection):
