@@ -71,7 +71,7 @@ test("progress ticks patch in place and keep card, img, and cancel button refere
   const speed = cardBefore.querySelector(".speed");
 
   assert.equal(bar.getAttribute("aria-valuenow"), "12");
-  assert.equal(fill.getAttribute("style"), "width: 12.4%");
+  assert.equal(fill.getAttribute("style"), "transform: scaleX(0.124)");
   assert.equal(pct.textContent, "12%");
   assert.equal(speed.textContent, "1.5 MB/s");
 
@@ -83,7 +83,7 @@ test("progress ticks patch in place and keep card, img, and cancel button refere
   assert.equal(cardBefore.querySelector("img"), imgBefore);
   assert.equal(cardBefore.querySelector("button.danger"), cancelBefore);
   assert.equal(bar.getAttribute("aria-valuenow"), "47");
-  assert.equal(fill.getAttribute("style"), "width: 47.9%");
+  assert.equal(fill.getAttribute("style"), "transform: scaleX(0.479)");
   assert.equal(pct.textContent, "47%");
   assert.equal(speed.textContent, "3.2 MB/s");
 
@@ -203,7 +203,7 @@ test("state transitions from downloading to merging, done, error, and cancelled 
   showBtn.click();
   dismissBtn.click();
   assert.deepEqual(sent.slice(-2), [
-    { type: "reveal", downloadId: "d1", path: "/tmp/video.mp4" },
+    { type: "reveal", downloadId: "d1" },
     { type: "dismiss", downloadId: "d1" },
   ]);
 
@@ -329,7 +329,7 @@ test("downloading and merging progress bars expose ARIA role, scoped label, boun
   assert.equal(downloadingBar.getAttribute("aria-valuenow"), "42");
   assert.equal(downloadingBar.getAttribute("aria-valuetext"), null);
   assert.equal(downloadingFill.getAttribute("aria-hidden"), "true");
-  assert.equal(downloadingFill.getAttribute("style"), "width: 42.8%");
+  assert.equal(downloadingFill.getAttribute("style"), "transform: scaleX(0.428)");
   assert.equal(downloadingPct.textContent, "42%");
 
   const mergingBar = cards[1].querySelector(".bar");
@@ -367,10 +367,10 @@ test("downloading progress bar clamps out-of-bounds and non-finite percentages o
     assert.equal(pct.textContent, `${expectedVal}%`);
   };
 
-  checkBar(0, 0, "width: 0%");
-  checkBar(1, 100, "width: 100%");
-  checkBar(2, 0, "width: 0%");
-  checkBar(3, 0, "width: 0%");
+  checkBar(0, 0, "transform: scaleX(0)");
+  checkBar(1, 100, "transform: scaleX(1)");
+  checkBar(2, 0, "transform: scaleX(0)");
+  checkBar(3, 0, "transform: scaleX(0)");
 
   // Patch existing rows with out-of-bounds and non-finite values.
   emitState({
@@ -382,10 +382,10 @@ test("downloading progress bar clamps out-of-bounds and non-finite percentages o
     ],
   });
 
-  checkBar(0, 100, "width: 100%");
-  checkBar(1, 0, "width: 0%");
-  checkBar(2, 55, "width: 55.4%");
-  checkBar(3, 0, "width: 0%");
+  checkBar(0, 100, "transform: scaleX(1)");
+  checkBar(1, 0, "transform: scaleX(0)");
+  checkBar(2, 55, `transform: scaleX(${55.4 / 100})`);
+  checkBar(3, 0, "transform: scaleX(0)");
 });
 
 test("progress bar aria-label falls back to request URL or generic label when title is missing", async () => {
@@ -640,7 +640,7 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
   assert.equal(card1.querySelector("img"), img1);
   assert.equal(card1.querySelector("button.danger"), cancel1);
   assert.equal(bar1.getAttribute("aria-valuenow"), "67");
-  assert.equal(fill1.getAttribute("style"), "width: 67.8%");
+  assert.equal(fill1.getAttribute("style"), `transform: scaleX(${67.8 / 100})`);
   assert.equal(pct1.textContent, "67%");
   assert.equal(speed1.textContent, "3.4 MB/s");
   assert.equal(bar2.writeCounts.setAttribute, bar2WritesBefore);
@@ -659,7 +659,7 @@ test("progress delta messages patch bar, fill, pct, and speed in place with zero
   // Clamping and null speed work identically to state patches.
   emitProgress({ downloadId: "d1", percent: 150, speed: null });
   assert.equal(bar1.getAttribute("aria-valuenow"), "100");
-  assert.equal(fill1.getAttribute("style"), "width: 100%");
+  assert.equal(fill1.getAttribute("style"), "transform: scaleX(1)");
   assert.equal(pct1.textContent, "100%");
   assert.equal(speed1.textContent, "");
 
@@ -919,6 +919,197 @@ test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and anno
   }
 });
 
+test("Copy command failure shows Copy failed for 2s, alerts assertively, selects command text, and keeps focus", async () => {
+  const { doc, bannerFix, copyCommand, livePolite, liveAssertive, emitState } = await mountPopup();
+  const originalNavigator = globalThis.navigator;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalGetSelection = globalThis.getSelection;
+  const timers = [];
+  const selectedNodes = [];
+  let removedAllRanges = 0;
+  const addedRanges = [];
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText() {
+          throw new DOMException("Clipboard permission denied", "NotAllowedError");
+        },
+      },
+    },
+  });
+  globalThis.setTimeout = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  doc.createRange = () => ({
+    selectNodeContents(node) {
+      selectedNodes.push(node);
+    },
+  });
+  globalThis.getSelection = () => ({
+    removeAllRanges() {
+      removedAllRanges++;
+    },
+    addRange(range) {
+      addedRanges.push(range);
+    },
+  });
+
+  try {
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: yt-dlp",
+        fix: "sudo dnf install yt-dlp",
+      },
+    });
+    const codeEl = bannerFix.querySelector("code");
+    livePolite.textContent = "";
+    liveAssertive.textContent = "";
+    copyCommand.focus();
+    assert.equal(doc.activeElement, copyCommand);
+
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(copyCommand.textContent, "Copy failed");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+    assert.equal(liveAssertive.textContent, "Could not copy command");
+    assert.equal(livePolite.textContent, "");
+    assert.deepEqual(selectedNodes, [codeEl]);
+    assert.equal(removedAllRanges, 1);
+    assert.equal(addedRanges.length, 1);
+    assert.equal(doc.activeElement, copyCommand);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 2000);
+
+    timers[0].fn();
+    assert.equal(copyCommand.textContent, "Copy command");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: originalNavigator,
+    });
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    if (originalGetSelection === undefined) {
+      delete globalThis.getSelection;
+    } else {
+      globalThis.getSelection = originalGetSelection;
+    }
+  }
+});
+
+test("Copy command failure cancels active Copied timer, works without Selection APIs, and resets on banner updates", async () => {
+  const { copyCommand, liveAssertive, emitState } = await mountPopup();
+  const originalNavigator = globalThis.navigator;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalGetSelection = globalThis.getSelection;
+  const timers = [];
+  let shouldReject = false;
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText() {
+          if (shouldReject) {
+            throw new Error("NotAllowedError");
+          }
+        },
+      },
+    },
+  });
+  globalThis.setTimeout = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    timers.push(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  delete globalThis.getSelection;
+
+  try {
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: yt-dlp",
+        fix: "sudo dnf install yt-dlp",
+      },
+    });
+
+    // First click succeeds and starts the 2000ms Copied reset timer
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(copyCommand.textContent, "Copied");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].cleared, false);
+
+    // Second click within 2000ms fails: cancels prior timer and shows Copy failed even without Selection APIs
+    shouldReject = true;
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(timers[0].cleared, true);
+    assert.equal(copyCommand.textContent, "Copy failed");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+    assert.equal(liveAssertive.textContent, "Could not copy command");
+    assert.equal(timers.length, 2);
+    assert.equal(timers[1].ms, 2000);
+    assert.equal(timers[1].cleared, false);
+
+    // Changing helper.fix resets Copy failed state and cancels its timer
+    emitState({
+      helper: {
+        status: "deps",
+        message: "Missing: ffmpeg",
+        fix: "sudo dnf install ffmpeg",
+      },
+    });
+    assert.equal(timers[1].cleared, true);
+    assert.equal(copyCommand.textContent, "Copy command");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+
+    // Trigger failure again, then hide banner on helper ok -> resets Copy failed state and timer
+    copyCommand.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(copyCommand.textContent, "Copy failed");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+    assert.equal(timers.length, 3);
+
+    emitState({ helper: { status: "ok", message: null, fix: null } });
+    assert.equal(timers[2].cleared, true);
+    assert.equal(copyCommand.textContent, "Copy command");
+    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: originalNavigator,
+    });
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    if (originalGetSelection === undefined) {
+      delete globalThis.getSelection;
+    } else {
+      globalThis.getSelection = originalGetSelection;
+    }
+  }
+});
+
 test("long card error renders Show details toggle, expands inline, persists across progress ticks, and preserves focus", async () => {
   const { doc, list, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
@@ -998,7 +1189,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
 
   showBtn1.focus();
   showBtn1.click();
-  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1" });
 
   // Background sends reveal_error for d1
   emitMessage({ type: "reveal_error", downloadId: "d1", message: "Could not open folder: File not found" });
@@ -1016,7 +1207,7 @@ test("reveal_error renders inline on matching done card, preserves focus, and cl
   // Clicking Show in folder again clears the previous error immediately and retries reveal
   updatedShowBtn1.click();
   assert.equal(getCards(list)[0].querySelector(".reveal-error"), null);
-  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1", path: "/tmp/guitar.mp4" });
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d1" });
 });
 
 test("popup.html defines header h1, single main landmark containing banner/list/empty, non-live region banner, and live regions", () => {
@@ -1398,7 +1589,7 @@ test("helper connecting, missing, deps, and recovery disable/re-enable helper-de
   assert.equal(c.showBtn.getAttribute("title"), "/tmp/done.mp4");
 
   c.showBtn.click();
-  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d-done", path: "/tmp/done.mp4" });
+  assert.deepEqual(sent.at(-1), { type: "reveal", downloadId: "d-done" });
   c.downloadBtn.click();
   assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "item-ready", height: null });
 });
@@ -1972,17 +2163,18 @@ test("syncAllErrorOverflows completes all layout reads before any DOM writes and
   // Verify final DOM state across all 4 cards.
   const [cardA, cardB, cardC, cardD] = getCards(list);
   assert.equal(cardA.querySelector("button.error-toggle").hidden, false);
-  assert.equal(cardA.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardA.querySelector(".actions").hasClass("has-error-details"), false);
   assert.equal(cardB.querySelector("button.error-toggle").hidden, true);
   assert.equal(cardB.querySelector(".actions").hasClass("has-error-details"), false);
   assert.equal(cardC.querySelector("button.error-toggle").hidden, false);
-  assert.equal(cardC.querySelector(".actions").hasClass("has-error-details"), true);
+  assert.equal(cardC.querySelector(".actions").hasClass("has-error-details"), false);
   assert.equal(cardD.querySelector("button.error-toggle").hidden, false);
   assert.equal(cardD.querySelector("button.error-toggle").getAttribute("aria-expanded"), "true");
   assert.equal(cardD.querySelector(".error").hasClass("expanded"), true);
+  assert.equal(cardD.querySelector(".actions").hasClass("has-error-details"), false);
 
   // Verify guarded writes: non-overflowing card B and unchanged expanded card D had zero sync writes,
-  // while overflowing cards A and C only wrote hidden and actions className.
+  // while overflowing cards A and C only wrote hidden (no actions className write).
   const writesForCard = (cardEl) => {
     const nodes = new Set([
       cardEl.querySelector(".error"),
@@ -1991,9 +2183,9 @@ test("syncAllErrorOverflows completes all layout reads before any DOM writes and
     ]);
     return syncEvents.filter((e) => e.type === "write" && nodes.has(e.node)).map((e) => e.prop);
   };
-  assert.deepEqual(writesForCard(cardA), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardA), ["hidden"]);
   assert.deepEqual(writesForCard(cardB), []);
-  assert.deepEqual(writesForCard(cardC), ["hidden", "className"]);
+  assert.deepEqual(writesForCard(cardC), ["hidden"]);
   assert.deepEqual(writesForCard(cardD), []);
 });
 
@@ -2054,7 +2246,7 @@ test("syncAllErrorOverflows batches deferred requestAnimationFrame pass for pre-
     // Remaining cards reflect measured overflow state, and dl4 staying at 0 does not schedule another rAF loop.
     const [card1, card2, card4] = getCards(list);
     assert.equal(card1.querySelector("button.error-toggle").hidden, false);
-    assert.equal(card1.querySelector(".actions").hasClass("has-error-details"), true);
+    assert.equal(card1.querySelector(".actions").hasClass("has-error-details"), false);
     assert.equal(card2.querySelector("button.error-toggle").hidden, true);
     assert.equal(card2.querySelector(".actions").hasClass("has-error-details"), false);
     assert.equal(card4.querySelector("button.error-toggle").hidden, true);
@@ -2296,4 +2488,138 @@ test("duration badge renders inside .body between h3.title and .actions and is o
     assert.equal(bodyChildren[0].hasClass("title"), true);
     assert.equal(bodyChildren[1].hasClass("actions"), true);
   }
+});
+
+test("reprobing a failed item keeps focus on the active card across failed, probing, and ready states", async () => {
+  const { doc, list, sent, emitState } = await mountPopup();
+  const failedAlpha = makeItem("alpha", {
+    title: "Failed Video Alpha",
+    status: "failed",
+    error: "Probe timed out",
+    info: null,
+  });
+  const readyBeta = makeItem("beta", { title: "Ready Video Beta" });
+
+  emitState({ items: [failedAlpha, readyBeta] });
+  const [alphaCardBefore, betaCardBefore] = getCards(list);
+  const retryBtn = Array.from(alphaCardBefore.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  assert.ok(retryBtn);
+  retryBtn.focus();
+  assert.equal(doc.activeElement, retryBtn);
+  retryBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "reprobe", tabId: 7, key: "alpha" });
+
+  // Transition Alpha to probing while Beta remains a focusable neighbor.
+  const probingAlpha = makeItem("alpha", {
+    title: "Failed Video Alpha",
+    status: "probing",
+    error: null,
+    info: null,
+  });
+  emitState({ items: [probingAlpha, readyBeta] });
+
+  const [alphaProbingCard, betaProbingCard] = getCards(list);
+  const probingDownloadBtn = alphaProbingCard.querySelector("button.primary");
+  const betaDownloadBtn = betaProbingCard.querySelector("button.primary");
+  assert.ok(probingDownloadBtn);
+  assert.equal(probingDownloadBtn.textContent, "Download");
+  assert.equal(probingDownloadBtn.getAttribute("disabled"), null);
+  assert.equal(probingDownloadBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(doc.activeElement, probingDownloadBtn);
+  assert.notEqual(doc.activeElement, betaDownloadBtn);
+
+  // Clicking the probing Download button stays inert.
+  const sentBefore = sent.length;
+  probingDownloadBtn.click();
+  assert.equal(sent.length, sentBefore);
+
+  // Transition Alpha to ready: focus stays on Alpha's enabled Download button.
+  emitState({
+    items: [
+      makeItem("alpha", { title: "Failed Video Alpha", status: "ready" }),
+      readyBeta,
+    ],
+  });
+  const [alphaReadyCard] = getCards(list);
+  const readyDownloadBtn = alphaReadyCard.querySelector("button.primary");
+  assert.ok(readyDownloadBtn);
+  assert.equal(readyDownloadBtn.getAttribute("disabled"), null);
+  assert.equal(readyDownloadBtn.getAttribute("aria-disabled"), null);
+  assert.equal(doc.activeElement, readyDownloadBtn);
+
+  // Edge case: probing resolves to live (no focusable buttons) falls back cleanly to neighbor.
+  emitState({ items: [probingAlpha, readyBeta] });
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.primary"));
+  emitState({
+    items: [
+      makeItem("alpha", {
+        title: "Failed Video Alpha",
+        status: "ready",
+        info: { duration: null, live: true, drm: false, heights: [] },
+      }),
+      readyBeta,
+    ],
+  });
+  assert.equal(doc.activeElement, getCards(list)[1].querySelector("button.primary"));
+});
+
+test("completing cancel restores focus to the item row in On this tab instead of a neighboring active download", async () => {
+  const { doc, list, emitState } = await mountPopup();
+  const alphaItem = makeItem("alpha", { title: "Video Alpha" });
+  const betaItem = makeItem("beta", { title: "Other Active Download" });
+  const alphaDl = makeDownload("d-alpha", {
+    itemKey: "alpha",
+    title: "Video Alpha",
+    state: "downloading",
+    percent: 40,
+  });
+  const betaDl = makeDownload("d-beta", {
+    itemKey: "beta",
+    title: "Other Active Download",
+    state: "downloading",
+    percent: 65,
+  });
+
+  emitState({ downloads: [alphaDl, betaDl], items: [alphaItem, betaItem] });
+  const cancelAlphaBtn = getCards(list)[0].querySelector("button.danger");
+  cancelAlphaBtn.focus();
+  assert.equal(doc.activeElement, cancelAlphaBtn);
+
+  // Enter cancelling state: focus stays on Cancelling… button.
+  emitState({
+    downloads: [{ ...alphaDl, state: "cancelling", cancellingFrom: "downloading" }, betaDl],
+    items: [alphaItem, betaItem],
+  });
+  const cancellingBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(cancellingBtn.textContent, "Cancelling…");
+  assert.equal(doc.activeElement, cancellingBtn);
+
+  // Cancel completes: d-alpha disappears and alphaItem returns in On this tab while d-beta stays active.
+  emitState({ downloads: [betaDl], items: [alphaItem, betaItem] });
+  const sections = getSections(list);
+  assert.deepEqual(
+    sections.map((s) => s.querySelector(".section-title").textContent),
+    ["Active downloads", "On this tab"],
+  );
+  const [betaCardAfter, alphaTabCard] = getCards(list);
+  const betaCancelBtn = betaCardAfter.querySelector("button.danger");
+  const alphaDownloadBtn = alphaTabCard.querySelector("button.primary");
+  assert.equal(alphaTabCard.querySelector(".title").textContent.includes("Video Alpha"), true);
+  assert.equal(doc.activeElement, alphaDownloadBtn);
+  assert.notEqual(doc.activeElement, betaCancelBtn);
+
+  // Edge case: cancelled download whose video left the tab falls back to the remaining card.
+  const orphanDl = makeDownload("d-orphan", {
+    itemKey: "gone",
+    title: "Gone Video",
+    state: "cancelling",
+    cancellingFrom: "downloading",
+  });
+  emitState({ downloads: [orphanDl, betaDl], items: [betaItem] });
+  const orphanCancellingBtn = getCards(list)[0].querySelector("button.danger");
+  orphanCancellingBtn.focus();
+  assert.equal(doc.activeElement, orphanCancellingBtn);
+
+  emitState({ downloads: [betaDl], items: [betaItem] });
+  assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });

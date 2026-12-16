@@ -89,19 +89,28 @@ export class TabStore {
     }
   }
 
-  _add(tabId, item) {
+  _canAdd(tabId, key, source) {
     const existing = this._tabs.get(tabId);
-    if (existing?.items.has(item.key)) return null;
-    if (item.source === "stream") {
-      let streamCount = 0;
+    if (existing?.items.has(key)) return false;
+    if (source === "stream") {
+      if (this._maxStreams <= 0) return false;
       if (existing) {
+        let streamCount = 0;
         for (const entry of existing.items.values()) {
-          if (entry.source === "stream") streamCount++;
+          if (entry.source === "stream" && ++streamCount >= this._maxStreams) return false;
         }
       }
-      if (streamCount >= this._maxStreams) return null;
     }
-    const tab = existing || this._tab(tabId);
+    return true;
+  }
+
+  canAddStream(tabId, url) {
+    return this._canAdd(tabId, url, "stream");
+  }
+
+  _add(tabId, item) {
+    if (!this._canAdd(tabId, item.key, item.source)) return null;
+    const tab = this._tab(tabId);
     tab.items.set(item.key, item);
     if (item.source !== "stream" || !this.hasSite(tabId)) {
       this._changed(tabId);

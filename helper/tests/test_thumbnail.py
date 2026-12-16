@@ -72,7 +72,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             for header_ct, expected_ct in cases:
@@ -113,7 +113,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             for bad_ct in ("image/svg+xml", "text/html", "application/octet-stream", "text/plain", "", None):
@@ -149,7 +149,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             state["mode"] = "declared-large"
@@ -191,7 +191,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ):
             data_url = fetch_thumbnail(f"http://rebind.example:{port}/thumb.png")
@@ -206,7 +206,7 @@ class FetchThumbnailTest(unittest.TestCase):
             connect_calls.append(args)
             raise AssertionError("socket.create_connection must not be called")
 
-        with mock.patch("bvd.hls.socket.create_connection", side_effect=fail_connect):
+        with mock.patch("bvd.netguard.socket.create_connection", side_effect=fail_connect):
             for bad_url in (
                 "http://127.0.0.1/canary.png",
                 "http://169.254.169.254/latest/meta-data/",
@@ -268,7 +268,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(redirector.server_close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", redir_port): redir_port}),
         ):
             for code in (301, 302, 307, 308):
@@ -315,7 +315,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ):
             # Exactly MAX_REDIRECTS (3) hops succeeds without carrying cookies.
@@ -348,7 +348,7 @@ class FetchThumbnailTest(unittest.TestCase):
         self.addCleanup(srv.close)
 
         with mock.patch(
-            "bvd.hls.socket.create_connection",
+            "bvd.netguard.socket.create_connection",
             side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
         ):
             with self.assertRaises(OSError):
@@ -399,10 +399,10 @@ class FetchThumbnailTest(unittest.TestCase):
 
         with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch(
-                 "bvd.hls.socket.create_connection",
+                 "bvd.netguard.socket.create_connection",
                  side_effect=self._route_public_ip_to_local({("93.184.216.34", port): port}),
              ), \
-             mock.patch("bvd.hls._DEFAULT_HTTPS_CONTEXT", None), \
+             mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()) as create_ctx:
             data_url_1 = fetch_thumbnail(f"https://public.example:{port}/2")
             data_url_2 = fetch_thumbnail(f"https://public.example:{port}/0")
