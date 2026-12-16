@@ -72,6 +72,37 @@ class ParseProbeTest(unittest.TestCase):
                 summary = parse_probe({"title": "t", "thumbnail": rejected, "formats": []}, kind="site")
                 self.assertIsNone(summary["thumbnail"])
 
+    def test_thumbnail_rejects_local_and_private_hosts(self):
+        for valid in (
+            "http://93.184.216.34/thumb.png",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/thumb.png",
+        ):
+            with self.subTest(valid=valid):
+                summary = parse_probe({"title": "t", "thumbnail": valid, "formats": []}, kind="site")
+                self.assertEqual(summary["thumbnail"], valid)
+
+        for rejected in (
+            "http://127.0.0.1:8080/thumb-canary.png",
+            "http://localhost:8080/thumb-canary.png",
+            "http://sub.localhost/thumb-canary.png",
+            "http://localhost./thumb-canary.png",
+            "http://169.254.169.254/thumb-canary.png",
+            "http://192.168.1.1/thumb-canary.png",
+            "http://10.0.0.1/thumb-canary.png",
+            "http://172.16.0.1/thumb-canary.png",
+            "http://100.64.0.1/thumb-canary.png",
+            "http://0.0.0.0/thumb-canary.png",
+            "http://[::1]:8080/thumb-canary.png",
+            "http://[::]/thumb-canary.png",
+            "http://[fe80::1]/thumb-canary.png",
+            "http://[fc00::1]/thumb-canary.png",
+            "http://[::ffff:127.0.0.1]/thumb-canary.png",
+            "http://2130706433/thumb-canary.png",
+        ):
+            with self.subTest(rejected=rejected):
+                summary = parse_probe({"title": "t", "thumbnail": rejected, "formats": []}, kind="site")
+                self.assertIsNone(summary["thumbnail"])
+
 
 class ErrorTextTest(unittest.TestCase):
     def test_needs_login(self):
