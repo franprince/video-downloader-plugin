@@ -59,6 +59,12 @@ test(".banner.connecting uses calm card styling without an error border", () => 
   assert.match(block, /\bborder-color\s*:\s*transparent\b/i);
 });
 
+test(".banner code wraps at word boundaries without word-break: break-all", () => {
+  const block = extractBlock(css, /\.banner\s+code\s*\{/);
+  assert.match(block, /\boverflow-wrap\s*:\s*anywhere\b/i);
+  assert.doesNotMatch(block, /\bword-break\s*:\s*break-all\b/i);
+});
+
 test(".actions .reveal right-aligns Show in folder", () => {
   const block = extractBlock(css, /\.actions\s+\.reveal\s*\{/);
   assert.match(block, /\bmargin-left\s*:\s*auto\b/i);

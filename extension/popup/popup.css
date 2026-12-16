@@ -402,7 +402,7 @@ button:focus-visible {
   background: #141219;
   font: 0.75rem ui-monospace, monospace;
   user-select: all;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .empty { padding: 36px 24px 44px; text-align: center; color: var(--muted); }
