@@ -400,6 +400,10 @@ def _add_hls_details(
     formats = info.get("formats") or []
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("height")]
     hls_video = [f for f in video if (f.get("protocol") or "").startswith("m3u8") and f.get("url")]
+    need_stream_details = req.get("kind") == "stream" and (not summary.get("live") or not summary.get("duration"))
+    need_drm_check = not summary.get("drm") and len(hls_video) == len(video)
+    if not need_stream_details and not need_drm_check:
+        return
     url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
     hls_cookies = cookie_path if is_same_site(req["url"], url) else None
     try:
