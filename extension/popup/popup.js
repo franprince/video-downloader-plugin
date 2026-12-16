@@ -342,7 +342,7 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
   let caret = null;
   let menu = null;
   if (heights.length > 1) {
-    caret = button("▾", "primary caret", null, {
+    caret = button(el("span", { className: "caret-icon", "aria-hidden": "true" }, "▾"), "primary caret", null, {
       id: `${idPrefix}-caret`,
       title: helperReady ? "Other qualities" : helperDisabledTitle,
       "aria-label": qualitiesLabel,
