@@ -155,6 +155,33 @@ test("caret Enter, Space, ArrowDown, and ArrowUp open menu with focus and roving
   assert.equal(doc.activeElement, items[0]);
 });
 
+test("caret Escape closes an open menu with focus restoration and is ignored when closed", () => {
+  const doc = createFakeDoc();
+  const controller = createMenuController({ doc });
+  const { caret, menu, items } = setupMenu(controller, doc, "video-1");
+
+  // When closed, caret Escape does not prevent default or stop propagation.
+  const closedEsc = caret.dispatch("keydown", { key: "Escape" });
+  assert.equal(closedEsc.defaultPrevented, false);
+  assert.equal(closedEsc.propagationStopped, false);
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.equal(controller.isOpen("video-1"), false);
+
+  // When open, caret Escape prevents default, stops propagation, closes menu, and restores focus.
+  caret.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(menu.hidden, false);
+  assert.equal(doc.activeElement, items[0]);
+
+  const openEsc = caret.dispatch("keydown", { key: "Escape" });
+  assert.equal(openEsc.defaultPrevented, true);
+  assert.equal(openEsc.propagationStopped, true);
+  assert.equal(menu.hidden, true);
+  assert.equal(caret.getAttribute("aria-expanded"), "false");
+  assert.equal(controller.isOpen("video-1"), false);
+  assert.equal(doc.activeElement, caret);
+});
+
 test("menu supports ArrowDown, ArrowRight, ArrowUp, ArrowLeft, Home, End, Escape, and Tab", () => {
   const doc = createFakeDoc();
   const controller = createMenuController({ doc });

@@ -146,7 +146,7 @@ test("a stream keeps the title it was found with, even after an SPA navigation",
   store.addStream(1, { kind: "hls", url: MASTER, size: null, headers: {}, pageUrl: PAGE, title: "Archive A" });
   store.resetSite(1);
   store.addStream(1, { kind: "hls", url: "https://cdn/b.m3u8", size: null, headers: {}, pageUrl: PAGE, title: "Archive B" });
-  assert.deepEqual(store.allItems().map(([, i]) => i.title), ["Archive A", "Archive B"]);
+  assert.deepEqual(store.items(1).map((i) => i.title), ["Archive A", "Archive B"]);
 });
 
 test("setItemMeta changes only that item", () => {
@@ -166,13 +166,6 @@ test("onChange fires with tabId", () => {
   store.setProbe(7, MASTER, { ok: true, info: info() });
   store.reset(7);
   assert.deepEqual(changed, [7, 7, 7]);
-});
-
-test("allItems lists every tab", () => {
-  const store = new TabStore();
-  stream(store, MASTER, 1);
-  stream(store, MEDIA, 2);
-  assert.deepEqual(store.allItems().map(([tabId, item]) => [tabId, item.url]), [[1, MASTER], [2, MEDIA]]);
 });
 
 test("stream cap limits tracked streams per tab without blocking sites or other tabs", () => {
