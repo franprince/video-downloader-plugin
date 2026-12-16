@@ -673,3 +673,96 @@ test("progress bar aria-label falls back to request URL or generic label when ti
   assert.equal(list.children[2].querySelector(".bar").getAttribute("aria-label"), "Download progress");
   assert.equal(list.children[3].querySelector(".bar").getAttribute("aria-label"), "Merging download");
 });
+
+test("multi-quality re-render preserves open menu state and id, while non-menu transitions unregister it", async () => {
+  const { list, emitState } = await mountPopup();
+
+  // Start with a multi-quality item and open its menu.
+  const baseItem = makeItem("multi-1");
+  emitState({ items: [baseItem] });
+  const initialCard = list.children[0];
+  const initialCaret = initialCard.querySelector("button.caret");
+  const initialMenu = initialCard.querySelector(".menu");
+  const initialMenuId = initialMenu.id;
+  initialCaret.click();
+  assert.equal(initialMenu.hidden, false);
+  assert.equal(initialCaret.getAttribute("aria-expanded"), "true");
+
+  // Re-render the same multi-quality item with updated title -> rebuilds card but keeps menu open and same id.
+  emitState({ items: [makeItem("multi-1", { title: "Updated Title" })] });
+  const rebuiltCard = list.children[0];
+  assert.notEqual(rebuiltCard, initialCard);
+  const rebuiltCaret = rebuiltCard.querySelector("button.caret");
+  const rebuiltMenu = rebuiltCard.querySelector(".menu");
+  assert.equal(rebuiltMenu.id, initialMenuId);
+  assert.equal(rebuiltMenu.hidden, false);
+  assert.equal(rebuiltCaret.getAttribute("aria-expanded"), "true");
+
+  // Close the menu before testing non-menu state transitions.
+  rebuiltCaret.click();
+  assert.equal(rebuiltMenu.hidden, true);
+
+  // Transition to non-menu states (single-quality, probing, failed+drm, live, info.drm) unregisters open menu.
+  const nonMenuStates = [
+    { item: makeItem("multi-1", { info: { duration: 95, live: false, drm: false, heights: [1080] } }) },
+    { item: makeItem("multi-1", { status: "probing", info: null }) },
+    { item: makeItem("multi-1", { status: "failed", drm: true, info: null }), expectedError: true },
+    { item: makeItem("multi-1", { info: { duration: 95, live: true, drm: true, heights: [1080, 720] } }), expectedLive: true },
+    { item: makeItem("multi-1", { info: { duration: 95, live: false, drm: true, heights: [1080, 720] } }), expectedError: true },
+  ];
+
+  for (const { item: nextState, expectedError, expectedLive } of nonMenuStates) {
+    // Re-open on multi-quality first.
+    emitState({ items: [makeItem("multi-1")] });
+    list.children[0].querySelector("button.caret").click();
+    assert.equal(list.children[0].querySelector(".menu").hidden, false);
+
+    // Transition to non-menu state.
+    emitState({ items: [nextState] });
+    assert.equal(list.children[0].querySelector("button.caret"), null);
+    if (expectedError) assert.ok(list.children[0].querySelector(".error"));
+    if (expectedLive) {
+      assert.equal(list.children[0].querySelector(".error"), null);
+      assert.ok(list.children[0].querySelector(".muted"));
+    }
+
+    // Return to multi-quality: menu must start closed because openKey was cleared on unregister.
+    emitState({ items: [makeItem("multi-1")] });
+    const menuAfter = list.children[0].querySelector(".menu");
+    const caretAfter = list.children[0].querySelector("button.caret");
+    assert.equal(menuAfter.hidden, true);
+    assert.equal(caretAfter.getAttribute("aria-expanded"), "false");
+  }
+});
+
+test("restoreFocusAfterRender restores focus on rebuild, item-to-download transition, nearby card, and empty list", async () => {
+  const { doc, list, emitState } = await mountPopup();
+
+  // 1. Same-key rebuild focuses primary control of replacement card.
+  emitState({ items: [makeItem("a"), makeItem("b")] });
+  const downloadBtnA = list.children[0].querySelector("button.primary");
+  downloadBtnA.focus();
+  assert.equal(doc.activeElement, downloadBtnA);
+
+  emitState({ items: [makeItem("a", { title: "Updated A" }), makeItem("b")] });
+  const rebuiltBtnA = list.children[0].querySelector("button.primary");
+  assert.notEqual(rebuiltBtnA, downloadBtnA);
+  assert.equal(doc.activeElement, rebuiltBtnA);
+
+  // 2. Item -> matching download transition focuses the new download card's primary/cancel control.
+  emitState({
+    downloads: [makeDownload("d-a", { itemKey: "a" })],
+    items: [makeItem("a", { title: "Updated A" }), makeItem("b")],
+  });
+  const cancelBtnA = list.children[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtnA);
+
+  // 3. Removing focused card falls back to nearby card's primary control.
+  emitState({ downloads: [], items: [makeItem("b")] });
+  const downloadBtnB = list.children[0].querySelector("button.primary");
+  assert.equal(doc.activeElement, downloadBtnB);
+
+  // 4. Removing all cards falls back to focusing the list container.
+  emitState({ downloads: [], items: [] });
+  assert.equal(doc.activeElement, list);
+});
