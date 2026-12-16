@@ -152,3 +152,13 @@ test(".split .caret transitions transform and styles expanded state with active 
   assert.match(reducedCaretBlock, /\btransition\s*:\s*none\b/i);
 });
 
+test(".danger and .secondary hover styles are scoped with :not(:disabled)", () => {
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.danger:hover\s*\{/);
+  assert.doesNotMatch(css, /(?:^|\n)\s*\.secondary:hover\b/);
+
+  const dangerHover = extractBlock(css, /(?:^|\n)\s*\.danger:not\(:disabled\):hover\s*\{/);
+  assert.match(dangerHover, /\bbackground\s*:\s*var\(--danger-hover\)/i);
+
+  const secondaryHover = extractBlock(css, /(?:^|\n)\s*\.secondary:not\(:disabled\):hover,\s*\n\s*\.error-toggle:not\(:disabled\):hover\s*\{/);
+  assert.match(secondaryHover, /\bbackground\s*:/i);
+});
