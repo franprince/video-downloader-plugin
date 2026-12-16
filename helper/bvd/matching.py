@@ -3,14 +3,10 @@
 from dataclasses import dataclass
 from functools import cache
 import re
+import re._parser as _re_parser
 import sys
 import threading
 from urllib.parse import urlsplit
-
-try:
-    import re._parser as _re_parser
-except ImportError:  # pragma: no cover - Python < 3.11
-    import sre_parse as _re_parser
 
 from .ytdlp_plugins import load_plugins
 
