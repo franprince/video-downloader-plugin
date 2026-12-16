@@ -3,6 +3,8 @@
 from collections.abc import Sequence
 from pathlib import Path
 
+from .ytdlp_plugins import PLUGIN_DIR
+
 # These three produce the lines ProgressTracker parses.
 PROGRESS_TEMPLATE = ("download:BVD-PROGRESS %(info.format_id)j "
                      "%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,"
@@ -16,6 +18,7 @@ _SORT_TAIL = "fps,vcodec:h264,acodec:aac"
 
 def _base_args(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str]) -> list[str]:
     args = [*ytdlp_cmd, "--ignore-config", "--js-runtimes", "node", "--no-playlist", "--no-warnings"]
+    args += ["--plugin-dirs", str(PLUGIN_DIR)]
     if cookie_path:
         args += ["--cookies", str(cookie_path)]
     referer = req.get("referer")
@@ -56,6 +59,7 @@ def build_download_cmd(req: dict, cookie_path: Path | None, work: Path, subs: bo
         "-o", "video.%(ext)s",
     ]
     if subs:
-        # Real subtitles only: --write-auto-subs is deliberately absent.
-        args += ["--embed-subs", "--sub-langs", "all,-live_chat"]
+        # Real subtitles only. Bilibili's danmaku XML is a comment feed, which
+        # ffmpeg cannot embed as subtitles. Automatic captions stay off too.
+        args += ["--embed-subs", "--sub-langs", "all,-live_chat,-danmaku"]
     return [*args, "--", req["url"]]

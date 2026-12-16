@@ -2,11 +2,14 @@
 
 from functools import cache
 
+from .ytdlp_plugins import load_plugins
+
 
 @cache
 def _extractors() -> list:
     from yt_dlp.extractor import gen_extractor_classes  # about 0.3 s, so load once
 
+    load_plugins()
     return [c for c in gen_extractor_classes() if c.ie_key() != "Generic"]
 
 
