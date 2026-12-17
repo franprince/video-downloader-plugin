@@ -66,6 +66,11 @@ export function createProbeController({
     scheduler.clear();
   }
 
+  function onHelperDisconnected(reason) {
+    clear();
+    tabs.failProbing(reason);
+  }
+
   async function probeStream(tabId, item) {
     if (!tabs.get(tabId, item.key)) return;
     if (tabs.hasSite(tabId)) {
@@ -134,6 +139,12 @@ export function createProbeController({
     tabs.batch(() => {
       for (const [tabId, item] of tabs.reprobeCandidates()) {
         if (item.status === "ready") continue;
+        // Candidates list a tab's sites first, so a site being retried already hides its streams:
+        // those wait for the site, as in probeStream, instead of being probed alongside it.
+        if (item.source === "stream" && tabs.hasSite(tabId)) {
+          tabs.setDeferred(tabId, item.key, true);
+          continue;
+        }
         tabs.setProbing(tabId, item.key);
         if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, item]);
         else backgroundItems.push([tabId, item]);
@@ -151,5 +162,6 @@ export function createProbeController({
     reprobeAll,
     cancelTab,
     clear,
+    onHelperDisconnected,
   };
 }

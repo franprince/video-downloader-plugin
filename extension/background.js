@@ -24,6 +24,7 @@ import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHead
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
+const HELPER_STOPPED_CHECK = "The helper stopped before this video could be checked.";
 const BADGE_COLOR = "#c23314";
 const MAX_TRACKED_REQUESTS = 2000;
 const STREAM_REQUEST_FILTER = {
@@ -52,8 +53,8 @@ helper.onStatus((status) => {
     reprobeAll();
     checkOpenTabs();
   } else {
-    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
-    probeController.clear();
+    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED_CHECK);
+    probeController.onHelperDisconnected(HELPER_STOPPED_CHECK);
     downloadController.clear();
     downloads.failActive(HELPER_STOPPED);
   }

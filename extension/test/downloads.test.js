@@ -850,3 +850,32 @@ test("persist is deferred while load is in flight and in-memory active downloads
     [["d-new-active", "downloading"], ["d-old-active", "error"], ["d-old-done", "done"]],
   );
 });
+
+test("late error events do not overwrite already-finished error or done downloads", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1 -> failed by helper disconnect
+  create(); // d2 -> completed done
+  store.failActive("The helper stopped, so this download stopped.");
+  store.apply({ event: "done", downloadId: "d2", path: "/x2.mp4" });
+  // Note: d2 was failed by failActive above; test with a fresh d3 for done state.
+  create(); // d3 -> done
+  store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
+  await tick();
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  // Late transport rejection from launch() must not overwrite HELPER_STOPPED or done.
+  store.apply({ event: "error", downloadId: "d1", message: "Helper stopped: Native host has exited." });
+  store.apply({ event: "error", downloadId: "d3", message: "Helper stopped: Native host has exited." });
+  await tick();
+
+  assert.equal(changes.length, 0);
+  assert.equal(store.get("d1").state, "error");
+  assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
+  assert.equal(store.get("d3").state, "done");
+  assert.equal(store.get("d3").error, null);
+  assert.equal(store.get("d3").path, "/x3.mp4");
+  const savedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
+  assert.equal(savedD1.error, "The helper stopped, so this download stopped.");
+});
