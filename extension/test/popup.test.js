@@ -3187,3 +3187,132 @@ test("stopped banner renders crash message without install copy, hides copy-comm
   assert.equal(empty.hidden, false);
   assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
 });
+
+test("error card disables Retry with Already downloading tooltip while an active download shares itemKey", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const errMatching = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
+  const errOther = makeDownload("d-other", { itemKey: "video-2", state: "error", error: "Other error" });
+  const errNullKey = makeDownload("d-null", { itemKey: null, state: "error", error: "No key error" });
+  const errEmptyKey = makeDownload("d-empty", { itemKey: "", state: "error", error: "Empty key error" });
+
+  const findRetry = (downloadId) => {
+    const card = getCards(list).find((c) => c.querySelector(".title")?.getAttribute("title") === `Video ${downloadId}`);
+    return card?.querySelector("button.secondary");
+  };
+
+  // Initially no active download: Retry is enabled on all error cards.
+  emitState({ downloads: [errMatching, errOther, errNullKey, errEmptyKey] });
+  assert.equal(findRetry("d-err").getAttribute("disabled"), null);
+  assert.equal(findRetry("d-err").getAttribute("title"), null);
+
+  // Starting an active download for video-1 (and an active download with null itemKey) disables only d-err.
+  for (const activeState of ["downloading", "merging", "cancelling"]) {
+    const activeMatching = makeDownload("d-act", { itemKey: "video-1", state: activeState });
+    const activeNullKey = makeDownload("d-act-null", { itemKey: null, state: "downloading" });
+    emitState({ downloads: [activeMatching, activeNullKey, errMatching, errOther, errNullKey, errEmptyKey] });
+
+    const matchingRetry = findRetry("d-err");
+    assert.equal(matchingRetry.getAttribute("disabled"), "", `Retry should be disabled during ${activeState}`);
+    assert.equal(matchingRetry.getAttribute("title"), "Already downloading");
+    matchingRetry.click();
+    assert.equal(sent.filter((m) => m.type === "retry").length, 0);
+
+    // Unrelated error cards and falsy itemKeys stay enabled.
+    for (const id of ["d-other", "d-null", "d-empty"]) {
+      const btn = findRetry(id);
+      assert.equal(btn.getAttribute("disabled"), null, `Retry on ${id} should stay enabled during ${activeState}`);
+      assert.equal(btn.getAttribute("title"), null);
+    }
+  }
+});
+
+test("helper-unavailable tooltip takes precedence over Already downloading on error cards", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const active = makeDownload("d-act", { itemKey: "video-1", state: "downloading" });
+  const err = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
+
+  const findRetry = () => {
+    const card = getCards(list).find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-err");
+    return card?.querySelector("button.secondary");
+  };
+
+  emitState({
+    helper: { status: "missing", message: "Helper not installed", fix: "./install.sh" },
+    downloads: [active, err],
+  });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Helper unavailable");
+  findRetry().click();
+  assert.equal(sent.filter((m) => m.type === "retry").length, 0);
+
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+    downloads: [active, err],
+  });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Connecting to helper…");
+
+  // Once helper is ready while active download is still running, tooltip switches to Already downloading.
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    downloads: [active, err],
+  });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Already downloading");
+});
+
+test("error card re-enables Retry when matching active download completes or is cancelled", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const active = makeDownload("d-act", { itemKey: "video-1", state: "downloading" });
+  const err = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
+
+  const findRetry = () => {
+    const card = getCards(list).find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-err");
+    return card?.querySelector("button.secondary");
+  };
+
+  // Active download running -> Retry disabled.
+  emitState({ downloads: [active, err] });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Already downloading");
+
+  // Active download finishes (done) -> Retry re-enabled.
+  emitState({ downloads: [makeDownload("d-act", { itemKey: "video-1", state: "done", path: "/tmp/v.mp4" }), err] });
+  assert.equal(findRetry().getAttribute("disabled"), null);
+  assert.equal(findRetry().getAttribute("title"), null);
+
+  // Another active download starts -> disabled again.
+  emitState({ downloads: [makeDownload("d-act-2", { itemKey: "video-1", state: "downloading" }), err] });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Already downloading");
+
+  // Active download is cancelled (removed from downloads) -> Retry re-enabled and functional.
+  emitState({ downloads: [err] });
+  const retryBtn = findRetry();
+  assert.equal(retryBtn.getAttribute("disabled"), null);
+  assert.equal(retryBtn.getAttribute("title"), null);
+  retryBtn.click();
+  assert.deepEqual(sent.filter((m) => m.type === "retry"), [{ type: "retry", downloadId: "d-err" }]);
+});
+
+test("the second click of a double-click on Retry does not cancel the retried download it just started", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const { doc, list, sent, emitState } = await mountPopup();
+  emitState({ downloads: [makeDownload("d-err", { itemKey: "a", state: "error", error: "Network failed" })] });
+  const retryBtn = getCards(list)[0].querySelector("button.secondary");
+  retryBtn.focus();
+  retryBtn.click();
+
+  // The background replaces the error row with a new active download for itemKey "a".
+  emitState({ downloads: [makeDownload("d-retried", { itemKey: "a", state: "downloading" })] });
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+
+  t.mock.timers.tick(200);
+  cancelBtn.click();
+  assert.equal(sent.filter((m) => m.type === "cancel").length, 0);
+
+  t.mock.timers.tick(1000);
+  getCards(list)[0].querySelector("button.danger").click();
+  assert.deepEqual(sent.filter((m) => m.type === "cancel"), [{ type: "cancel", downloadId: "d-retried" }]);
+});
