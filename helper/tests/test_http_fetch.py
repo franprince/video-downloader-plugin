@@ -1,18 +1,24 @@
 import errno
+import http.client
+import http.server
 import socket
 import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 
 from bvd.http_fetch import (
+    _READ_CHUNK_BYTES,
     PinnedConnectionPool,
     _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
     _can_reuse_connection,
     _get_default_https_context,
+    fetch_pooled_get,
 )
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache, connect_pinned
+from tests._http_harness import patch_loopback_connect, start_http_server
 
 
 
@@ -240,6 +246,319 @@ class PinnedConnectionPoolTest(unittest.TestCase):
         resp.isclosed.return_value = True
         resp.headers = {"Connection": "close"}
         self.assertFalse(_can_reuse_connection(conn, resp))
+
+
+class FetchPooledGetTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        clear_failed_addr_cache()
+        self.pool = PinnedConnectionPool()
+        self.addCleanup(self.pool.close_all)
+        self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
+
+    def _start_threaded_server(self, handler_cls):
+        port = start_http_server(self, handler_cls, server_cls=http.server.ThreadingHTTPServer)
+        # Close pooled sockets before ThreadingHTTPServer.shutdown() runs (LIFO cleanup).
+        self.addCleanup(self.pool.close_all)
+        return port
+
+    @staticmethod
+    def _patch_example_dns():
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, port_arg, *args, **kwargs):
+            if isinstance(host, str) and host.endswith(".example"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port_arg or 80))]
+            return real_getaddrinfo(host, port_arg, *args, **kwargs)
+
+        return mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo)
+
+    @staticmethod
+    def _read_all(resp, final_url, _check_cancelled):
+        return resp.read(), final_url
+
+    def test_retries_stale_pooled_socket_once_but_not_timeout(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                body = b"fresh-ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._start_threaded_server(OkHandler)
+
+        stale_conn = mock.Mock()
+        stale_conn.sock = mock.Mock()
+        stale_conn.connected_addr = "93.184.216.34"
+        stale_conn.getresponse.side_effect = http.client.RemoteDisconnected("closed")
+
+        with patch_loopback_connect(port), \
+             mock.patch("bvd.http_pool._is_idle_socket_alive", return_value=True):
+            self.pool.release("http", "cdn.example", port, None, stale_conn)
+            body, final_url = fetch_pooled_get(
+                f"http://cdn.example:{port}/ok",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(body, b"fresh-ok")
+            self.assertEqual(final_url, f"http://cdn.example:{port}/ok")
+            stale_conn.close.assert_called_once()
+
+            self.pool.close_all()
+            timeout_conn = mock.Mock()
+            timeout_conn.sock = mock.Mock()
+            timeout_conn.connected_addr = "93.184.216.34"
+            timeout_conn.getresponse.side_effect = TimeoutError("read timed out")
+            self.pool.release("http", "cdn.example", port, None, timeout_conn)
+
+            with self.assertRaises(TimeoutError):
+                fetch_pooled_get(
+                    f"http://cdn.example:{port}/ok",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=3,
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                )
+            timeout_conn.close.assert_called_once()
+
+    def test_redirect_drains_small_body_for_reuse_and_closes_oversized_body(self):
+        client_ports = []
+        redirect_body = {"data": b"small redirect body"}
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                client_ports.append((self.path, self.client_address[1]))
+                if self.path == "/start":
+                    payload = redirect_body["data"]
+                    self.send_response(302)
+                    self.send_header("Location", "/final")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                payload = b"done"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._start_threaded_server(RedirectHandler)
+
+        with patch_loopback_connect(port), self._patch_example_dns():
+            body, final_url = fetch_pooled_get(
+                f"http://cdn.example:{port}/start",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(body, b"done")
+            self.assertEqual(final_url, f"http://cdn.example:{port}/final")
+            self.assertEqual(len(client_ports), 2)
+            self.assertEqual(client_ports[0][1], client_ports[1][1])
+
+            client_ports.clear()
+            self.pool.close_all()
+            redirect_body["data"] = b"x" * (_READ_CHUNK_BYTES + 1024)
+
+            body, final_url = fetch_pooled_get(
+                f"http://cdn.example:{port}/start",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(body, b"done")
+            self.assertEqual(len(client_ports), 2)
+            self.assertNotEqual(client_ports[0][1], client_ports[1][1])
+
+    def test_redirect_strips_host_header_before_next_hop(self):
+        seen_hosts = []
+
+        class HostEchoHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen_hosts.append((self.path, self.headers.get("Host")))
+                if self.path == "/start":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://target.example:{port}/dest")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._start_threaded_server(HostEchoHandler)
+
+        with patch_loopback_connect(port), self._patch_example_dns():
+            body, final_url = fetch_pooled_get(
+                f"http://origin.example:{port}/start",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                headers={"Host": "custom.example"},
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+
+        self.assertEqual(body, b"ok")
+        self.assertEqual(final_url, f"http://target.example:{port}/dest")
+        self.assertEqual(
+            seen_hosts,
+            [("/start", "custom.example"), ("/dest", f"target.example:{port}")],
+        )
+
+    def test_connection_close_request_header_prevents_pooling(self):
+        client_ports = []
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                client_ports.append(self.client_address[1])
+                payload = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._start_threaded_server(KeepAliveHandler)
+
+        with patch_loopback_connect(port):
+            for _ in range(2):
+                body, _ = fetch_pooled_get(
+                    f"http://cdn.example:{port}/item",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=3,
+                    headers={"connection": "close"},
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                )
+                self.assertEqual(body, b"ok")
+
+        self.assertEqual(len(client_ports), 2)
+        self.assertNotEqual(client_ports[0], client_ports[1])
+        self.assertIsNone(self.pool.acquire("http", "cdn.example", port, None, ("93.184.216.34",)))
+
+    def test_error_paths_missing_location_non_2xx_and_redirect_limit_policies(self):
+        class ErrorHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path == "/missing-loc":
+                    self.send_response(302)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/not-found":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/loop":
+                    self.send_response(302)
+                    self.send_header("Location", "/loop")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        port = self._start_threaded_server(ErrorHandler)
+
+        with patch_loopback_connect(port), self._patch_example_dns():
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                fetch_pooled_get(
+                    f"http://cdn.example:{port}/missing-loc",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=2,
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                )
+            self.assertEqual(cm.exception.code, 302)
+
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                fetch_pooled_get(
+                    f"http://cdn.example:{port}/not-found",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=2,
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                )
+            self.assertEqual(cm.exception.code, 404)
+
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                fetch_pooled_get(
+                    f"http://cdn.example:{port}/loop",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=1,
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                    redirect_limit_error="http_error",
+                )
+            self.assertEqual(cm.exception.code, 302)
+            self.assertIn("too many redirects (limit 1)", cm.exception.reason)
+
+            with self.assertRaisesRegex(ValueError, r"too many redirects \(limit 1\)"):
+                fetch_pooled_get(
+                    f"http://cdn.example:{port}/loop",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=1,
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                    redirect_limit_error="value_error",
+                )
+
+            with self.assertRaises(ValueError):
+                fetch_pooled_get(
+                    f"http://cdn.example:{port}/not-found",
+                    pool=self.pool,
+                    timeout=5.0,
+                    max_redirects=1,
+                    consume=self._read_all,
+                    pinned_addrs=("93.184.216.34",),
+                    redirect_limit_error="invalid",  # type: ignore[arg-type]
+                )
 
 
 if __name__ == "__main__":
