@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Brave Video Downloader",
-  "version": "0.1.6",
-  "description": "Find videos on the page and download the best quality as MP4 through a local yt-dlp helper.",
+  "name": "Koma — Video Downloader",
+  "version": "0.2.0",
+  "description": "Koma captures videos on the page and downloads the best quality as MP4 through a local yt-dlp helper.",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZdBocvi8ioWVa6reRZcWQb4fkuZLnxy6Jd1jlQQLzsYpLvv0Z+cXP7CoygIWGfrE5MV6utou5C1tPz313El62LXR3pwobElRwi4YAglHd7V0EVVtWJfDHk4XMOwrTx4gXqSIzFxQnK/6Q/ggflGnjbkSF2Omz2PqaD+xKlyAR285SxDu55Ll7IIOzYkvv7zk6n3o2c3A/UvV4j8AUDXvM/ethtwQ4jA5oOHYXjpnKOZ600O7AWGnVirlLrAizBmbD+XltJ7kR13Ayo9l+s/rvrnUXfSTerjccxnjUaBv77cAmiXoaTsfWCVU4I4ER6e5g9xONiWvhrsvXkSDWUCDwIDAQAB",
   "permissions": ["webRequest", "webNavigation", "cookies", "storage", "nativeMessaging", "scripting"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": {
-    "default_title": "Brave Video Downloader",
+    "default_title": "Koma — Video Downloader",
     "default_popup": "popup/popup.html",
     "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
   },

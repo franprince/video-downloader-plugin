@@ -25,7 +25,7 @@ import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
 const HELPER_STOPPED_CHECK = "The helper stopped before this video could be checked.";
-const BADGE_COLOR = "#c23314";
+const BADGE_COLOR = "#c93722";
 const MAX_TRACKED_REQUESTS = 2000;
 const STREAM_REQUEST_FILTER = {
   urls: ["http://*/*", "https://*/*"],
