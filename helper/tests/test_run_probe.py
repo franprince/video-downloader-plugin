@@ -1,3 +1,4 @@
+import http.server
 import json
 import os
 import sys
@@ -609,6 +610,76 @@ class RunProbeTest(unittest.TestCase):
             )
         self.assertEqual(fetch.call_args.args[1]["Referer"], "https://www.bitfan.net/live/1?t=9")
 
+    def test_hls_details_sends_captured_headers_to_child_playlists_unchanged(self):
+        # The page's player requests variants itself, with the page's Referer and Origin, on any
+        # host: they aren't redirects, so nothing is reduced or dropped (see probe_hls).
+        from bvd.probe import _add_hls_details
+
+        marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
+        marker_origin = "https://origin-a.test"
+        captured = {"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"}
+
+        # Cross-origin HTTPS->HTTP child.
+        info_http = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                                  "url": "http://origin-b.test/child.m3u8"}]}
+        summary_http = {"childUrls": ["http://origin-b.test/child.m3u8"], "live": False, "duration": None, "drm": False}
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary_http,
+                info_http,
+                {"url": "https://origin-a.test/master.m3u8", "kind": "stream", "headers": captured},
+                None,
+            )
+        self.assertEqual(fetch.call_args.args[1], captured)
+
+        # Cross-origin HTTPS->HTTPS child.
+        info_https = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                                   "url": "https://origin-b.test/child.m3u8"}]}
+        summary_https = {"childUrls": ["https://origin-b.test/child.m3u8"], "live": False, "duration": None, "drm": False}
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary_https,
+                info_https,
+                {"url": "https://origin-a.test/master.m3u8", "kind": "stream", "headers": captured},
+                None,
+            )
+        self.assertEqual(fetch.call_args.args[1], captured)
+
+        # Same-origin child.
+        info_same = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                                  "url": "https://origin-a.test/child.m3u8"}]}
+        summary_same = {"childUrls": ["https://origin-a.test/child.m3u8"], "live": False, "duration": None, "drm": False}
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary_same,
+                info_same,
+                {"url": "https://origin-a.test/master.m3u8", "kind": "stream", "headers": captured},
+                None,
+            )
+        self.assertEqual(fetch.call_args.args[1], captured)
+
+    def test_vimeo_fallback_sanitizes_captured_referer_and_drops_origin(self):
+        reply = self.run_probe(
+            "probe-vimeo",
+            req(
+                extractor="Vimeo",
+                url="https://vimeo.com/76979871",
+                headers={
+                    "Referer": "https://vimeo.com/private/76979871?token=INERT_MARKER_TOKEN",
+                    "Origin": "https://vimeo.com",
+                    "User-Agent": "UA/1",
+                },
+            ),
+        )
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["url"], "https://player.vimeo.com/video/76979871")
+        self.assertEqual(reply["info"]["referer"], "https://vimeo.com/")
+        fallback_cmd = self.calls()[1]
+        self.assertIn("https://vimeo.com/", fallback_cmd)
+        self.assertFalse(any("INERT_MARKER_TOKEN" in arg for arg in fallback_cmd))
+        self.assertFalse(any(arg.startswith("Origin:") for arg in fallback_cmd))
+        self.assertIn("User-Agent:UA/1", fallback_cmd)
+
 
 class ParseProbeStdoutTest(unittest.TestCase):
     def test_parses_video_and_filters_non_dict_formats(self):
@@ -1057,6 +1128,66 @@ class HlsFastPathProbeTest(unittest.TestCase):
                      mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "probe-ok", "FAKE_YTDLP_LOG": str(self.log)}):
                     reply = run_probe(stream_req, self.work, FAKE)
                 self.assertTrue(reply["ok"])
+
+    def test_hls_fast_path_sends_captured_headers_to_cross_origin_variant(self):
+        from bvd.hls import close_hls_pool
+
+        seen = []
+        marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
+        marker_origin = "https://origin-a.test"
+
+        class HeaderCaptureHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((
+                    self.path,
+                    self.headers.get("Host"),
+                    self.headers.get("Referer"),
+                    self.headers.get("Origin"),
+                ))
+                if self.path == "/master.m3u8":
+                    body = (
+                        "#EXTM3U\n"
+                        "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+                        f"http://origin-b.test:{port}/variant.m3u8\n"
+                    ).encode()
+                else:
+                    body = b"#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, HeaderCaptureHandler, server_cls=http.server.ThreadingHTTPServer)
+        self.addCleanup(close_hls_pool)
+
+        with patch_dns({"origin-a.test": "93.184.216.34", "origin-b.test": "93.184.216.35"}), \
+             patch_loopback_connect(port), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")):
+            reply = run_probe(
+                req(
+                    kind="stream",
+                    streamKind="hls",
+                    extractor=None,
+                    url=f"http://origin-a.test:{port}/master.m3u8",
+                    headers={"Referer": marker_referer, "Origin": marker_origin},
+                ),
+                self.work,
+                FAKE,
+            )
+
+        self.assertTrue(reply["ok"])
+        self.assertEqual(
+            seen,
+            [
+                ("/master.m3u8", f"origin-a.test:{port}", marker_referer, marker_origin),
+                ("/variant.m3u8", f"origin-b.test:{port}", marker_referer, marker_origin),
+            ],
+        )
 
 
 if __name__ == "__main__":
