@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Brave Video Downloader",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Find videos on the page and download the best quality as MP4 through a local yt-dlp helper.",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZdBocvi8ioWVa6reRZcWQb4fkuZLnxy6Jd1jlQQLzsYpLvv0Z+cXP7CoygIWGfrE5MV6utou5C1tPz313El62LXR3pwobElRwi4YAglHd7V0EVVtWJfDHk4XMOwrTx4gXqSIzFxQnK/6Q/ggflGnjbkSF2Omz2PqaD+xKlyAR285SxDu55Ll7IIOzYkvv7zk6n3o2c3A/UvV4j8AUDXvM/ethtwQ4jA5oOHYXjpnKOZ600O7AWGnVirlLrAizBmbD+XltJ7kR13Ayo9l+s/rvrnUXfSTerjccxnjUaBv77cAmiXoaTsfWCVU4I4ER6e5g9xONiWvhrsvXkSDWUCDwIDAQAB",
