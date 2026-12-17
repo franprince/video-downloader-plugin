@@ -551,3 +551,93 @@ test("canAddStream checks unknown tabs, duplicate keys, site collisions, cap wit
   assert.equal(store.canAddStream(2, MASTER), true);
 });
 
+test("stream cap evicts oldest hidden child streams before failed streams and stops when only active streams remain", () => {
+  const store = new TabStore({ maxStreams: 4 });
+  const failed1 = "https://cdn/failed-1.m3u8";
+  const child1 = "https://cdn/child-1.m3u8";
+  const master = "https://cdn/master.m3u8";
+  const child2 = "https://cdn/child-2.m3u8";
+
+  assert.ok(stream(store, failed1, 1));
+  assert.ok(stream(store, child1, 1));
+  assert.ok(stream(store, master, 1));
+  assert.ok(stream(store, child2, 1));
+
+  store.setProbe(1, failed1, { ok: false, error: "403", drm: false });
+  store.setProbe(1, master, { ok: true, info: info({ childUrls: [child1, child2] }) });
+  store.setProbe(1, child1, { ok: true, info: info() });
+  store.setProbe(1, child2, { ok: true, info: info() });
+
+  // Duplicates are still rejected without evicting anything.
+  assert.equal(store.canAddStream(1, failed1), false);
+  assert.equal(stream(store, failed1, 1), null);
+  assert.ok(store.get(1, child1));
+
+  // First new stream evicts the oldest hidden child (child1), not the older failed stream (failed1).
+  const next1 = "https://cdn/new-1.m3u8";
+  assert.equal(store.canAddStream(1, next1), true);
+  assert.ok(stream(store, next1, 1));
+  assert.equal(store.get(1, child1), undefined);
+  assert.ok(store.get(1, failed1));
+  assert.ok(store.get(1, child2));
+
+  // Second new stream evicts the remaining hidden child (child2).
+  const next2 = "https://cdn/new-2.m3u8";
+  assert.equal(store.canAddStream(1, next2), true);
+  assert.ok(stream(store, next2, 1));
+  assert.equal(store.get(1, child2), undefined);
+  assert.ok(store.get(1, failed1));
+
+  // Third new stream evicts the oldest failed stream (failed1).
+  const next3 = "https://cdn/new-3.m3u8";
+  assert.equal(store.canAddStream(1, next3), true);
+  assert.ok(stream(store, next3, 1));
+  assert.equal(store.get(1, failed1), undefined);
+
+  // All 4 slots are now active (ready master + 3 probing streams): cap blocks further additions.
+  const overflow = "https://cdn/overflow.m3u8";
+  assert.equal(store.canAddStream(1, overflow), false);
+  assert.equal(stream(store, overflow, 1), null);
+  assert.deepEqual(
+    store.items(1).map((i) => i.url),
+    [master, next1, next2, next3],
+  );
+});
+
+test("stream cap evicts oldest failed stream at default MAX_STREAMS_PER_TAB and never evicts self-referencing streams or failed sites", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  store.setProbe(1, siteUrl, { ok: false, error: "unavailable", drm: false });
+
+  for (let i = 0; i < MAX_STREAMS_PER_TAB; i++) {
+    const url = `https://cdn/stream-${i}.m3u8`;
+    assert.ok(stream(store, url, 1));
+    // Self-referencing standalone media playlist is not hidden by another master.
+    store.setProbe(1, url, { ok: true, info: info({ childUrls: [url] }) });
+  }
+
+  // No hidden child or failed stream exists (failed site item is never evicted).
+  assert.equal(store.canAddStream(1, "https://cdn/new-a.m3u8"), false);
+  assert.equal(stream(store, "https://cdn/new-a.m3u8", 1), null);
+  assert.ok(store.get(1, siteUrl));
+
+  // Mark two streams as failed; eviction should remove the older one first.
+  store.setProbe(1, "https://cdn/stream-5.m3u8", { ok: false, error: "404", drm: false });
+  store.setProbe(1, "https://cdn/stream-2.m3u8", { ok: false, error: "404", drm: false });
+
+  assert.equal(store.canAddStream(1, "https://cdn/new-a.m3u8"), true);
+  assert.ok(stream(store, "https://cdn/new-a.m3u8", 1));
+  assert.equal(store.get(1, "https://cdn/stream-2.m3u8"), undefined);
+  assert.ok(store.get(1, "https://cdn/stream-5.m3u8"));
+
+  assert.equal(store.canAddStream(1, "https://cdn/new-b.m3u8"), true);
+  assert.ok(stream(store, "https://cdn/new-b.m3u8", 1));
+  assert.equal(store.get(1, "https://cdn/stream-5.m3u8"), undefined);
+
+  // Now all MAX_STREAMS_PER_TAB streams are active again.
+  assert.equal(store.canAddStream(1, "https://cdn/new-c.m3u8"), false);
+  assert.equal(stream(store, "https://cdn/new-c.m3u8", 1), null);
+  assert.ok(store.get(1, siteUrl));
+});
+

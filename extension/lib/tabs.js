@@ -2,12 +2,7 @@
 
 const MULTIPLE = Symbol("multiple");
 
-// Which items the popup and badge show: site matches (path A) win over sniffed
-// streams (path B), and a master playlist hides the media playlists it lists.
-export function visibleItems(items) {
-  const sites = items.filter((i) => i.source === "site");
-  if (sites.length > 0) return sites;
-
+function buildChildOwners(items) {
   const childOwner = new Map();
   for (const other of items) {
     const urls = other.info?.childUrls;
@@ -18,6 +13,16 @@ export function visibleItems(items) {
       else if (owner !== other) childOwner.set(url, MULTIPLE);
     }
   }
+  return childOwner;
+}
+
+// Which items the popup and badge show: site matches (path A) win over sniffed
+// streams (path B), and a master playlist hides the media playlists it lists.
+export function visibleItems(items) {
+  const sites = items.filter((i) => i.source === "site");
+  if (sites.length > 0) return sites;
+
+  const childOwner = buildChildOwners(items);
 
   return items.filter((item) => {
     if (item.source !== "stream") return false;
@@ -89,16 +94,33 @@ export class TabStore {
     }
   }
 
+  _streamCount(tab) {
+    let count = 0;
+    for (const entry of tab.items.values()) {
+      if (entry.source === "stream") count++;
+    }
+    return count;
+  }
+
+  _reclaimableStreamKey(tab) {
+    const childOwner = buildChildOwners(tab.items.values());
+    let oldestFailedKey = null;
+    for (const [key, entry] of tab.items) {
+      if (entry.source !== "stream") continue;
+      const owner = childOwner.get(entry.url);
+      if (owner !== undefined && owner !== entry) return key;
+      if (oldestFailedKey === null && entry.status === "failed") oldestFailedKey = key;
+    }
+    return oldestFailedKey;
+  }
+
   _canAdd(tabId, key, source) {
     const existing = this._tabs.get(tabId);
     if (existing?.items.has(key)) return false;
     if (source === "stream") {
       if (this._maxStreams <= 0) return false;
-      if (existing) {
-        let streamCount = 0;
-        for (const entry of existing.items.values()) {
-          if (entry.source === "stream" && ++streamCount >= this._maxStreams) return false;
-        }
+      if (existing && this._streamCount(existing) >= this._maxStreams) {
+        return this._reclaimableStreamKey(existing) !== null;
       }
     }
     return true;
@@ -109,7 +131,16 @@ export class TabStore {
   }
 
   _add(tabId, item) {
-    if (!this._canAdd(tabId, item.key, item.source)) return null;
+    const existing = this._tabs.get(tabId);
+    if (existing?.items.has(item.key)) return null;
+    if (item.source === "stream") {
+      if (this._maxStreams <= 0) return null;
+      if (existing && this._streamCount(existing) >= this._maxStreams) {
+        const evictKey = this._reclaimableStreamKey(existing);
+        if (evictKey === null) return null;
+        existing.items.delete(evictKey);
+      }
+    }
     const tab = this._tab(tabId);
     tab.items.set(item.key, item);
     if (item.source !== "stream" || !this.hasSite(tabId)) {

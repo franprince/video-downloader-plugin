@@ -54,6 +54,90 @@ test("segments", () => {
   assert.equal(classifyRequest(req("https://x/chunk.m4s", { ct: "video/mp4", len: "2000000" })), null);
   assert.equal(classifyRequest(req("https://x/seg", { ct: "video/mp2t", len: "2000000" })), null);
   assert.equal(classifyRequest(req("https://x/seg", { ct: "video/iso.segment", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/seg", { ct: "audio/iso.segment", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/video.cmfv", { ct: "video/mp4", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/audio.cmfa", { ct: "video/mp4", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/part.m4f", { ct: "video/mp4", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/part.mp4s", { ct: "video/mp4", len: "2000000" })), null);
+});
+
+test("mid-file HTTP 206 without requestHeaders and malformed Content-Range are rejected", () => {
+  const base = { url: "https://x/v.mp4", method: "GET", statusCode: 206, requestHeaders: undefined };
+
+  // Byte 0 succeeds even without requestHeaders.
+  assert.deepEqual(
+    classifyRequest({
+      ...base,
+      responseHeaders: [
+        { name: "Content-Type", value: "video/mp4" },
+        { name: "Content-Range", value: "bytes 0-1048575/73400320" },
+      ],
+    }),
+    { kind: "file", url: "https://x/v.mp4", size: 73400320 },
+  );
+
+  // Mid-file Content-Range rejected without requestHeaders.
+  assert.equal(
+    classifyRequest({
+      ...base,
+      responseHeaders: [
+        { name: "Content-Type", value: "video/mp4" },
+        { name: "Content-Range", value: "bytes 1048576-2097151/73400320" },
+      ],
+    }),
+    null,
+  );
+
+  // Malformed or incomplete Content-Range headers rejected.
+  for (const contentRange of ["bytes */73400320", "bytes 0-1048575/*", "items 0-1048575/73400320", ""]) {
+    assert.equal(
+      classifyRequest({
+        ...base,
+        responseHeaders: [
+          { name: "Content-Type", value: "video/mp4" },
+          ...(contentRange ? [{ name: "Content-Range", value: contentRange }] : []),
+        ],
+      }),
+      null,
+      `expected null for Content-Range: ${JSON.stringify(contentRange)}`,
+    );
+  }
+});
+
+test("range-in-query URLs are rejected on the file branch for non-zero offsets", () => {
+  assert.equal(classifyRequest(req("https://x/video.mp4?range=1048576-2097151", { ct: "video/mp4", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/video.mp4?Range=bytes=512-1048575", { ct: "video/mp4", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/video.mp4?bytestart=1048576&byteend=2097151", { ct: "video/mp4", len: "2000000" })), null);
+  assert.equal(classifyRequest(req("https://x/video.mp4?ByteStart=1", { ct: "video/mp4", len: "2000000" })), null);
+
+  // Zero-start ranges and non-range parameters remain allowed.
+  assert.equal(classifyRequest(req("https://x/video.mp4?range=0-2097151", { ct: "video/mp4", len: "2097152" })).kind, "file");
+  assert.equal(classifyRequest(req("https://x/video.mp4?bytestart=0&byteend=2097151", { ct: "video/mp4", len: "2097152" })).kind, "file");
+  assert.equal(classifyRequest(req("https://x/video.mp4?range=hd", { ct: "video/mp4", len: "2097152" })).kind, "file");
+
+  // Manifests are unaffected by range query params.
+  assert.equal(classifyRequest(req("https://x/master.m3u8?range=100-200")).kind, "hls");
+});
+
+test("chunk path patterns are rejected on the file branch without affecting normal videos or manifests", () => {
+  for (const url of [
+    "https://x/seg1.mp4",
+    "https://x/seg-001.mp4",
+    "https://x/segment_12.mp4",
+    "https://x/chunk-stream0-00001.mp4",
+    "https://x/frag-1-v1-a1.mp4",
+    "https://x/video_seg_3.mp4",
+    "https://x/chunk/42.mp4",
+    "https://x/seg/12",
+  ]) {
+    assert.equal(classifyRequest(req(url, { ct: "video/mp4", len: "2000000" })), null, `expected null for ${url}`);
+  }
+
+  // Normal full videos and manifests remain allowed.
+  assert.equal(classifyRequest(req("https://x/segments/full-movie.mp4", { ct: "video/mp4", len: "2000000" })).kind, "file");
+  assert.equal(classifyRequest(req("https://x/chunks-of-ice.webm", { ct: "video/webm", len: "2000000" })).kind, "file");
+  assert.equal(classifyRequest(req("https://x/chunk-0.m3u8")).kind, "hls");
+  assert.equal(classifyRequest(req("https://x/seg-1.mpd")).kind, "dash");
 });
 
 test("POST or 404", () => {
