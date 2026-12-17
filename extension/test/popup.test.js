@@ -1373,7 +1373,7 @@ test("popup.html defines header h1, single main landmark containing banner/list/
 
   const headerMatch = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/i);
   assert.ok(headerMatch);
-  assert.match(headerMatch[1], /<h1\b[^>]*>Brave Video Downloader<\/h1>/i);
+  assert.match(headerMatch[1], /<h1\b[^>]*>Koma<\/h1>/i);
 
   const mainMatches = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/gi) || [];
   assert.equal(mainMatches.length, 1);
