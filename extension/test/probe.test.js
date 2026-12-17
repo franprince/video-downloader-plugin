@@ -1193,3 +1193,32 @@ test("reprobeAll queries each unique tab once and skips missing, discarded, and 
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
   assert.equal(tabs.get(1, STREAM_2).status, "ready");
 });
+
+test("a flood of LL-HLS reloads and numbered fMP4 chunks doesn't fill the tab, and the master playlist is listed", async () => {
+  const { tabs, controller, probeCalls } = makeHarness({
+    probeImpl: async (payload) => ({ info: okInfo({ title: payload.title }) }),
+  });
+  const seen = (url, ct, len) =>
+    classifyRequest({
+      url,
+      method: "GET",
+      statusCode: 200,
+      requestHeaders: [],
+      responseHeaders: [{ name: "Content-Type", value: ct }, ...(len ? [{ name: "Content-Length", value: String(len) }] : [])],
+    });
+  for (let n = 0; n < 12; n++) {
+    for (const media of [
+      seen(`https://live.example/720p.m3u8?_HLS_msn=${n}&_HLS_part=0`, "application/vnd.apple.mpegurl"),
+      seen(`https://live.example/720p/${n}.m4v`, "video/mp4", 2_000_000),
+    ]) {
+      if (media && tabs.canAddStream(1, media.url, media.kind)) await controller.onStreamFound(1, media, {});
+    }
+  }
+  const master = seen("https://live.example/master.m3u8", "application/vnd.apple.mpegurl");
+  assert.equal(tabs.canAddStream(1, master.url, master.kind), true);
+  await controller.onStreamFound(1, master, {});
+
+  assert.deepEqual(tabs.items(1).map((i) => i.url), ["https://live.example/master.m3u8"]);
+  // Only the first two chunks were probed before the series was recognised.
+  assert.equal(probeCalls.length, 3);
+});

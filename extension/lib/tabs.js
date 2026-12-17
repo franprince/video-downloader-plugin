@@ -1,6 +1,28 @@
 // Per-tab list of detected videos (Item shape: see the plan's Shared contracts).
 
 const MULTIPLE = Symbol("multiple");
+const MANIFEST_KINDS = new Set(["hls", "dash"]);
+const MAX_EVICTIONS_PER_TAB = 5;
+const SERIES_MIN = 3;
+const MAX_SERIES_PATTERNS = 64;
+
+// The URL with the last number of its file name replaced, query dropped: chunks of one rendition
+// ("seg/720p/00012.m4v?sig=a", "seg/720p/00013.m4v?sig=b") share it.
+function seriesPattern(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const slash = parsed.pathname.lastIndexOf("/");
+  const name = parsed.pathname.slice(slash + 1);
+  const dot = name.lastIndexOf(".");
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  const match = /^(.*?)(\d+)(\D*)$/.exec(stem); // the last number of the name, not of ".m4v"
+  if (!match) return null;
+  return `${parsed.origin}${parsed.pathname.slice(0, slash + 1)}${match[1]}#${match[3]}${ext}`;
+}
 
 function buildChildOwners(items) {
   const childOwner = new Map();
@@ -109,32 +131,48 @@ export class TabStore {
     return count;
   }
 
-  _reclaimableStreamKey(tab) {
+  // At the cap, room is made only for an HLS/DASH manifest (the real video behind a flood of
+  // progressive chunks), and only a few times per tab: evicting for every new URL would re-probe
+  // without end (e.g. a live stream whose playlist URLs change on each reload).
+  _evictionKey(tab, kind) {
+    if (!MANIFEST_KINDS.has(kind) || (tab.evictions ?? 0) >= MAX_EVICTIONS_PER_TAB) return null;
     const childOwner = buildChildOwners(tab.items.values());
-    let oldestFailedKey = null;
+    let failedKey = null;
+    let fileKey = null;
     for (const [key, entry] of tab.items) {
       if (entry.source !== "stream") continue;
       const owner = childOwner.get(entry.url);
-      if (owner !== undefined && owner !== entry) return key;
-      if (oldestFailedKey === null && entry.status === "failed") oldestFailedKey = key;
+      if (owner !== undefined && owner !== entry) return key; // covered by its master playlist
+      if (failedKey === null && entry.status === "failed") failedKey = key;
+      if (fileKey === null && entry.kind === "file") fileKey = key;
     }
-    return oldestFailedKey;
+    return failedKey ?? fileKey;
   }
 
-  _canAdd(tabId, key, source) {
+  // Numbered chunks (".../720p/12.m4v", "00013.mp4") look like whole files one at a time; three
+  // URLs on a tab that differ only by their last number are taken as a series of chunks.
+  _seriesState(tab, item) {
+    if (item.source !== "stream" || item.kind !== "file") return null;
+    const pattern = seriesPattern(item.url);
+    if (!pattern) return null;
+    return { pattern, entry: tab?.series?.get(pattern) ?? null };
+  }
+
+  _canAdd(tabId, key, source, kind) {
     const existing = this._tabs.get(tabId);
     if (existing?.items.has(key)) return false;
     if (source === "stream") {
       if (this._maxStreams <= 0) return false;
+      if (kind === "file" && this._seriesState(existing, { source, kind, url: key })?.entry?.confirmed) return false;
       if (existing && this._streamCount(existing) >= this._maxStreams) {
-        return this._reclaimableStreamKey(existing) !== null;
+        return this._evictionKey(existing, kind) !== null;
       }
     }
     return true;
   }
 
-  canAddStream(tabId, url) {
-    return this._canAdd(tabId, url, "stream");
+  canAddStream(tabId, url, kind) {
+    return this._canAdd(tabId, url, "stream", kind);
   }
 
   _add(tabId, item) {
@@ -142,10 +180,31 @@ export class TabStore {
     if (existing?.items.has(item.key)) return null;
     if (item.source === "stream") {
       if (this._maxStreams <= 0) return null;
-      if (existing && this._streamCount(existing) >= this._maxStreams) {
-        const evictKey = this._reclaimableStreamKey(existing);
+      const series = this._seriesState(existing, item);
+      if (series?.entry?.confirmed) return null;
+      if (series) {
+        const tab = this._tab(tabId);
+        tab.series ??= new Map();
+        const entry = series.entry ?? { keys: [], confirmed: false };
+        tab.series.delete(series.pattern); // re-insert: the map keeps the most recent patterns
+        tab.series.set(series.pattern, entry);
+        if (tab.series.size > MAX_SERIES_PATTERNS) tab.series.delete(tab.series.keys().next().value);
+        entry.keys.push(item.key);
+        if (entry.keys.length >= SERIES_MIN) {
+          entry.confirmed = true;
+          let removed = false;
+          for (const key of entry.keys) removed = tab.items.delete(key) || removed;
+          entry.keys = [];
+          if (removed) this._changed(tabId);
+          return null;
+        }
+      }
+      const tab = this._tabs.get(tabId);
+      if (tab && this._streamCount(tab) >= this._maxStreams) {
+        const evictKey = this._evictionKey(tab, item.kind);
         if (evictKey === null) return null;
-        existing.items.delete(evictKey);
+        tab.items.delete(evictKey);
+        tab.evictions = (tab.evictions ?? 0) + 1;
       }
     }
     const tab = this._tab(tabId);

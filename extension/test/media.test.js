@@ -110,10 +110,14 @@ test("range-in-query URLs are rejected on the file branch for non-zero offsets",
   assert.equal(classifyRequest(req("https://x/video.mp4?bytestart=1048576&byteend=2097151", { ct: "video/mp4", len: "2000000" })), null);
   assert.equal(classifyRequest(req("https://x/video.mp4?ByteStart=1", { ct: "video/mp4", len: "2000000" })), null);
 
-  // Zero-start ranges and non-range parameters remain allowed.
-  assert.equal(classifyRequest(req("https://x/video.mp4?range=0-2097151", { ct: "video/mp4", len: "2097152" })).kind, "file");
-  assert.equal(classifyRequest(req("https://x/video.mp4?bytestart=0&byteend=2097151", { ct: "video/mp4", len: "2097152" })).kind, "file");
+  // A range with an end is one chunk, even the first (its length isn't the file's size).
+  assert.equal(classifyRequest(req("https://x/video.mp4?range=0-2097151", { ct: "video/mp4", len: "2097152" })), null);
+  assert.equal(classifyRequest(req("https://x/video.mp4?bytestart=0&byteend=2097151", { ct: "video/mp4", len: "2097152" })), null);
+
+  // An open range from 0 and non-range parameters remain allowed.
+  assert.equal(classifyRequest(req("https://x/video.mp4?range=0-", { ct: "video/mp4", len: "2097152" })).kind, "file");
   assert.equal(classifyRequest(req("https://x/video.mp4?range=hd", { ct: "video/mp4", len: "2097152" })).kind, "file");
+  assert.equal(classifyRequest(req("https://x/range-rover.mp4?token=abc", { ct: "video/mp4", len: "2097152" })).kind, "file");
 
   // Manifests are unaffected by range query params.
   assert.equal(classifyRequest(req("https://x/master.m3u8?range=100-200")).kind, "hls");
@@ -126,7 +130,6 @@ test("chunk path patterns are rejected on the file branch without affecting norm
     "https://x/segment_12.mp4",
     "https://x/chunk-stream0-00001.mp4",
     "https://x/frag-1-v1-a1.mp4",
-    "https://x/video_seg_3.mp4",
     "https://x/chunk/42.mp4",
     "https://x/seg/12",
   ]) {
@@ -136,6 +139,9 @@ test("chunk path patterns are rejected on the file branch without affecting norm
   // Normal full videos and manifests remain allowed.
   assert.equal(classifyRequest(req("https://x/segments/full-movie.mp4", { ct: "video/mp4", len: "2000000" })).kind, "file");
   assert.equal(classifyRequest(req("https://x/chunks-of-ice.webm", { ct: "video/webm", len: "2000000" })).kind, "file");
+  for (const url of ["https://x/Segment_1_Intro.mp4", "https://x/lecture-chunk-2.mp4", "https://x/fragment-of-memory.mp4"]) {
+    assert.equal(classifyRequest(req(url, { ct: "video/mp4", len: "2000000" })).kind, "file", `expected a file for ${url}`);
+  }
   assert.equal(classifyRequest(req("https://x/chunk-0.m3u8")).kind, "hls");
   assert.equal(classifyRequest(req("https://x/seg-1.mpd")).kind, "dash");
 });
@@ -179,4 +185,10 @@ test("classifyRequest reuses parsedUrl without extra URL parses", () => {
   } finally {
     globalThis.URL = OriginalURL;
   }
+});
+
+test("LL-HLS blocking playlist reloads are not listed; the playlist itself is", () => {
+  assert.equal(classifyRequest(req("https://x/live/720p.m3u8?_HLS_msn=12&_HLS_part=0")), null);
+  assert.equal(classifyRequest(req("https://x/live/720p.m3u8?_HLS_skip=YES")), null);
+  assert.equal(classifyRequest(req("https://x/live/master.m3u8?token=abc")).kind, "hls");
 });
