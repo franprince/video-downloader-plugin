@@ -167,7 +167,7 @@ class FetchThumbnailTest(unittest.TestCase):
     def test_blocks_non_public_dns_and_literals_without_connecting(self):
         connect_calls = []
 
-        def fail_connect(*args, **kwargs):
+        def fail_connect(*args, **_kwargs):
             connect_calls.append(args)
             raise AssertionError("socket.create_connection must not be called")
 
