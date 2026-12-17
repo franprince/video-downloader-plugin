@@ -39,6 +39,7 @@ function makeNavigationHarness({
 } = {}) {
   const tabs = new TabStore();
   const clearedThumbnails = [];
+  const thumbnailCalls = [];
   const cancelledProbeIds = [];
   const matchCalls = [];
   const probeCalls = [];
@@ -85,7 +86,9 @@ function makeNavigationHarness({
   probeController = createProbeController({
     tabs,
     getTab: async (tabId) => ({ id: tabId, url: currentTabUrl, title: tabTitle }),
-    addThumbnail: async () => {},
+    addThumbnail: async (tabId, key) => {
+      thumbnailCalls.push([tabId, key]);
+    },
     collectCookies: async () => [],
     helper,
     checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
@@ -106,6 +109,7 @@ function makeNavigationHarness({
     probeController,
     navigationController,
     clearedThumbnails,
+    thumbnailCalls,
     cancelledProbeIds,
     matchCalls,
     probeCalls,
@@ -614,14 +618,14 @@ test("lifecycle handlers execute teardown side effects in exact order and respec
   // Main-frame commit
   assert.equal(
     controller.onCommitted({ tabId: 1, frameId: 0, url: VIDEO_A }),
-    `check:${VIDEO_A}`,
+    `route:${VIDEO_A}`,
   );
   assert.deepEqual(events, [
     ["thumbnailCache.clear", 1],
     ["matchScheduler.cancelTab", 1],
     ["probeController.cancelTab", 1],
     ["tabs.reset", 1],
-    ["checkSite", 1, 0, VIDEO_A],
+    ["probeController.onRouteTransition", 1, 0, VIDEO_A],
   ]);
   assert.equal(controller.getLastUrl(1, 0), VIDEO_A);
 
@@ -716,8 +720,186 @@ test("lifecycle handlers execute teardown side effects in exact order and respec
       },
     },
   });
-  assert.equal(withoutCancelFrame.onCommitted({ tabId: 3, frameId: 0, url: ARTICLE }), undefined);
+  assert.equal(withoutCancelFrame.onCommitted({ tabId: 3, frameId: 0, url: ARTICLE }), ARTICLE);
   assert.equal(withoutCancelFrame.onCommitted({ tabId: 3, frameId: 4, url: EMBED_1 }), EMBED_1);
   assert.equal(withoutCancelFrame.onHistoryStateUpdated({ tabId: 3, frameId: 0, url: FEED }), FEED);
   assert.doesNotThrow(() => withoutCancelFrame.onTabRemoved(3));
+
+  const withoutOnRouteTransition = createNavigationController({
+    probeController: {
+      cancelTab() {},
+    },
+    checkSite(tabId, frameId, url) {
+      return `check:${tabId}:${frameId}:${url}`;
+    },
+  });
+  assert.equal(
+    withoutOnRouteTransition.onCommitted({ tabId: 4, frameId: 0, url: ARTICLE }),
+    `check:4:0:${ARTICLE}`,
+  );
+});
+
+test("main-frame onCommitted defers early streams during in-flight match on a supported site and dispatches site probe immediately", async () => {
+  const pendingMatches = new Map();
+  const pendingProbes = new Map();
+  const {
+    tabs,
+    probeController,
+    navigationController,
+    thumbnailCalls,
+    probeCalls,
+  } = makeNavigationHarness({
+    initialTabUrl: VIDEO_A,
+    matchImpl: (url) => {
+      const d = deferred();
+      pendingMatches.set(url, d);
+      return d.promise;
+    },
+    probeImpl: (payload) => {
+      const d = deferred();
+      pendingProbes.set(payload.url, d);
+      return d.promise;
+    },
+  });
+
+  const commitPromise = navigationController.onCommitted({ tabId: 1, frameId: 0, url: VIDEO_A });
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+
+  // Two HLS streams arrive while site match is in flight (would otherwise fill both per-tab probe slots).
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_NEW, size: null }, {});
+  await tick();
+
+  assert.deepEqual(changed, []);
+  assert.equal(thumbnailCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+
+  // Site match resolves -> site probe dispatches immediately with 0 stream probes and 0 wasted thumbnails.
+  pendingMatches.get(VIDEO_A).resolve("Youtube");
+  await tick();
+
+  assert.deepEqual(changed, [1]);
+  assert.equal(thumbnailCalls.length, 0);
+  assert.deepEqual(
+    probeCalls.map((p) => ({ url: p.url, kind: p.kind })),
+    [{ url: VIDEO_A, kind: "site" }],
+  );
+
+  pendingProbes.get(VIDEO_A).resolve({ info: okInfo({ title: "Video A" }) });
+  await commitPromise;
+  await tick();
+
+  assert.equal(thumbnailCalls.length, 0);
+  assert.equal(probeCalls.length, 1);
+  assert.equal(tabs.get(1, VIDEO_A).status, "ready");
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [VIDEO_A]);
+});
+
+test("main-frame onCommitted flushes and probes deferred streams once when match returns no extractor", async () => {
+  const pendingMatches = new Map();
+  const {
+    tabs,
+    probeController,
+    navigationController,
+    thumbnailCalls,
+    probeCalls,
+  } = makeNavigationHarness({
+    initialTabUrl: ARTICLE,
+    matchImpl: (url) => {
+      const d = deferred();
+      pendingMatches.set(url, d);
+      return d.promise;
+    },
+  });
+
+  const commitPromise = navigationController.onCommitted({ tabId: 1, frameId: 0, url: ARTICLE });
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_NEW, size: null }, {});
+  await tick();
+
+  assert.deepEqual(changed, []);
+  assert.equal(thumbnailCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+
+  // Match returns no extractor -> deferred streams flush once, fetch thumbnails, and probe.
+  pendingMatches.get(ARTICLE).resolve(null);
+  await commitPromise;
+
+  assert.ok(changed.includes(1));
+  assert.deepEqual(thumbnailCalls, [[1, STREAM_OLD], [1, STREAM_NEW]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_OLD, STREAM_NEW]);
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, false);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, false);
+  assert.equal(tabs.get(1, STREAM_OLD).status, "ready");
+  assert.equal(tabs.get(1, STREAM_NEW).status, "ready");
+});
+
+test("superseded main-frame onCommitted does not flush deferred streams after second navigation or tab removal", async () => {
+  const pendingMatches = new Map();
+  const {
+    tabs,
+    probeController,
+    navigationController,
+    thumbnailCalls,
+    probeCalls,
+    setTabUrl,
+  } = makeNavigationHarness({
+    initialTabUrl: ARTICLE,
+    matchImpl: (url) => {
+      const d = deferred();
+      pendingMatches.set(url, d);
+      return d.promise;
+    },
+  });
+
+  // Case 1: Second main-frame onCommitted interrupts first in-flight commit.
+  const commit1 = navigationController.onCommitted({ tabId: 1, frameId: 0, url: ARTICLE });
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+
+  setTabUrl(VIDEO_B);
+  const commit2 = navigationController.onCommitted({ tabId: 1, frameId: 0, url: VIDEO_B });
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_NEW, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_OLD), undefined);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+
+  // First commit's match resolves to null while second commit is still in flight -> must NOT flush.
+  pendingMatches.get(ARTICLE).resolve(null);
+  await commit1;
+  assert.equal(thumbnailCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+
+  // Second commit matches VIDEO_B -> stream stays deferred, only VIDEO_B is probed.
+  await tick();
+  pendingMatches.get(VIDEO_B).resolve("Youtube");
+  await commit2;
+  assert.equal(thumbnailCalls.length, 0);
+  assert.deepEqual(probeCalls.map((p) => p.url), [VIDEO_B]);
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+
+  // Case 2: onTabRemoved interrupts an in-flight main-frame commit.
+  probeCalls.length = 0;
+  setTabUrl(FEED);
+  const commit3 = navigationController.onCommitted({ tabId: 2, frameId: 0, url: FEED });
+  await probeController.onStreamFound(2, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  assert.equal(tabs.get(2, STREAM_OLD).deferred, true);
+
+  navigationController.onTabRemoved(2);
+  pendingMatches.get(FEED).resolve(null);
+  await commit3;
+
+  assert.equal(tabs.get(2, STREAM_OLD), undefined);
+  assert.equal(thumbnailCalls.length, 0);
+  assert.equal(probeCalls.length, 0);
 });

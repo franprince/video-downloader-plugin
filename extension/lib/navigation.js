@@ -134,6 +134,9 @@ export function createNavigationController({
       resetTabUrls(tabId, url);
       clearTabState(tabId, { cancelProbes: true });
       tabs?.reset(tabId);
+      if (probeController?.onRouteTransition) {
+        return probeController.onRouteTransition(d);
+      }
       return checkSite?.(tabId, frameId, url);
     }
     return teardownSubframeRoute(d);
