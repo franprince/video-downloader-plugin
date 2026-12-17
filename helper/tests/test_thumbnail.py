@@ -18,7 +18,6 @@ from bvd.netguard import clear_dns_cache, clear_failed_addr_cache
 from bvd.thumbnail import (
     MAX_REDIRECTS,
     MAX_THUMBNAIL_BYTES,
-    _ThumbnailConnectionPool,
     close_thumbnail_pool,
     fetch_thumbnail,
 )
@@ -691,7 +690,7 @@ class FetchThumbnailTest(unittest.TestCase):
                     self.assertEqual(len(accepted), 2)
 
     def test_pool_enforces_per_host_total_and_ttl_limits(self):
-        pool = _ThumbnailConnectionPool(max_per_host=2, max_total=3, idle_timeout=10.0)
+        pool = http_fetch.PinnedConnectionPool(max_per_host=2, max_total=3, idle_timeout=10.0)
 
         def make_fake_conn(addr="93.184.216.34"):
             conn = mock.Mock()

@@ -4,7 +4,6 @@ import base64
 import http.client
 import string
 import threading
-import time  # noqa: F401 - preserved for tests patching bvd.thumbnail.time.monotonic
 import urllib.error
 import urllib.parse
 
@@ -14,7 +13,6 @@ from .http_fetch import (
     _close_connection,
     _connection_header_tokens,
     _get_default_https_context,
-    _is_idle_socket_alive,  # noqa: F401 - preserved for tests patching bvd.thumbnail._is_idle_socket_alive
     _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
 )
@@ -30,8 +28,6 @@ DEFAULT_TIMEOUT = 5.0
 _READ_CHUNK_BYTES = 16 * 1024
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _ACCEPT_HEADER = "image/webp,image/png,image/jpeg,image/gif"
-
-_ThumbnailConnectionPool = PinnedConnectionPool
 
 
 def _user_agent() -> str:
@@ -68,7 +64,7 @@ def _get_request_headers() -> tuple[tuple[str, str], ...]:
         return headers
 
 
-_THUMBNAIL_POOL = _ThumbnailConnectionPool()
+_THUMBNAIL_POOL = PinnedConnectionPool()
 
 
 def close_thumbnail_pool() -> None:
