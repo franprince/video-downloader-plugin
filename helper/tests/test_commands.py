@@ -288,9 +288,8 @@ class ValidationTest(unittest.TestCase):
     def test_rejects_invalid_height_values(self):
         invalid_heights = (True, False, 0, -1, -1080, "1080", "1080,ext:webm", 1080.5, [1080], {"height": 1080})
         for bad_height in invalid_heights:
-            with self.subTest(height=bad_height):
-                with self.assertRaises(ValueError):
-                    build_download_cmd(site(height=bad_height), None, Path("/tmp/x"), False)
+            with self.subTest(height=bad_height), self.assertRaises(ValueError):
+                build_download_cmd(site(height=bad_height), None, Path("/tmp/x"), False)
 
     def test_accepts_positive_integer_and_none_height(self):
         cmd_none = build_download_cmd(site(height=None), None, Path("/tmp/x"), False)
@@ -444,6 +443,53 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(extra, {"User-Agent": "UA/1"})
         self.assertIsNone(ref)
 
+    def test_sanitize_referer_handles_none_and_invalid_target_urls(self):
+        # target_url=None skips target checks and preserves path/query while stripping userinfo/fragment.
+        self.assertEqual(
+            sanitize_referer("https://user:pass@example.com:443/watch?v=1#frag", None),
+            "https://example.com/watch?v=1",
+        )
+        # Empty, non-string, malformed, or non-HTTP(S) target_url values return None.
+        for bad_target in (
+            "",
+            123,
+            "not-a-url",
+            "http://[::1",
+            "https://example.com:badport/video.mp4",
+            "file:///etc/passwd",
+            "ftp://example.com/video.mp4",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(target_url=bad_target):
+                self.assertIsNone(sanitize_referer("https://example.com/page?a=1", bad_target))
+
+    def test_dual_invalid_urls_never_match_as_same_origin(self):
+        captured = {
+            "Referer": "https://origin-a.test/private/watch?token=secret",
+            "Origin": "https://origin-a.test",
+            "User-Agent": "UA/1",
+        }
+        invalid_pairs = (
+            ("", ""),
+            ("not-a-url", "not-a-url"),
+            ("http://[::1", "http://[::1"),
+            ("file:///tmp/a.m3u8", "file:///tmp/a.m3u8"),
+            ("ftp://example.com/a", "ftp://example.com/a"),
+        )
+        for first_url, second_url in invalid_pairs:
+            with self.subTest(first_url=first_url, second_url=second_url):
+                self.assertEqual(
+                    sanitize_headers_for_target(captured, first_url, second_url),
+                    {"User-Agent": "UA/1"},
+                )
+                extra, ref = validate_headers(
+                    captured,
+                    target_url=second_url,
+                    source_url=first_url,
+                )
+                self.assertEqual(extra, {"User-Agent": "UA/1"})
+                self.assertIsNone(ref)
+
 
 class FfmpegGuardPluginTest(unittest.TestCase):
     def setUp(self):
@@ -575,10 +621,12 @@ class FfmpegGuardPluginTest(unittest.TestCase):
                             fake_resp = mock.Mock()
                             fake_resp.url = info["url"]
                             fake_resp.read.return_value = manifest.encode("utf-8")
-                            with mock.patch("yt_dlp.downloader.hls.Cryptodome.AES", None), \
-                                 mock.patch.object(ydl, "urlopen", return_value=fake_resp):
-                                with self.assertRaisesRegex(DownloadError, "Refusing to download network media with ffmpeg"):
-                                    hls_fd.real_download(out, info)
+                            with (
+                                mock.patch("yt_dlp.downloader.hls.Cryptodome.AES", None),
+                                mock.patch.object(ydl, "urlopen", return_value=fake_resp),
+                                self.assertRaisesRegex(DownloadError, "Refusing to download network media with ffmpeg"),
+                            ):
+                                hls_fd.real_download(out, info)
                         else:
                             info = {
                                 "id": name,
@@ -625,9 +673,8 @@ class JsonParsingTest(unittest.TestCase):
 
     def test_parse_json_values_raises_value_error_on_malformed_or_trailing_token(self):
         for bad in ("not json", "{broken", '{"title": "C"} NA'):
-            with self.subTest(text=bad):
-                with self.assertRaises(ValueError):
-                    parse_json_values(bad)
+            with self.subTest(text=bad), self.assertRaises(ValueError):
+                parse_json_values(bad)
 
     def test_decode_json_value_decodes_prefix_and_returns_end_index(self):
         payload = '{"title": "C"} NA'
@@ -637,9 +684,8 @@ class JsonParsingTest(unittest.TestCase):
 
     def test_decode_json_value_raises_value_error_on_invalid_input(self):
         for bad in ("", "   {}", "{broken", "NA"):
-            with self.subTest(text=bad):
-                with self.assertRaises(ValueError):
-                    decode_json_value(bad)
+            with self.subTest(text=bad), self.assertRaises(ValueError):
+                decode_json_value(bad)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import {
   createLiveAnnouncer,
   diffAnnouncements,
   formatBannerMessage,
+  isHelperErrorStatus,
 } from "../lib/announcements.js";
 
 const OK_HELPER = { status: "ok", message: null, fix: null };
@@ -185,7 +186,18 @@ test("initial open with ok emits nothing and with connecting emits a polite stat
   );
 });
 
+test("isHelperErrorStatus classifies helper error and non-error statuses", () => {
+  for (const status of ["missing", "deps", "reconnecting", "stopped"]) {
+    assert.equal(isHelperErrorStatus(status), true, `expected ${status} to be an error status`);
+  }
+  for (const status of ["ok", "connecting", null, undefined, "", "unknown", "ready", 42, {}]) {
+    assert.equal(isHelperErrorStatus(status), false, `expected ${String(status)} not to be an error status`);
+  }
+});
+
 test("formatBannerMessage matches missing, stopped, and deps copy", () => {
+  assert.equal(formatBannerMessage(null), "");
+  assert.equal(formatBannerMessage(undefined), "");
   assert.equal(
     formatBannerMessage({ status: "missing", message: "Helper missing." }),
     "Helper missing. Run this in the brave-video-downloader folder:",
@@ -199,11 +211,19 @@ test("formatBannerMessage matches missing, stopped, and deps copy", () => {
     "The helper stopped unexpectedly.",
   );
   assert.equal(
+    formatBannerMessage({ status: "stopped", message: "   " }),
+    "The helper stopped unexpectedly.",
+  );
+  assert.equal(
     formatBannerMessage({ status: "reconnecting", message: "The helper stopped unexpectedly (Native host has exited)." }),
     "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
   );
   assert.equal(
     formatBannerMessage({ status: "reconnecting", message: "" }),
+    "The helper stopped unexpectedly. Reconnecting…",
+  );
+  assert.equal(
+    formatBannerMessage({ status: "reconnecting", message: "   " }),
     "The helper stopped unexpectedly. Reconnecting…",
   );
   assert.equal(

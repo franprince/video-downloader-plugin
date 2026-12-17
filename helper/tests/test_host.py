@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -131,10 +131,8 @@ class HostTest(unittest.TestCase):
                 if not stream.closed:
                     stream.close()
             for fd in raw_fds:
-                try:
+                with suppress(OSError):
                     os.close(fd)
-                except OSError:
-                    pass
 
     def test_hello(self):
         r = self.reply(self.converse([{"id": 1, "type": "hello"}]), 1)
@@ -394,7 +392,7 @@ class HostTest(unittest.TestCase):
         release_match = threading.Event()
         revealed: list[Path] = []
 
-        def slow_match(url: str) -> str | None:
+        def slow_match(_url: str) -> str | None:
             match_started.set()
             release_match.wait(timeout=2.0)
             return "Vimeo"
@@ -1020,7 +1018,7 @@ class HostTest(unittest.TestCase):
 
     def test_broken_stdout_stops_writer_and_drops_subsequent_frames(self):
         class _BrokenStream:
-            def write(self, data: bytes) -> int:
+            def write(self, _data: bytes) -> int:
                 raise BrokenPipeError("browser closed stdout")
 
             def flush(self) -> None:
@@ -1067,7 +1065,7 @@ class HostTest(unittest.TestCase):
         two_entered = threading.Event()
         release = threading.Event()
 
-        def fake_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+        def fake_run_probe(msg, *_args, **_kwargs):
             with barrier_lock:
                 seen_calls.append(msg)
                 if len(seen_calls) >= 2:
@@ -1156,7 +1154,7 @@ class HostTest(unittest.TestCase):
         release = threading.Event()
         calls: list[dict] = []
 
-        def fake_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+        def fake_run_probe(msg, *_args, **_kwargs):
             calls.append(msg)
             started.set()
             release.wait(timeout=2.0)

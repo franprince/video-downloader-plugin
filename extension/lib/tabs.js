@@ -120,7 +120,7 @@ export class TabStore {
   }
 
   _notifyIfVisible(tabId, item) {
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
+    if (item.source !== "stream" || (!item.deferred && !this.hasSite(tabId))) {
       this._changed(tabId);
     }
   }
@@ -181,21 +181,15 @@ export class TabStore {
     return { pattern, entry: tab?.series?.get(pattern) ?? null };
   }
 
-  _canAdd(tabId, key, source, kind, mediaElement = false) {
+  canAddStream(tabId, url, kind, mediaElement = false) {
     const existing = this._tabs.get(tabId);
-    if (existing?.items.has(key)) return false;
-    if (source === "stream") {
-      if (this._maxStreams <= 0) return false;
-      if (this._seriesState(existing, { source, kind, url: key, mediaElement })?.entry?.confirmed) return false;
-      if (existing && this._streamCount(existing) >= this._maxStreams) {
-        return this._evictionKey(existing, kind) !== null;
-      }
+    if (existing?.items.has(url)) return false;
+    if (this._maxStreams <= 0) return false;
+    if (this._seriesState(existing, { source: "stream", kind, url, mediaElement })?.entry?.confirmed) return false;
+    if (existing && this._streamCount(existing) >= this._maxStreams) {
+      return this._evictionKey(existing, kind) !== null;
     }
     return true;
-  }
-
-  canAddStream(tabId, url, kind, mediaElement = false) {
-    return this._canAdd(tabId, url, "stream", kind, mediaElement);
   }
 
   _add(tabId, item) {
@@ -243,10 +237,11 @@ export class TabStore {
   }
 
   // `title` is the tab title when the stream was found: an SPA can change it later.
-  addStream(tabId, { kind, url, size, headers, pageUrl, title, mediaElement = false }) {
+  addStream(tabId, { kind, url, size, headers, pageUrl, title, mediaElement = false, deferred = false }) {
     return this._add(tabId, baseItem({
       key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "",
       ...(mediaElement ? { mediaElement: true } : {}),
+      deferred: !!deferred,
     }));
   }
 
@@ -377,6 +372,10 @@ export class TabStore {
     this._tabs.delete(tabId);
   }
 
+  tabIds() {
+    return [...this._tabs.keys()];
+  }
+
   hasSite(tabId) {
     const tab = this._tabs.get(tabId);
     if (!tab) return false;
@@ -409,6 +408,7 @@ export class TabStore {
         ready.push(item);
       }
     }
+    if (ready.length > 0) this._changed(tabId);
     return ready;
   }
 }
