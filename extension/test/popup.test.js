@@ -2077,7 +2077,7 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
   assert.equal(livePolite.textContent, "Keynote Stream: Download cancelled");
 });
 
-test("cancelling a merging download preserves the indeterminate Merging… bar, omits speed, and keeps focus", async () => {
+test("cancelling a merging download shows an indeterminate Cancelling… bar, omits speed, and keeps focus", async () => {
   const { doc, list, sent, livePolite, emitState } = await mountPopup();
   const mergingDl = makeDownload("d-merge", {
     state: "merging",
@@ -2094,6 +2094,7 @@ test("cancelling a merging download preserves the indeterminate Merging… bar, 
   assert.ok(cancelBtn);
   assert.equal(cancelBtn.textContent, "Cancel");
   assert.equal(mergingCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(mergingCard.querySelector(".bar").getAttribute("aria-valuetext"), "Merging");
   assert.equal(mergingCard.querySelector(".pct").textContent, "Merging…");
   cancelBtn.focus();
   assert.equal(doc.activeElement, cancelBtn);
@@ -2113,8 +2114,8 @@ test("cancelling a merging download preserves the indeterminate Merging… bar, 
   assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
   assert.equal(bar.className, "bar indeterminate");
   assert.equal(bar.getAttribute("aria-label"), "Cancelling Ocean Documentary");
-  assert.equal(bar.getAttribute("aria-valuetext"), "Merging");
-  assert.equal(cancellingCard.querySelector(".pct").textContent, "Merging…");
+  assert.equal(bar.getAttribute("aria-valuetext"), "Cancelling");
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "Cancelling…");
   assert.equal(cancellingCard.querySelector(".speed"), null);
   assert.equal(livePolite.textContent, "Ocean Documentary: Cancelling…");
 
@@ -2128,6 +2129,7 @@ test("cancelling a merging download preserves the indeterminate Merging… bar, 
   emitState({ downloads: [mergingDl], items: [item] });
   const revertedCard = getCards(list)[0];
   assert.equal(revertedCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(revertedCard.querySelector(".bar").getAttribute("aria-valuetext"), "Merging");
   assert.equal(revertedCard.querySelector(".pct").textContent, "Merging…");
   assert.equal(revertedCard.querySelector("button.danger").textContent, "Cancel");
 });
