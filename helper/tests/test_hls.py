@@ -27,7 +27,12 @@ from bvd.netguard import (
     clear_failed_addr_cache,
     validate_public_url,
 )
-from tests._http_harness import patch_loopback_connect, start_http_server, start_route_server
+from tests._http_harness import (
+    patch_loopback_connect,
+    start_http_server,
+    start_route_server,
+    start_tracking_server,
+)
 
 MEDIA = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n#EXTINF:6.0,\nc.ts\n#EXTINF:4.5,\nd.ts\n"
 
@@ -1103,7 +1108,6 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
         self.addCleanup(close_hls_pool)
 
     def test_keep_alive_reuses_connection_for_probe_hls_and_consecutive_fetch_text(self):
-        accepted = []
         seen_conn_headers = []
         master_body = (
             b"#EXTM3U\n"
@@ -1113,12 +1117,6 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             b"1080.m3u8\n"
         )
         variant_body = (MEDIA + "#EXT-X-ENDLIST\n").encode()
-
-        class CountingServer(http.server.HTTPServer):
-            def get_request(self):
-                sock, addr = super().get_request()
-                accepted.append(addr)
-                return sock, addr
 
         class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1137,7 +1135,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        port = start_http_server(self, KeepAliveHandler, server_cls=CountingServer)
+        server = start_tracking_server(self, KeepAliveHandler)
+        port = server.port
         self.addCleanup(close_hls_pool)
         real_getaddrinfo = socket.getaddrinfo
 
@@ -1157,7 +1156,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             )
             self.assertIsNotNone(res)
             self.assertEqual(res["heights"], [1080, 720])
-            self.assertEqual(len(accepted), 1)
+            self.assertEqual(server.accepted_connections, 1)
 
             # Consecutive fetch_text calls reuse the same pooled connection.
             for i in range(4):
@@ -1169,7 +1168,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                 )
                 self.assertEqual(text, MEDIA + "#EXT-X-ENDLIST\n")
 
-        self.assertEqual(len(accepted), 1)
+        self.assertEqual(server.accepted_connections, 1)
         self.assertEqual(len(seen_conn_headers), 6)
         for hdr in seen_conn_headers:
             self.assertIsNotNone(hdr)
@@ -1177,16 +1176,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             self.assertNotIn("close", hdr.lower())
 
     def test_max_bytes_truncation_closes_socket_without_pooling(self):
-        accepted = []
         mode = {"chunked": False}
-
-        class CountingServer(http.server.ThreadingHTTPServer):
-            daemon_threads = True
-
-            def get_request(self):
-                sock, addr = super().get_request()
-                accepted.append(addr)
-                return sock, addr
 
         class LargeHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1222,14 +1212,15 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        port = start_http_server(self, LargeHandler, server_cls=CountingServer)
+        server = start_tracking_server(self, LargeHandler, threaded=True)
+        port = server.port
         self.addCleanup(close_hls_pool)
 
         with patch_loopback_connect(port), mock.patch("bvd.hls._MAX_BYTES", 64):
             for chunked in (False, True):
                 with self.subTest(chunked=chunked):
                     close_hls_pool()
-                    accepted.clear()
+                    server.accepted.clear()
                     mode["chunked"] = chunked
 
                     truncated = fetch_text(
@@ -1239,7 +1230,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                         pinned_addrs=("93.184.216.34",),
                     )
                     self.assertEqual(len(truncated), 64)
-                    self.assertEqual(len(accepted), 1)
+                    self.assertEqual(server.accepted_connections, 1)
 
                     # Dirty truncated socket must NOT be pooled; next fetch opens a new connection.
                     clean = fetch_text(
@@ -1249,17 +1240,10 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                         pinned_addrs=("93.184.216.34",),
                     )
                     self.assertEqual(clean, "#EXTM3U\n#EXT-X-ENDLIST\n")
-                    self.assertEqual(len(accepted), 2)
+                    self.assertEqual(server.accepted_connections, 2)
 
     def test_cookies_do_not_leak_between_pooled_requests(self):
-        accepted = []
         seen_cookies = []
-
-        class CountingServer(http.server.HTTPServer):
-            def get_request(self):
-                sock, addr = super().get_request()
-                accepted.append(addr)
-                return sock, addr
 
         class CookieHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1278,7 +1262,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        port = start_http_server(self, CookieHandler, server_cls=CountingServer)
+        server = start_tracking_server(self, CookieHandler)
+        port = server.port
         self.addCleanup(close_hls_pool)
 
         cookies = [
@@ -1309,7 +1294,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                 pinned_addrs=("93.184.216.34",),
             )
 
-        self.assertEqual(len(accepted), 1)
+        self.assertEqual(server.accepted_connections, 1)
         self.assertEqual(
             seen_cookies,
             [
@@ -1319,18 +1304,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
         )
 
     def test_stale_pooled_socket_retries_cleanly_once(self):
-        accepted = []
-        server_sockets = []
         drop_next = {"armed": False}
-
-        class TrackingServer(http.server.ThreadingHTTPServer):
-            daemon_threads = True
-
-            def get_request(self):
-                sock, addr = super().get_request()
-                accepted.append(addr)
-                server_sockets.append(sock)
-                return sock, addr
 
         class FlakyHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1351,7 +1325,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        port = start_http_server(self, FlakyHandler, server_cls=TrackingServer)
+        server = start_tracking_server(self, FlakyHandler, threaded=True, record_sockets=True)
+        port = server.port
         self.addCleanup(close_hls_pool)
 
         with patch_loopback_connect(port):
@@ -1360,20 +1335,20 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                 fetch_text(f"http://cdn.example:{port}/1.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
                 "#EXTM3U\n#EXT-X-ENDLIST\n",
             )
-            self.assertEqual(len(accepted), 1)
+            self.assertEqual(server.accepted_connections, 1)
 
             # 2. Server closes socket while idle; acquire discards it and opens fresh connection.
             try:
-                server_sockets[0].shutdown(socket.SHUT_RDWR)
+                server.sockets[0].shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            server_sockets[0].close()
+            server.sockets[0].close()
 
             self.assertEqual(
                 fetch_text(f"http://cdn.example:{port}/2.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
                 "#EXTM3U\n#EXT-X-ENDLIST\n",
             )
-            self.assertEqual(len(accepted), 2)
+            self.assertEqual(server.accepted_connections, 2)
 
             # 3. Server drops reused socket mid-request without replying; single clean retry succeeds.
             drop_next["armed"] = True
@@ -1381,21 +1356,12 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                 fetch_text(f"http://cdn.example:{port}/3.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
                 "#EXTM3U\n#EXT-X-ENDLIST\n",
             )
-            self.assertEqual(len(accepted), 3)
+            self.assertEqual(server.accepted_connections, 3)
 
     def test_cancel_event_aborts_reused_socket_promptly_without_poisoning_pool(self):
-        accepted = []
         stalled_hit = threading.Event()
         release_stall = threading.Event()
         stall_armed = {"value": False}
-
-        class TrackingServer(http.server.ThreadingHTTPServer):
-            daemon_threads = True
-
-            def get_request(self):
-                sock, addr = super().get_request()
-                accepted.append(addr)
-                return sock, addr
 
         class StallOnSecondHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1418,7 +1384,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        port = start_http_server(self, StallOnSecondHandler, server_cls=TrackingServer)
+        server = start_tracking_server(self, StallOnSecondHandler, threaded=True)
+        port = server.port
         self.addCleanup(close_hls_pool)
         self.addCleanup(release_stall.set)
 
@@ -1428,7 +1395,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                 fetch_text(f"http://cdn.example:{port}/warm.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
                 "#EXTM3U\n#EXT-X-ENDLIST\n",
             )
-            self.assertEqual(len(accepted), 1)
+            self.assertEqual(server.accepted_connections, 1)
 
             # 2. Stall on the reused socket and cancel; must abort in < 200ms without retrying.
             stall_armed["value"] = True
@@ -1460,24 +1427,17 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             self.assertFalse(worker.is_alive())
             self.assertIsInstance(outcome.get("exc"), FetchCancelled)
             self.assertLess(elapsed, 0.2)
-            self.assertEqual(len(accepted), 1)
+            self.assertEqual(server.accepted_connections, 1)
 
             # 3. Subsequent request must open a fresh socket (aborted socket was not returned to pool).
             self.assertEqual(
                 fetch_text(f"http://cdn.example:{port}/after.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
                 "#EXTM3U\n#EXT-X-ENDLIST\n",
             )
-            self.assertEqual(len(accepted), 2)
+            self.assertEqual(server.accepted_connections, 2)
 
     def test_redirect_drains_body_strips_host_and_enforces_hop_limit(self):
-        accepted = []
         seen_hosts = []
-
-        class CountingServer(http.server.HTTPServer):
-            def get_request(self):
-                sock, addr = super().get_request()
-                accepted.append(addr)
-                return sock, addr
 
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1516,7 +1476,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        port = start_http_server(self, RedirectHandler, server_cls=CountingServer)
+        server = start_tracking_server(self, RedirectHandler)
+        port = server.port
         self.addCleanup(close_hls_pool)
         real_getaddrinfo = socket.getaddrinfo
 
@@ -1535,7 +1496,7 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             )
             self.assertEqual(text, "#EXTM3U\n#EXT-X-ENDLIST\n")
             self.assertEqual(final_url, f"http://cdn.example:{port}/next%20file.m3u8")
-            self.assertEqual(len(accepted), 1)
+            self.assertEqual(server.accepted_connections, 1)
             self.assertEqual(
                 seen_hosts,
                 [
