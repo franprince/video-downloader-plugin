@@ -1079,6 +1079,274 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
             self.assertEqual(len(proxy._server._active_sockets), 0)
 
 
+class UpstreamResponseFramingTest(unittest.TestCase):
+    """Verify RFC 9112 upstream HTTP response framing validation and keep-alive desync protection."""
+
+    def setUp(self):
+        netguard.clear_dns_cache()
+        netguard.clear_failed_addr_cache()
+        self.addCleanup(netguard.clear_dns_cache)
+        self.addCleanup(netguard.clear_failed_addr_cache)
+        self.proxy = SSRFGuardProxy()
+        self.addCleanup(self.proxy.close)
+        self.auth = _auth_header(self.proxy.url)
+
+    def _raw_get(self, port: int, host: str = "media.example", path: str = "/test", method: str = "GET") -> bytes:
+        req = (
+            f"{method} http://{host}:{port}{path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            return _raw_proxy_request(self.proxy.host, self.proxy.port, req)
+
+    def test_rejects_conflicting_te_and_cl_preventing_keepalive_smuggling(self):
+        first_body = b"A" * 64
+        smuggled_resp = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Length: 15\r\n"
+            b"\r\n"
+            b"SMUGGLED_MARKER"
+        )
+        cl_te_payload = (
+            b"HTTP/1.1 200 OK\r\n"
+            + f"Content-Length: {len(first_body)}\r\n".encode("ascii")
+            + b"Transfer-Encoding: chunked\r\n\r\n"
+            + f"{len(first_body):x}\r\n".encode("ascii") + first_body + b"\r\n"
+            + f"{len(smuggled_resp):x}\r\n".encode("ascii") + smuggled_resp + b"\r\n"
+            + b"0\r\n\r\n"
+        )
+        origin_a = _ScriptedUpstream(lambda conn, _req: conn.sendall(cl_te_payload))
+        self.addCleanup(origin_a.close)
+        origin_b = _ScriptedUpstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nlegit-origin-b")
+        )
+        self.addCleanup(origin_b.close)
+
+        req1 = (
+            f"GET http://origin-a.example:{origin_a.port}/first HTTP/1.1\r\n"
+            f"Host: origin-a.example:{origin_a.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        req2 = (
+            f"GET http://origin-b.example:{origin_b.port}/second HTTP/1.1\r\n"
+            f"Host: origin-b.example:{origin_b.port}\r\n"
+            f"Proxy-Authorization: {self.auth}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
+                sock.settimeout(5)
+                sock.sendall(req1 + req2)
+                raw = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+
+        head, _, _body = raw.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 502 "), head[:120])
+        self.assertIn(b"connection: close", head.lower())
+        self.assertNotIn(b"SMUGGLED_MARKER", raw)
+
+        # A subsequent request on a clean connection still reaches origin-b normally.
+        resp_b = self._raw_get(origin_b.port, host="origin-b.example", path="/second")
+        self.assertTrue(resp_b.startswith(b"HTTP/1.1 200 "), resp_b[:120])
+        self.assertTrue(resp_b.endswith(b"\r\n\r\nlegit-origin-b"), resp_b[-40:])
+
+    def test_rejects_conflicting_content_length_headers(self):
+        cases = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello12345",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 10\r\n\r\nhello12345",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nContent-Length: 6\r\n\r\nhello!",
+        ]
+        current = [b""]
+        upstream = _ScriptedUpstream(lambda conn, _req: conn.sendall(current[0]))
+        self.addCleanup(upstream.close)
+        for payload in cases:
+            with self.subTest(payload=payload[:60]):
+                current[0] = payload
+                resp = self._raw_get(upstream.port)
+                head, _, _ = resp.partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 502 "), head[:120])
+                self.assertIn(b"connection: close", head.lower())
+
+    def test_rejects_non_numeric_and_invalid_content_length_headers(self):
+        invalid_values = [
+            b"abc",
+            b"-5",
+            b"+5",
+            b"",
+            b"   ",
+            b"5, ",
+            b", 5",
+            "５".encode("utf-8"),  # full-width Unicode digit
+        ]
+        current = [b""]
+        upstream = _ScriptedUpstream(lambda conn, _req: conn.sendall(current[0]))
+        self.addCleanup(upstream.close)
+        for cl_val in invalid_values:
+            with self.subTest(cl_val=cl_val):
+                current[0] = b"HTTP/1.1 200 OK\r\nContent-Length: " + cl_val + b"\r\n\r\nhello"
+                resp = self._raw_get(upstream.port)
+                head, _, _ = resp.partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 502 "), head[:120])
+                self.assertIn(b"connection: close", head.lower())
+
+    def test_normalizes_duplicate_identical_content_length_over_keepalive(self):
+        cases = [
+            ("repeated", b"Content-Length: 5\r\nContent-Length: 5\r\n"),
+            ("comma_separated", b"Content-Length: 5, 5\r\n"),
+            ("mixed", b"Content-Length: 5, 5\r\nContent-Length: 5\r\n"),
+        ]
+        responses: list[bytes] = []
+        upstream = _ScriptedUpstream(lambda conn, _req: conn.sendall(responses.pop(0)))
+        self.addCleanup(upstream.close)
+
+        for label, cl_headers in cases:
+            with self.subTest(case=label):
+                responses[:] = [
+                    b"HTTP/1.1 200 OK\r\n" + cl_headers + b"Connection: keep-alive\r\n\r\nhello",
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld",
+                ]
+                with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+                    client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+                    self.addCleanup(client.close)
+
+                    client.request(
+                        "GET",
+                        f"http://media.example:{upstream.port}/first",
+                        headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+                    )
+                    r1 = client.getresponse()
+                    b1 = r1.read()
+                    self.assertEqual(r1.status, 200)
+                    self.assertEqual(b1, b"hello")
+                    self.assertEqual(r1.headers.get_all("Content-Length"), ["5"])
+                    self.assertIsNone(r1.getheader("Transfer-Encoding"))
+                    self.assertEqual(r1.getheader("Connection"), "keep-alive")
+
+                    # Same keep-alive client socket must remain synchronized for request 2.
+                    client.request(
+                        "GET",
+                        f"http://media.example:{upstream.port}/second",
+                        headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+                    )
+                    r2 = client.getresponse()
+                    b2 = r2.read()
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(b2, b"world")
+                    self.assertEqual(r2.headers.get_all("Content-Length"), ["5"])
+
+    def test_no_body_responses_preserve_framing_without_rechunking(self):
+        routes = {
+            b"/asset": b"HTTP/1.1 200 OK\r\nContent-Length: 1234, 1234\r\nConnection: close\r\n\r\n",
+            b"/cached": b"HTTP/1.1 304 Not Modified\r\nContent-Length: 567\r\nConnection: close\r\n\r\n",
+            b"/empty": b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"/hints": b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+        }
+
+        def serve_route(conn, req):
+            path = req.split(b" ", 2)[1]
+            conn.sendall(routes[path])
+
+        upstream = _ScriptedUpstream(serve_route)
+        self.addCleanup(upstream.close)
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(client.close)
+
+            client.request(
+                "HEAD",
+                f"http://media.example:{upstream.port}/asset",
+                headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+            )
+            r_head = client.getresponse()
+            self.assertEqual(r_head.status, 200)
+            self.assertEqual(r_head.read(), b"")
+            self.assertEqual(r_head.headers.get_all("Content-Length"), ["1234"])
+            self.assertIsNone(r_head.getheader("Transfer-Encoding"))
+            self.assertEqual(r_head.getheader("Connection"), "keep-alive")
+
+            client.request(
+                "GET",
+                f"http://media.example:{upstream.port}/cached",
+                headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+            )
+            r_304 = client.getresponse()
+            self.assertEqual(r_304.status, 304)
+            self.assertEqual(r_304.read(), b"")
+            self.assertEqual(r_304.headers.get_all("Content-Length"), ["567"])
+            self.assertIsNone(r_304.getheader("Transfer-Encoding"))
+            self.assertEqual(r_304.getheader("Connection"), "keep-alive")
+
+            client.request(
+                "GET",
+                f"http://media.example:{upstream.port}/empty",
+                headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+            )
+            r_204 = client.getresponse()
+            self.assertEqual(r_204.status, 204)
+            self.assertEqual(r_204.read(), b"")
+            self.assertIsNone(r_204.getheader("Content-Length"))
+            self.assertIsNone(r_204.getheader("Transfer-Encoding"))
+            self.assertEqual(r_204.getheader("Connection"), "keep-alive")
+
+        raw_103 = self._raw_get(upstream.port, path="/hints")
+        head_103, _, body_103 = raw_103.partition(b"\r\n\r\n")
+        self.assertTrue(head_103.startswith(b"HTTP/1.1 103 "), head_103[:120])
+        self.assertNotIn(b"content-length:", head_103.lower())
+        self.assertNotIn(b"transfer-encoding:", head_103.lower())
+        self.assertIn(b"connection: close", head_103.lower())
+        self.assertEqual(body_103, b"")
+
+    def test_aborts_client_when_comma_separated_content_length_body_is_short(self):
+        upstream = _ScriptedUpstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10, 10\r\n\r\nonly")
+        )
+        self.addCleanup(upstream.close)
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
+            client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(client.close)
+            client.request(
+                "GET",
+                f"http://media.example:{upstream.port}/short",
+                headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+            )
+            with self.assertRaises((http.client.HTTPException, OSError)):
+                client.getresponse().read()
+
+    def test_aborts_client_when_upstream_body_exceeds_valid_length(self):
+        # Simulate a response whose read() yields more bytes than valid_length.
+        upstream = _ScriptedUpstream(
+            lambda conn, _req: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1234")
+        )
+        self.addCleanup(upstream.close)
+
+        orig_read = http.client.HTTPResponse.read
+
+        def overlong_read(resp_self, amt=None):
+            data = orig_read(resp_self, amt)
+            return data + b"EXTRA" if data else b""
+
+        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)), \
+             mock.patch.object(http.client.HTTPResponse, "read", overlong_read):
+            client = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
+            self.addCleanup(client.close)
+            client.request(
+                "GET",
+                f"http://media.example:{upstream.port}/overlong",
+                headers={"Host": f"media.example:{upstream.port}", "Proxy-Authorization": self.auth},
+            )
+            with self.assertRaises((http.client.HTTPException, OSError)):
+                client.getresponse().read()
+
+
 class ProxyConnectionCapTest(unittest.TestCase):
     def test_cap_leaves_room_for_many_parallel_downloads(self):
         # Probes and downloads share one proxy; each download uses up to 8 connections (-N 8).
