@@ -233,6 +233,18 @@ export class TabStore {
     return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
   }
 
+  // What to probe again after the helper reconnects: the visible items, plus failed (non-DRM) site
+  // items that a stream now hides, since their failure may only have been the helper being down.
+  reprobeCandidates() {
+    return [...this._tabs.entries()].flatMap(([tabId, tab]) => {
+      const visible = this.items(tabId);
+      const hiddenFailedSites = [...tab.items.values()].filter(
+        (item) => item.source === "site" && !isActiveSite(item) && !visible.includes(item),
+      );
+      return [...visible, ...hiddenFailedSites].map((item) => [tabId, item]);
+    });
+  }
+
   takeDeferredVisibleStreams(tabId) {
     const ready = [];
     for (const item of this.items(tabId)) {

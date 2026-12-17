@@ -1018,3 +1018,27 @@ test("multi-site tab keeps streams hidden while any site is probing or ready and
     [STREAM_1],
   );
 });
+
+test("reprobeAll retries a failed site that a stream hides, so it comes back after the helper does", async () => {
+  let helperUp = false;
+  const { tabs, controller, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      if (payload.url === SITE_A && !helperUp) throw new Error("Helper stopped: not connected");
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  const siteItem = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Vimeo" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.probe(1, siteItem);
+  // The failed site falls back to the stream, which is probed and shown.
+  assert.equal(tabs.get(1, SITE_A).status, "failed");
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_1]);
+
+  helperUp = true;
+  const before = probeCalls.length;
+  await controller.reprobeAll();
+  assert.deepEqual(probeCalls.slice(before).map((p) => p.url), [SITE_A]);
+  assert.equal(tabs.get(1, SITE_A).status, "ready");
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [SITE_A]);
+});

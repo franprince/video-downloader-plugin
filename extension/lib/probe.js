@@ -132,7 +132,7 @@ export function createProbeController({
     const activeItems = [];
     const backgroundItems = [];
     tabs.batch(() => {
-      for (const [tabId, item] of tabs.visibleAllItems()) {
+      for (const [tabId, item] of tabs.reprobeCandidates()) {
         if (item.status === "ready") continue;
         tabs.setProbing(tabId, item.key);
         if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, item]);
