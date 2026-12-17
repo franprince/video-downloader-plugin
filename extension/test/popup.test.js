@@ -55,6 +55,61 @@ function getCards(list) {
   return Array.from(list.querySelectorAll("li.card"));
 }
 
+async function withClipboardAndTimerMocks(options, fn) {
+  const { writeText } = options;
+  const overrideGetSelection = Object.hasOwn(options, "getSelection");
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalGetSelection = overrideGetSelection
+    ? Object.getOwnPropertyDescriptor(globalThis, "getSelection")
+    : undefined;
+  const timers = [];
+
+  try {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText,
+        },
+      },
+    });
+    globalThis.setTimeout = (cb, ms) => {
+      const handle = { fn: cb, ms, cleared: false };
+      timers.push(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      if (handle) handle.cleared = true;
+    };
+    if (overrideGetSelection) {
+      if (options.getSelection === undefined) {
+        delete globalThis.getSelection;
+      } else {
+        globalThis.getSelection = options.getSelection;
+      }
+    }
+
+    return await fn({ timers });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, "navigator", originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    if (overrideGetSelection) {
+      if (originalGetSelection) {
+        Object.defineProperty(globalThis, "getSelection", originalGetSelection);
+      } else {
+        delete globalThis.getSelection;
+      }
+    }
+  }
+}
+
 test("progress ticks patch in place and keep card, img, and cancel button references", async () => {
   const { list, counts, resetCounts, emitState } = await mountPopup();
 
@@ -1018,251 +1073,171 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
 test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and announces politely", async () => {
   const { copyCommand, livePolite, emitState } = await mountPopup();
   const copied = [];
-  const originalNavigator = globalThis.navigator;
-  const originalSetTimeout = globalThis.setTimeout;
-  const originalClearTimeout = globalThis.clearTimeout;
-  const timers = [];
 
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
-      clipboard: {
-        async writeText(text) {
-          copied.push(text);
-        },
+  await withClipboardAndTimerMocks(
+    {
+      async writeText(text) {
+        copied.push(text);
       },
     },
-  });
-  globalThis.setTimeout = (fn, ms) => {
-    const handle = { fn, ms, cleared: false };
-    timers.push(handle);
-    return handle;
-  };
-  globalThis.clearTimeout = (handle) => {
-    if (handle) handle.cleared = true;
-  };
+    async ({ timers }) => {
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        },
+      });
+      assert.equal(copyCommand.textContent, "Copy command");
 
-  try {
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: yt-dlp",
-        fix: "sudo dnf install yt-dlp",
-      },
-    });
-    assert.equal(copyCommand.textContent, "Copy command");
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
 
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
+      assert.deepEqual(copied, ["sudo dnf install yt-dlp"]);
+      assert.equal(copyCommand.textContent, "Copied");
+      assert.equal(livePolite.textContent, "Command copied to clipboard");
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].ms, 2000);
 
-    assert.deepEqual(copied, ["sudo dnf install yt-dlp"]);
-    assert.equal(copyCommand.textContent, "Copied");
-    assert.equal(livePolite.textContent, "Command copied to clipboard");
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].ms, 2000);
-
-    timers[0].fn();
-    assert.equal(copyCommand.textContent, "Copy command");
-  } finally {
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-  }
+      timers[0].fn();
+      assert.equal(copyCommand.textContent, "Copy command");
+    },
+  );
 });
 
 test("Copy command failure shows Copy failed for 2s, alerts assertively, selects command text, and keeps focus", async () => {
   const { doc, bannerFix, copyCommand, livePolite, liveAssertive, emitState } = await mountPopup();
-  const originalNavigator = globalThis.navigator;
-  const originalSetTimeout = globalThis.setTimeout;
-  const originalClearTimeout = globalThis.clearTimeout;
-  const originalGetSelection = globalThis.getSelection;
-  const timers = [];
   const selectedNodes = [];
   let removedAllRanges = 0;
   const addedRanges = [];
 
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
-      clipboard: {
-        async writeText() {
-          throw new DOMException("Clipboard permission denied", "NotAllowedError");
-        },
-      },
-    },
-  });
-  globalThis.setTimeout = (fn, ms) => {
-    const handle = { fn, ms, cleared: false };
-    timers.push(handle);
-    return handle;
-  };
-  globalThis.clearTimeout = (handle) => {
-    if (handle) handle.cleared = true;
-  };
   doc.createRange = () => ({
     selectNodeContents(node) {
       selectedNodes.push(node);
     },
   });
-  globalThis.getSelection = () => ({
-    removeAllRanges() {
-      removedAllRanges++;
-    },
-    addRange(range) {
-      addedRanges.push(range);
-    },
-  });
 
-  try {
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: yt-dlp",
-        fix: "sudo dnf install yt-dlp",
+  await withClipboardAndTimerMocks(
+    {
+      async writeText() {
+        throw new DOMException("Clipboard permission denied", "NotAllowedError");
       },
-    });
-    const codeEl = bannerFix.querySelector("code");
-    livePolite.textContent = "";
-    liveAssertive.textContent = "";
-    copyCommand.focus();
-    assert.equal(doc.activeElement, copyCommand);
+      getSelection: () => ({
+        removeAllRanges() {
+          removedAllRanges++;
+        },
+        addRange(range) {
+          addedRanges.push(range);
+        },
+      }),
+    },
+    async ({ timers }) => {
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        },
+      });
+      const codeEl = bannerFix.querySelector("code");
+      livePolite.textContent = "";
+      liveAssertive.textContent = "";
+      copyCommand.focus();
+      assert.equal(doc.activeElement, copyCommand);
 
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
 
-    assert.equal(copyCommand.textContent, "Copy failed");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
-    assert.equal(liveAssertive.textContent, "Could not copy command");
-    assert.equal(livePolite.textContent, "");
-    assert.deepEqual(selectedNodes, [codeEl]);
-    assert.equal(removedAllRanges, 1);
-    assert.equal(addedRanges.length, 1);
-    assert.equal(doc.activeElement, copyCommand);
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].ms, 2000);
+      assert.equal(copyCommand.textContent, "Copy failed");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+      assert.equal(liveAssertive.textContent, "Could not copy command");
+      assert.equal(livePolite.textContent, "");
+      assert.deepEqual(selectedNodes, [codeEl]);
+      assert.equal(removedAllRanges, 1);
+      assert.equal(addedRanges.length, 1);
+      assert.equal(doc.activeElement, copyCommand);
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].ms, 2000);
 
-    timers[0].fn();
-    assert.equal(copyCommand.textContent, "Copy command");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-    if (originalGetSelection === undefined) {
-      delete globalThis.getSelection;
-    } else {
-      globalThis.getSelection = originalGetSelection;
-    }
-  }
+      timers[0].fn();
+      assert.equal(copyCommand.textContent, "Copy command");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+    },
+  );
 });
 
 test("Copy command failure cancels active Copied timer, works without Selection APIs, and resets on banner updates", async () => {
   const { copyCommand, liveAssertive, emitState } = await mountPopup();
-  const originalNavigator = globalThis.navigator;
-  const originalSetTimeout = globalThis.setTimeout;
-  const originalClearTimeout = globalThis.clearTimeout;
-  const originalGetSelection = globalThis.getSelection;
-  const timers = [];
   let shouldReject = false;
 
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
-      clipboard: {
-        async writeText() {
-          if (shouldReject) {
-            throw new Error("NotAllowedError");
-          }
-        },
+  await withClipboardAndTimerMocks(
+    {
+      async writeText() {
+        if (shouldReject) {
+          throw new Error("NotAllowedError");
+        }
       },
+      getSelection: undefined,
     },
-  });
-  globalThis.setTimeout = (fn, ms) => {
-    const handle = { fn, ms, cleared: false };
-    timers.push(handle);
-    return handle;
-  };
-  globalThis.clearTimeout = (handle) => {
-    if (handle) handle.cleared = true;
-  };
-  delete globalThis.getSelection;
+    async ({ timers }) => {
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        },
+      });
 
-  try {
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: yt-dlp",
-        fix: "sudo dnf install yt-dlp",
-      },
-    });
+      // First click succeeds and starts the 2000ms Copied reset timer
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(copyCommand.textContent, "Copied");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].cleared, false);
 
-    // First click succeeds and starts the 2000ms Copied reset timer
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(copyCommand.textContent, "Copied");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].cleared, false);
+      // Second click within 2000ms fails: cancels prior timer and shows Copy failed even without Selection APIs
+      shouldReject = true;
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(timers[0].cleared, true);
+      assert.equal(copyCommand.textContent, "Copy failed");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+      assert.equal(liveAssertive.textContent, "Could not copy command");
+      assert.equal(timers.length, 2);
+      assert.equal(timers[1].ms, 2000);
+      assert.equal(timers[1].cleared, false);
 
-    // Second click within 2000ms fails: cancels prior timer and shows Copy failed even without Selection APIs
-    shouldReject = true;
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(timers[0].cleared, true);
-    assert.equal(copyCommand.textContent, "Copy failed");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
-    assert.equal(liveAssertive.textContent, "Could not copy command");
-    assert.equal(timers.length, 2);
-    assert.equal(timers[1].ms, 2000);
-    assert.equal(timers[1].cleared, false);
+      // Changing helper.fix resets Copy failed state and cancels its timer
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: ffmpeg",
+          fix: "sudo dnf install ffmpeg",
+        },
+      });
+      assert.equal(timers[1].cleared, true);
+      assert.equal(copyCommand.textContent, "Copy command");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
 
-    // Changing helper.fix resets Copy failed state and cancels its timer
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: ffmpeg",
-        fix: "sudo dnf install ffmpeg",
-      },
-    });
-    assert.equal(timers[1].cleared, true);
-    assert.equal(copyCommand.textContent, "Copy command");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+      // Trigger failure again, then hide banner on helper ok -> resets Copy failed state and timer
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(copyCommand.textContent, "Copy failed");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+      assert.equal(timers.length, 3);
 
-    // Trigger failure again, then hide banner on helper ok -> resets Copy failed state and timer
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(copyCommand.textContent, "Copy failed");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
-    assert.equal(timers.length, 3);
-
-    emitState({ helper: { status: "ok", message: null, fix: null } });
-    assert.equal(timers[2].cleared, true);
-    assert.equal(copyCommand.textContent, "Copy command");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-    if (originalGetSelection === undefined) {
-      delete globalThis.getSelection;
-    } else {
-      globalThis.getSelection = originalGetSelection;
-    }
-  }
+      emitState({ helper: { status: "ok", message: null, fix: null } });
+      assert.equal(timers[2].cleared, true);
+      assert.equal(copyCommand.textContent, "Copy command");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+    },
+  );
 });
 
 test("long card error renders Show details toggle, expands inline, persists across progress ticks, and preserves focus", async () => {
@@ -2779,6 +2754,63 @@ test("completing cancel restores focus to the item row in On this tab instead of
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
 
+test("popup init validates ?tab=<id> against chrome.tabs.get and rejects missing or cross-context tabs", async () => {
+  const valid = await mountPopup({
+    search: "?tab=12",
+    extension: { inIncognitoContext: false },
+    tabs: {
+      get: async (id) => ({ id, incognito: false }),
+    },
+  });
+  assert.deepEqual(valid.sent[0], { type: "subscribe", tabId: 12 });
+
+  const missing = await mountPopup({
+    search: "?tab=999",
+    extension: { inIncognitoContext: false },
+    tabs: {
+      get: async () => {
+        throw new Error("No tab with id: 999");
+      },
+    },
+  });
+  assert.deepEqual(missing.sent[0], { type: "subscribe", tabId: -1 });
+
+  const crossContext = await mountPopup({
+    search: "?tab=42",
+    extension: { inIncognitoContext: false },
+    tabs: {
+      get: async (id) => ({ id, incognito: true }),
+    },
+  });
+  assert.deepEqual(crossContext.sent[0], { type: "subscribe", tabId: -1 });
+
+  let getCalls = 0;
+  for (const badSearch of ["?tab=abc", "?tab=-5", "?tab=", "?tab=1.5"]) {
+    const invalid = await mountPopup({
+      search: badSearch,
+      tabs: {
+        get: async (id) => {
+          getCalls += 1;
+          return { id };
+        },
+      },
+    });
+    assert.deepEqual(invalid.sent[0], { type: "subscribe", tabId: -1 });
+  }
+  assert.equal(getCalls, 0);
+
+  const activeFallback = await mountPopup({
+    search: "",
+    tabs: {
+      query: async () => [{ id: 23 }],
+      get: async () => {
+        throw new Error("should not call chrome.tabs.get without ?tab");
+      },
+    },
+  });
+  assert.deepEqual(activeFallback.sent[0], { type: "subscribe", tabId: 23 });
+});
+
 test("rapid clicks on Download, quality menu, and Retry are deduplicated until the next state update", async () => {
   const { list, sent, emitState } = await mountPopup();
   const itemA = makeItem("dup-a", { title: "Video A" });
@@ -3011,19 +3043,17 @@ test("pendingThumbnails are cleared on disconnect and failed send so thumbnails 
   }
 });
 
-test("pending port reconnect timer is cleared on pagehide and unload", async (t) => {
+test("pending port reconnect timer is cleared on pagehide", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
 
-  for (const eventType of ["pagehide", "unload"]) {
-    const { ports, disconnectPort, window: win } = await mountPopup();
-    assert.equal(ports.length, 1);
+  const { ports, disconnectPort, window: win } = await mountPopup();
+  assert.equal(ports.length, 1);
 
-    disconnectPort(ports[0]);
-    win.dispatch(eventType);
+  disconnectPort(ports[0]);
+  win.dispatch("pagehide");
 
-    t.mock.timers.tick(10_000);
-    assert.equal(ports.length, 1, `should not reconnect after ${eventType}`);
-  }
+  t.mock.timers.tick(10_000);
+  assert.equal(ports.length, 1, "should not reconnect after pagehide");
 });
 test("a click while the port is down reconnects and sends the click on the new port", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

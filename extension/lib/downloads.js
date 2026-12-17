@@ -14,13 +14,43 @@ function serializeForStorage(download) {
   return rest;
 }
 
+function isStorageArea(candidate) {
+  return Boolean(candidate && typeof candidate.get === "function" && typeof candidate.set === "function");
+}
+
+export function createMemoryStorage() {
+  const data = new Map();
+  return {
+    async get(key) {
+      return data.has(key) ? { [key]: structuredClone(data.get(key)) } : {};
+    },
+    async set(items) {
+      for (const [key, value] of Object.entries(items)) {
+        data.set(key, structuredClone(value));
+      }
+    },
+  };
+}
+
+export function selectDownloadStorage({
+  inIncognitoContext = Boolean(globalThis.chrome?.extension?.inIncognitoContext),
+  storage = globalThis.chrome?.storage,
+} = {}) {
+  if (inIncognitoContext) {
+    return isStorageArea(storage?.session) ? storage.session : createMemoryStorage();
+  }
+  return isStorageArea(storage?.local) ? storage.local : createMemoryStorage();
+}
+
 export function resolveDownloadHeight(item, height) {
   return height ?? item?.info?.heights?.[0] ?? null;
 }
 
 export class DownloadStore {
-  constructor({ storage, now = Date.now }) {
-    this._storage = storage;
+  constructor({ storage, now = Date.now, inIncognitoContext } = {}) {
+    this._storage = storage ?? selectDownloadStorage(
+      inIncognitoContext === undefined ? {} : { inIncognitoContext },
+    );
     this._now = now;
     this._downloads = new Map();
     this._listeners = [];

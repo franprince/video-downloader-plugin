@@ -1295,18 +1295,38 @@ function handlePopupClose() {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("pagehide", handlePopupClose);
-  window.addEventListener("unload", handlePopupClose);
+}
+
+async function resolveInitialTabId() {
+  // ?tab=<id> lets the popup be opened as a normal page for debugging.
+  const rawTab = new URLSearchParams(location.search).get("tab");
+  if (rawTab !== null) {
+    if (!rawTab.trim()) return -1;
+    const override = Number(rawTab);
+    if (!Number.isInteger(override) || override < 0) return -1;
+    try {
+      const tab = await chrome.tabs.get(override);
+      const inIncognitoContext = chrome.extension?.inIncognitoContext;
+      if (
+        !tab ||
+        tab.id !== override ||
+        (typeof inIncognitoContext === "boolean" &&
+          typeof tab.incognito === "boolean" &&
+          tab.incognito !== inIncognitoContext)
+      ) {
+        return -1;
+      }
+      return tab.id;
+    } catch {
+      return -1;
+    }
+  }
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab?.id ?? -1;
 }
 
 async function init() {
-  // ?tab=<id> lets the popup be opened as a normal page for debugging.
-  const override = Number(new URLSearchParams(location.search).get("tab"));
-  if (override) {
-    tabId = override;
-  } else {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    tabId = tab?.id ?? -1;
-  }
+  tabId = await resolveInitialTabId();
   connectPort();
 }
 

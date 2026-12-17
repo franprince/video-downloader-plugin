@@ -109,6 +109,12 @@ export class TabStore {
     this._listeners.forEach((fn) => fn(tabId));
   }
 
+  _notifyIfVisible(tabId, item) {
+    if (item.source !== "stream" || !this.hasSite(tabId)) {
+      this._changed(tabId);
+    }
+  }
+
   batch(fn) {
     this._batchDepth++;
     try {
@@ -121,6 +127,11 @@ export class TabStore {
         for (const tabId of tabs) this._changed(tabId);
       }
     }
+  }
+
+  // A tab with no items is dropped, unless it remembers chunk series or evictions for this page.
+  _dropIfEmpty(tabId, tab) {
+    if (tab.items.size === 0 && !tab.series?.size && !tab.evictions) this._tabs.delete(tabId);
   }
 
   _streamCount(tab) {
@@ -150,20 +161,22 @@ export class TabStore {
   }
 
   // Numbered chunks (".../720p/12.m4v", "00013.mp4") look like whole files one at a time; three
-  // URLs on a tab that differ only by their last number are taken as a series of chunks.
+  // URLs on a tab that differ only by their last number are taken as a series of chunks. Files a
+  // <video> element loads itself (lesson-1.mp4, lesson-2.mp4, …) are never chunks: players fetch
+  // chunks by script.
   _seriesState(tab, item) {
-    if (item.source !== "stream" || item.kind !== "file") return null;
+    if (item.source !== "stream" || item.kind !== "file" || item.mediaElement) return null;
     const pattern = seriesPattern(item.url);
     if (!pattern) return null;
     return { pattern, entry: tab?.series?.get(pattern) ?? null };
   }
 
-  _canAdd(tabId, key, source, kind) {
+  _canAdd(tabId, key, source, kind, mediaElement = false) {
     const existing = this._tabs.get(tabId);
     if (existing?.items.has(key)) return false;
     if (source === "stream") {
       if (this._maxStreams <= 0) return false;
-      if (kind === "file" && this._seriesState(existing, { source, kind, url: key })?.entry?.confirmed) return false;
+      if (this._seriesState(existing, { source, kind, url: key, mediaElement })?.entry?.confirmed) return false;
       if (existing && this._streamCount(existing) >= this._maxStreams) {
         return this._evictionKey(existing, kind) !== null;
       }
@@ -171,8 +184,8 @@ export class TabStore {
     return true;
   }
 
-  canAddStream(tabId, url, kind) {
-    return this._canAdd(tabId, url, "stream", kind);
+  canAddStream(tabId, url, kind, mediaElement = false) {
+    return this._canAdd(tabId, url, "stream", kind, mediaElement);
   }
 
   _add(tabId, item) {
@@ -209,15 +222,16 @@ export class TabStore {
     }
     const tab = this._tab(tabId);
     tab.items.set(item.key, item);
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
     return item;
   }
 
   // `title` is the tab title when the stream was found: an SPA can change it later.
-  addStream(tabId, { kind, url, size, headers, pageUrl, title }) {
-    return this._add(tabId, baseItem({ key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "" }));
+  addStream(tabId, { kind, url, size, headers, pageUrl, title, mediaElement = false }) {
+    return this._add(tabId, baseItem({
+      key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "",
+      ...(mediaElement ? { mediaElement: true } : {}),
+    }));
   }
 
   addSite(tabId, { url, pageUrl, referer, extractor, title, frameId = 0 } = {}) {
@@ -244,9 +258,7 @@ export class TabStore {
       return;
     }
     Object.assign(item, { status: "probing", error: null, drm: false, deferred: false });
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
   }
 
   setProbe(tabId, key, { ok, info, error, drm }) {
@@ -255,7 +267,7 @@ export class TabStore {
     if (!item) return;
     if (ok && info.isPlaylist) {
       tab.items.delete(key);
-      if (tab.items.size === 0) this._tabs.delete(tabId);
+      this._dropIfEmpty(tabId, tab);
     } else if (ok) {
       Object.assign(item, { status: "ready", info, error: null, drm: false, deferred: false });
       if (item.source === "site") {
@@ -266,9 +278,7 @@ export class TabStore {
     } else {
       Object.assign(item, { status: "failed", error: error || "Couldn't check this video", drm: !!drm, deferred: false });
     }
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
   }
 
   failProbing(error) {
@@ -289,9 +299,7 @@ export class TabStore {
     const nextThumbnail = thumbnail || null;
     if (item.thumbnail === nextThumbnail) return;
     item.thumbnail = nextThumbnail;
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
   }
 
   reset(tabId) {
@@ -301,40 +309,28 @@ export class TabStore {
     if (tab.items.size > 0) this._changed(tabId);
   }
 
-  // A same-document (SPA) navigation: the page changed, but streams it already loaded stay.
-  resetSite(tabId) {
+  _deleteItems(tabId, predicate) {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
     let removed = false;
     for (const [key, item] of tab.items) {
-      if (item.source === "site") {
+      if (predicate(item)) {
         tab.items.delete(key);
         removed = true;
       }
     }
-    if (tab.items.size === 0) this._tabs.delete(tabId);
+    this._dropIfEmpty(tabId, tab);
     if (removed) this._changed(tabId);
+  }
+
+  // A same-document (SPA) navigation: the page changed, but streams it already loaded stay.
+  resetSite(tabId) {
+    this._deleteItems(tabId, (item) => item.source === "site");
   }
 
   // Clears site items belonging to a specific frame (e.g. a subframe navigating independently).
   resetFrame(tabId, frameId) {
-    const tab = this._tabs.get(tabId);
-    if (!tab) return;
-    let removed = false;
-    for (const [key, item] of tab.items) {
-      if (item.source === "site" && item.frameId === frameId) {
-        tab.items.delete(key);
-        removed = true;
-      }
-    }
-    if (tab.items.size === 0) this._tabs.delete(tabId);
-    if (removed) this._changed(tabId);
-  }
-
-  // A main-frame SPA route transition: clears the site items; streams stay (a stream fetched just
-  // before pushState is never requested again).
-  resetRoute(tabId) {
-    this.resetSite(tabId);
+    this._deleteItems(tabId, (item) => item.source === "site" && item.frameId === frameId);
   }
 
   // Updates stored pageUrl metadata after a cosmetic main-frame URL rewrite.
@@ -374,10 +370,6 @@ export class TabStore {
 
   items(tabId) {
     return visibleItems([...(this._tabs.get(tabId)?.items.values() ?? [])]);
-  }
-
-  visibleAllItems() {
-    return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
   }
 
   // What to probe again after the helper reconnects: the visible items, plus failed (non-DRM) site

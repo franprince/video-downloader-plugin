@@ -5,6 +5,7 @@ import {
   broadcastState,
   buildPopupState,
   createBadgeUpdater,
+  createPopupMessageHandler,
   handleCancelRequest,
   handleFetchThumbnailRequest,
   handleRevealRequest,
@@ -12,6 +13,7 @@ import {
   projectDownload,
   projectItem,
   safeThumbnailDataUrl,
+  validateTabId,
 } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { qualityLabel, typeTag } from "../lib/format.js";
@@ -679,55 +681,41 @@ test("handleRevealRequest rejects unknown, unfinished, or pathless downloads wit
   }
 });
 
-test("handleCancelRequest marks cancelling immediately and keeps cancelling when helper.request resolves", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-1", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-
+test("handleCancelRequest delegates to downloadController and posts no popup messages on resolve", async () => {
   const received = [];
+  const warnings = [];
   const port = { postMessage: (msg) => received.push(msg) };
   const popups = new Map([[port, 1]]);
   const calls = [];
-  let stateDuringRequest = null;
-  const helper = {
-    request(type, fields) {
-      stateDuringRequest = downloads.get(fields.downloadId).state;
-      calls.push({ type, fields });
-      return Promise.resolve({ ok: true });
+  const results = [true, false];
+  const downloadController = {
+    cancel(downloadId) {
+      calls.push(downloadId);
+      return Promise.resolve(results.shift());
     },
   };
 
   await handleCancelRequest({
-    downloads,
-    helper,
+    downloadController,
     popups,
     port,
     msg: { type: "cancel", downloadId: "dl-1" },
-    warn: () => {},
+    warn: (...args) => warnings.push(args),
+  });
+  await handleCancelRequest({
+    downloadController,
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-2" },
+    warn: (...args) => warnings.push(args),
   });
 
-  assert.equal(stateDuringRequest, "cancelling");
-  assert.equal(downloads.get("dl-1").state, "cancelling");
-  assert.deepEqual(calls, [{ type: "cancel", fields: { downloadId: "dl-1" } }]);
+  assert.deepEqual(calls, ["dl-1", "dl-2"]);
   assert.deepEqual(received, []);
+  assert.deepEqual(warnings, []);
 });
 
-test("handleCancelRequest reverts cancelling state and posts cancel_error to requesting port on rejection", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-42", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-  downloads.apply({ event: "merging", downloadId: "dl-42" });
-
+test("handleCancelRequest posts cancel_error only to requesting port and warns once on rejection", async () => {
   const received = [];
   const otherReceived = [];
   const warnings = [];
@@ -737,55 +725,66 @@ test("handleCancelRequest reverts cancelling state and posts cancel_error to req
     [port, 1],
     [otherPort, 1],
   ]);
-  const helper = {
-    request: () => Promise.reject(new Error("Helper disconnected")),
+  const calls = [];
+  const downloadController = {
+    cancel(downloadId) {
+      calls.push(downloadId);
+      return Promise.reject(new Error("Helper disconnected"));
+    },
   };
 
   await handleCancelRequest({
-    downloads,
-    helper,
+    downloadController,
     popups,
     port,
     msg: { type: "cancel", downloadId: "dl-42" },
     warn: (...args) => warnings.push(args),
   });
 
-  assert.equal(downloads.get("dl-42").state, "merging");
+  assert.deepEqual(calls, ["dl-42"]);
   assert.deepEqual(received, [{ type: "cancel_error", downloadId: "dl-42", message: "Helper disconnected" }]);
   assert.deepEqual(otherReceived, []);
   assert.equal(warnings.length, 1);
+
+  await handleCancelRequest({
+    downloadController: { cancel: () => Promise.reject({}) },
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-43" },
+    warn: (...args) => warnings.push(args),
+  });
+
+  assert.deepEqual(received[1], {
+    type: "cancel_error",
+    downloadId: "dl-43",
+    message: "Could not cancel download",
+  });
+  assert.deepEqual(otherReceived, []);
+  assert.equal(warnings.length, 2);
 });
 
-test("handleCancelRequest reverts state and prunes disconnected port when cancel fails", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-99", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
+test("handleCancelRequest prunes disconnected port when cancel fails", async () => {
   const brokenPort = {
     postMessage() {
       throw new Error("Disconnected");
     },
   };
   const popups = new Map([[brokenPort, 1]]);
-  const helper = {
-    request: () => Promise.reject(new Error("Cancel timed out")),
+  const warnings = [];
+  const downloadController = {
+    cancel: () => Promise.reject(new Error("Cancel timed out")),
   };
 
   await handleCancelRequest({
-    downloads,
-    helper,
+    downloadController,
     popups,
     port: brokenPort,
     msg: { type: "cancel", downloadId: "dl-99" },
-    warn: () => {},
+    warn: (...args) => warnings.push(args),
   });
 
-  assert.equal(downloads.get("dl-99").state, "downloading");
   assert.equal(popups.has(brokenPort), false);
+  assert.equal(warnings.length, 1);
 });
 
 test("createBadgeUpdater deduplicates identical badge text per tab and resets on clear()", async () => {
@@ -1080,49 +1079,211 @@ test("handleFetchThumbnailRequest skips postMessage when port is absent from pop
   assert.equal(called, 0);
 });
 
-test("handleCancelRequest skips helper.request when markCancelling returns false", async () => {
+test("validateTabId validates tab existence and incognito context", async () => {
+  const getCalls = [];
+  const tabsById = new Map([
+    [5, { id: 5, incognito: false }],
+    [9, { id: 9, incognito: true }],
+  ]);
+  const getTab = async (id) => {
+    getCalls.push(id);
+    if (!tabsById.has(id)) throw new Error(`No tab with id: ${id}`);
+    return tabsById.get(id);
+  };
+
+  assert.equal(await validateTabId(5, { getTab, inIncognitoContext: false }), true);
+  assert.equal(await validateTabId(9, { getTab, inIncognitoContext: true }), true);
+  assert.equal(await validateTabId(9, { getTab, inIncognitoContext: false }), false);
+  assert.equal(await validateTabId(5, { getTab, inIncognitoContext: true }), false);
+  assert.equal(await validateTabId(99, { getTab, inIncognitoContext: false }), false);
+
+  const callsBeforeInvalid = getCalls.length;
+  for (const invalid of [-1, NaN, 1.5, null, undefined, "5"]) {
+    assert.equal(await validateTabId(invalid, { getTab, inIncognitoContext: false }), false);
+  }
+  assert.equal(getCalls.length, callsBeforeInvalid);
+});
+
+test("createPopupMessageHandler validates tabId on subscribe, download, and reprobe", async () => {
+  const tabs = new TabStore();
+  tabs.addSite(5, {
+    url: "https://example.com/normal",
+    pageUrl: "https://example.com/normal",
+    referer: null,
+    extractor: "Generic",
+  });
+  tabs.addSite(9, {
+    url: "https://example.com/private",
+    pageUrl: "https://example.com/private",
+    referer: null,
+    extractor: "Generic",
+  });
+
+  const startedDownloads = [];
+  const probed = [];
   const storage = { get: async () => ({}), set: async () => {} };
   const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-done", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-  downloads.apply({ event: "done", downloadId: "dl-done", path: "/tmp/done.mp4" });
+  const helper = { status: { status: "ok", message: null, fix: null }, request: async () => ({ ok: true }) };
+  const popups = new Map();
+  const stateFor = (tabId, items = tabs.items(tabId)) =>
+    buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
 
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-cancelling", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
+  const knownTabs = new Map([
+    [5, { id: 5, incognito: false }],
+    [9, { id: 9, incognito: true }],
+  ]);
+
+  const handlePopup = createPopupMessageHandler({
+    popups,
+    tabs,
+    downloads,
+    helper,
+    fetchedThumbnails: new Map(),
+    stateFor,
+    startDownload: (tabId, key, height) => startedDownloads.push({ tabId, key, height }),
+    retry: () => {},
+    probe: (tabId, item, opts) => probed.push({ tabId, key: item.key, opts }),
+    startHelper: () => {},
+    getTab: async (id) => {
+      if (!knownTabs.has(id)) throw new Error(`No tab with id: ${id}`);
+      return knownTabs.get(id);
+    },
+    inIncognitoContext: false,
   });
-  downloads.markCancelling("dl-cancelling");
 
   const received = [];
   const port = { postMessage: (msg) => received.push(msg) };
-  const popups = new Map([[port, 1]]);
+  popups.set(port, null);
+
+  // 1. Subscribing to a valid normal tab succeeds and returns its items.
+  await handlePopup(port, { type: "subscribe", tabId: 5 });
+  assert.equal(popups.get(port), 5);
+  assert.equal(received.at(-1).items.length, 1);
+  assert.equal(received.at(-1).items[0].key, "https://example.com/normal");
+
+  // 2. Subscribing to a cross-context Private tab returns empty items and binds to -1.
+  await handlePopup(port, { type: "subscribe", tabId: 9 });
+  assert.equal(popups.get(port), -1);
+  assert.deepEqual(received.at(-1).items, []);
+
+  // 3. Subscribing to a non-existent tab returns empty items without throwing.
+  await handlePopup(port, { type: "subscribe", tabId: 404 });
+  assert.equal(popups.get(port), -1);
+  assert.deepEqual(received.at(-1).items, []);
+
+  // 4. Download and reprobe refuse cross-context and non-existent tabIds.
+  await handlePopup(port, { type: "download", tabId: 9, key: "https://example.com/private", height: 1080 });
+  await handlePopup(port, { type: "download", tabId: 404, key: "https://example.com/missing", height: 1080 });
+  await handlePopup(port, { type: "reprobe", tabId: 9, key: "https://example.com/private" });
+  await handlePopup(port, { type: "reprobe", tabId: 404, key: "https://example.com/missing" });
+  assert.deepEqual(startedDownloads, []);
+  assert.deepEqual(probed, []);
+
+  // 5. Download and reprobe succeed for a valid same-context tabId.
+  await handlePopup(port, { type: "download", tabId: 5, key: "https://example.com/normal", height: 720 });
+  await handlePopup(port, { type: "reprobe", tabId: 5, key: "https://example.com/normal" });
+  assert.deepEqual(startedDownloads, [{ tabId: 5, key: "https://example.com/normal", height: 720 }]);
+  assert.deepEqual(probed, [{ tabId: 5, key: "https://example.com/normal", opts: { priority: true } }]);
+
+  // 6. Port disconnecting before subscribe resolves is not re-added or sent state.
+  let resolveSlowTab;
+  const slowPortMessages = [];
+  const slowPort = { postMessage: (msg) => slowPortMessages.push(msg) };
+  popups.set(slowPort, null);
+  const slowHandler = createPopupMessageHandler({
+    popups,
+    tabs,
+    downloads,
+    helper,
+    fetchedThumbnails: new Map(),
+    stateFor,
+    startDownload: () => {},
+    retry: () => {},
+    probe: () => {},
+    startHelper: () => {},
+    getTab: () => new Promise((resolve) => { resolveSlowTab = resolve; }),
+    inIncognitoContext: false,
+  });
+  const pendingSub = slowHandler(slowPort, { type: "subscribe", tabId: 5 });
+  popups.delete(slowPort);
+  resolveSlowTab({ id: 5, incognito: false });
+  await pendingSub;
+  assert.equal(popups.has(slowPort), false);
+  assert.deepEqual(slowPortMessages, []);
+});
+
+test("createPopupMessageHandler delegates download, cancel, and retry to downloadController and replies on dropped requests", async () => {
+  const tabs = new TabStore();
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  const helper = { status: { status: "ok", message: null, fix: null }, request: async () => ({ ok: true }) };
+  const popups = new Map();
+  const stateFor = (tabId, items = tabs.items(tabId)) =>
+    buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
+
   const calls = [];
-  const helper = {
-    request(type, fields) {
-      calls.push({ type, fields });
-      return Promise.resolve({ ok: true });
+  let startResult = null;
+  let retryResult = false;
+  const downloadController = {
+    async startDownload(tabId, key, height) {
+      calls.push({ op: "download", tabId, key, height });
+      return startResult;
+    },
+    cancel(downloadId) {
+      calls.push({ op: "cancel", downloadId });
+      return Promise.resolve();
+    },
+    retry(downloadId) {
+      calls.push({ op: "retry", downloadId });
+      return retryResult;
     },
   };
 
-  for (const downloadId of ["dl-unknown", "dl-done", "dl-cancelling"]) {
-    await handleCancelRequest({
-      downloads,
-      helper,
-      popups,
-      port,
-      msg: { type: "cancel", downloadId },
-      warn: () => {},
-    });
-  }
+  const handlePopup = createPopupMessageHandler({
+    popups,
+    tabs,
+    downloads,
+    downloadController,
+    helper,
+    fetchedThumbnails: new Map(),
+    stateFor,
+    probe: () => {},
+    startHelper: () => {},
+    getTab: async (id) => ({ id, incognito: false }),
+    inIncognitoContext: false,
+  });
 
-  assert.deepEqual(calls, []);
-  assert.deepEqual(received, []);
+  const received = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  popups.set(port, 5);
+
+  // Dropped download posts state back to release popup's double-click guard.
+  await handlePopup(port, { type: "download", tabId: 5, key: "k1", height: 1080 });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].type, "state");
+
+  // Accepted download does not send an extra state reply.
+  startResult = { downloadId: "dl-1" };
+  await handlePopup(port, { type: "download", tabId: 5, key: "k1", height: 1080 });
+  assert.equal(received.length, 1);
+
+  // Cancel delegates to downloadController.cancel.
+  await handlePopup(port, { type: "cancel", downloadId: "dl-1" });
+
+  // Dropped retry posts state back; accepted retry does not.
+  await handlePopup(port, { type: "retry", downloadId: "dl-1" });
+  assert.equal(received.length, 2);
+  retryResult = true;
+  await handlePopup(port, { type: "retry", downloadId: "dl-1" });
+  assert.equal(received.length, 2);
+
+  assert.deepEqual(calls, [
+    { op: "download", tabId: 5, key: "k1", height: 1080 },
+    { op: "download", tabId: 5, key: "k1", height: 1080 },
+    { op: "cancel", downloadId: "dl-1" },
+    { op: "retry", downloadId: "dl-1" },
+    { op: "retry", downloadId: "dl-1" },
+  ]);
 });
 
 test("handleCancelRequest delegates to downloadController and posts cancel_error on rejection", async () => {

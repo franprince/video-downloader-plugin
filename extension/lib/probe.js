@@ -116,12 +116,12 @@ export function createProbeController({
 
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
-    if (!tabs.canAddStream(tabId, media.url, media.kind)) return;
+    if (!tabs.canAddStream(tabId, media.url, media.kind, media.mediaElement)) return;
     const tab = await getTab(tabId).catch(() => null);
     if (!tab) return;
     const item = tabs.addStream(tabId, {
       kind: media.kind, url: media.url, size: media.size, headers, pageUrl: tab.url,
-      title: tab.title,
+      title: tab.title, mediaElement: media.mediaElement,
     });
     if (!item) return;
     if (tabs.hasSite(tabId)) {
