@@ -531,6 +531,15 @@ class PlaceFileTest(unittest.TestCase):
             return real_link(src, dst)
         return link
 
+    def test_exdev_placement_succeeds_when_the_filesystem_refuses_chmod(self):
+        src = self.src_dir / "src.mp4"
+        src.write_bytes(b"video")
+        with mock.patch("bvd.downloads.os.link", side_effect=self._exdev_from_src(os.link)), \
+             mock.patch("bvd.downloads.shutil.copymode", side_effect=PermissionError(1, "Operation not permitted")):
+            placed = place_file(src, self.dl, "Clip")
+        self.assertEqual(placed.read_bytes(), b"video")
+        self.assertEqual([p.name for p in self.dl.iterdir()], ["Clip.mp4"])
+
     def test_concurrent_exdev_same_stem_preserves_bytes_and_distinct_paths(self):
         payloads = [bytes([0x41 + i]) * (128 * 1024) for i in range(4)]
         sources = []

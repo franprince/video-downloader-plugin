@@ -292,7 +292,9 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
     try:
         os.close(fd)
         shutil.copyfile(src, partial)
-        shutil.copymode(src, partial)
+        # Some filesystems (FAT, some network mounts) refuse chmod; the copy is still good.
+        with contextlib.suppress(OSError):
+            shutil.copymode(src, partial)
         while True:
             target = unique_path(directory, stem)
             try:
