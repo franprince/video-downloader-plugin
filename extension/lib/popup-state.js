@@ -1,10 +1,11 @@
 // Projects internal TabStore and DownloadStore records to the fields read by the
 // popup and filters state broadcasts to subscribed popup ports.
 
+import { validateTabId } from "./tab-id.js";
 import { safeThumbnailDataUrl } from "./thumbnail.js";
 import { isLocalOrPrivateUrl, parseHttpUrl } from "./url.js";
 
-export { safeThumbnailDataUrl };
+export { safeThumbnailDataUrl, validateTabId };
 
 export function projectItem(item) {
   return {
@@ -203,26 +204,6 @@ export function handleFetchThumbnailRequest({
     sendReply(url, dataUrl);
     return dataUrl;
   });
-}
-
-export async function validateTabId(tabId, { getTab, inIncognitoContext } = {}) {
-  if (!Number.isInteger(tabId) || tabId < 0 || typeof getTab !== "function") {
-    return false;
-  }
-  try {
-    const tab = await getTab(tabId);
-    if (!tab || tab.id !== tabId) return false;
-    if (
-      typeof inIncognitoContext === "boolean" &&
-      typeof tab.incognito === "boolean" &&
-      tab.incognito !== inIncognitoContext
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function createPopupMessageHandler({

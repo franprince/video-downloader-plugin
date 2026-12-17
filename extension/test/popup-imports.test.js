@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import * as popupState from "../lib/popup-state.js";
 import * as request from "../lib/request.js";
+import * as tabId from "../lib/tab-id.js";
 import * as thumbnail from "../lib/thumbnail.js";
 import * as url from "../lib/url.js";
 
@@ -57,6 +58,7 @@ test("popup static ES module graph excludes psl-data.js, request.js, and popup-s
   assert.ok(graph.has("popup/popup.js"), "graph should include popup/popup.js");
   assert.ok(graph.has("lib/url.js"), "graph should include lib/url.js");
   assert.ok(graph.has("lib/thumbnail.js"), "graph should include lib/thumbnail.js");
+  assert.ok(graph.has("lib/tab-id.js"), "graph should include lib/tab-id.js");
 
   for (const forbidden of ["lib/psl-data.js", "lib/request.js", "lib/popup-state.js"]) {
     assert.equal(
@@ -67,11 +69,15 @@ test("popup static ES module graph excludes psl-data.js, request.js, and popup-s
   }
 });
 
-test("url.js and thumbnail.js are leaf modules with no static imports", () => {
+test("url.js, thumbnail.js, and tab-id.js are leaf modules with no static imports", () => {
   assert.deepEqual([...walkStaticModuleGraph(path.join(EXTENSION_DIR, "lib/url.js"))], ["lib/url.js"]);
   assert.deepEqual(
     [...walkStaticModuleGraph(path.join(EXTENSION_DIR, "lib/thumbnail.js"))],
     ["lib/thumbnail.js"],
+  );
+  assert.deepEqual(
+    [...walkStaticModuleGraph(path.join(EXTENSION_DIR, "lib/tab-id.js"))],
+    ["lib/tab-id.js"],
   );
 });
 
@@ -79,4 +85,5 @@ test("request.js and popup-state.js re-export the extracted helpers identically"
   assert.strictEqual(request.parseHttpUrl, url.parseHttpUrl);
   assert.strictEqual(request.isLocalOrPrivateUrl, url.isLocalOrPrivateUrl);
   assert.strictEqual(popupState.safeThumbnailDataUrl, thumbnail.safeThumbnailDataUrl);
+  assert.strictEqual(popupState.validateTabId, tabId.validateTabId);
 });
