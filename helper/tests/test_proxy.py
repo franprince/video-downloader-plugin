@@ -1103,11 +1103,11 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             with proxy._server._sockets_lock:
-                if proxy._server._upstream_pool:
+                if proxy._server._upstream_pool._pool:
                     break
             time.sleep(0.01)
         with proxy._server._sockets_lock:
-            pooled = [e.conn.sock for b in proxy._server._upstream_pool.values() for e in b]
+            pooled = [e.conn.sock for b in proxy._server._upstream_pool._pool.values() for e in b]
             self.assertEqual(len(pooled), 1)
             pooled_sock = pooled[0]
             self.assertIn(pooled_sock, proxy._server._active_sockets)
@@ -1115,7 +1115,7 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
         proxy.close()
         self.assertEqual(pooled_sock.fileno(), -1)
         with proxy._server._sockets_lock:
-            self.assertEqual(len(proxy._server._upstream_pool), 0)
+            self.assertEqual(len(proxy._server._upstream_pool._pool), 0)
             self.assertEqual(len(proxy._server._active_sockets), 0)
 
 

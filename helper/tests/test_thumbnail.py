@@ -700,7 +700,7 @@ class FetchThumbnailTest(unittest.TestCase):
             return conn
 
         c1, c2, c3, c4 = (make_fake_conn() for _ in range(4))
-        with mock.patch("bvd.thumbnail._is_idle_socket_alive", return_value=True):
+        with mock.patch("bvd.http_pool._is_idle_socket_alive", return_value=True):
             # Per-host cap of 2 evicts c1 when c3 is released.
             pool.release("https", "a.example", 443, None, c1)
             pool.release("https", "a.example", 443, None, c2)
@@ -715,7 +715,7 @@ class FetchThumbnailTest(unittest.TestCase):
             c2.close.assert_called_once()
 
             # Expired entries are purged on acquire.
-            with mock.patch("bvd.thumbnail.time.monotonic", return_value=1e12):
+            with mock.patch("bvd.http_pool.time.monotonic", return_value=1e12):
                 self.assertIsNone(pool.acquire("https", "c.example", 443, None, ("93.184.216.34",)))
             c5.close.assert_called_once()
 
