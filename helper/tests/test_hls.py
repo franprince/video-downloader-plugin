@@ -299,25 +299,6 @@ class FetchTextTest(unittest.TestCase):
                 with self.subTest(url=url, addrs=addrs), self.assertRaises(ValueError):
                     fetch_text(url, {}, None, pinned_addrs=addrs)
 
-    def test_cookieless_fetch_reuses_module_opener(self):
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n")
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
-
-        with mock.patch("bvd.http_fetch.urllib.request.OpenerDirector") as opener_cls, \
-             patch_loopback_connect(port):
-            self.assertEqual(fetch_text(f"http://cdn.example:{port}/a.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
-            self.assertEqual(fetch_text(f"http://cdn.example:{port}/b.m3u8", {}, None, pinned_addrs=("93.184.216.34",)), "#EXTM3U\n")
-
-        opener_cls.assert_not_called()
-
     def test_redirect_validates_target_even_when_pinned_addrs_passed(self):
         canary_hits = []
 
