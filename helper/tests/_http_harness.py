@@ -1,6 +1,6 @@
 """Shared loopback HTTP server and netguard connection-routing helpers for tests."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import contextlib
 import errno
 import http.server
@@ -85,6 +85,52 @@ def start_tracking_server(
     server = server_cls(("127.0.0.1", 0), handler_cls, record_sockets=record_sockets)
     _start_server(test_case, server)
     return server
+
+
+def make_get_handler(
+    body: bytes | Mapping[str, bytes] | Callable[[str], bytes] = b"",
+    *,
+    status: int = 200,
+    headers: Mapping[str, str] | None = None,
+    protocol_version: str = "HTTP/1.0",
+    keep_alive: bool = False,
+    disable_nagle_algorithm: bool | None = None,
+    on_request: Callable[[http.server.BaseHTTPRequestHandler], None] | None = None,
+) -> type[http.server.BaseHTTPRequestHandler]:
+    """Build a BaseHTTPRequestHandler subclass serving GET responses with silenced logging."""
+    effective_protocol = "HTTP/1.1" if keep_alive else protocol_version
+    effective_disable_nagle = keep_alive if disable_nagle_algorithm is None else disable_nagle_algorithm
+    extra_headers = tuple(headers.items()) if headers is not None else ()
+    extra_header_names = {k.lower() for k, _ in extra_headers}
+
+    class GetHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = effective_protocol
+        disable_nagle_algorithm = effective_disable_nagle
+
+        def do_GET(self):
+            if on_request is not None:
+                on_request(self)
+            if callable(body):
+                payload = body(self.path)
+            elif isinstance(body, Mapping):
+                payload = body[self.path]
+            else:
+                payload = body
+            self.send_response(status)
+            for k, v in extra_headers:
+                self.send_header(k, v)
+            if effective_protocol == "HTTP/1.1" and "content-length" not in extra_header_names:
+                self.send_header("Content-Length", str(len(payload)))
+            if keep_alive and "connection" not in extra_header_names:
+                self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    return GetHandler
 
 
 def start_route_server(

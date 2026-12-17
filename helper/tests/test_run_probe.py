@@ -1,4 +1,3 @@
-import http.server
 import json
 import os
 import sys
@@ -17,6 +16,7 @@ from bvd.hls import fetch_text as real_fetch_text
 from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 from tests._http_harness import (
+    make_get_handler,
     patch_dns,
     patch_loopback_connect,
     start_http_server,
@@ -449,16 +449,7 @@ class RunProbeTest(unittest.TestCase):
         self.assertEqual(seen_env.get("no_proxy"), "")
 
     def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(LIVE_PLAYLIST.encode("utf-8"))
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(self, make_get_handler(LIVE_PLAYLIST.encode("utf-8")))
 
         # Direct HLS probe: req["url"] == selected playlist URL -> 1 DNS lookup total.
         direct_lookups = []
@@ -982,17 +973,13 @@ class HlsFastPathProbeTest(unittest.TestCase):
         received: list[tuple[str, str | None]] = []
         routes: dict[str, bytes] = {}
 
-        class CookieCaptureHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                received.append((self.path, self.headers.get("Cookie")))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(routes[self.path])
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, CookieCaptureHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(
+                routes,
+                on_request=lambda h: received.append((h.path, h.headers.get("Cookie"))),
+            ),
+        )
         routes["/same-master.m3u8"] = (
             f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n"
         ).encode()
