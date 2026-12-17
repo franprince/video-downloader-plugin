@@ -1,0 +1,60 @@
+name: Koma CI
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Koma tests
+    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - run: npm test
+      - name: Test native helper
+        run: |
+          python3 -m venv "$RUNNER_TEMP/koma"
+          source "$RUNNER_TEMP/koma/bin/activate"
+          pip install yt-dlp==2026.10.21
+          python -m unittest discover -s helper/tests -t helper -v
+          bash -n install.sh
+  package:
+    name: Publish Koma
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Publish a private GitHub release for this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="koma-${GITHUB_SHA:0:12}"
+          git archive --format=zip --prefix=koma/ -o koma.zip HEAD extension helper install.sh README.md
+          sha256sum koma.zip > koma.zip.sha256
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release download "$tag" -p koma.zip -D "$RUNNER_TEMP"
+            cmp koma.zip "$RUNNER_TEMP/koma.zip"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes koma.zip koma.zip.sha256
+          fi
