@@ -17,7 +17,7 @@ from bvd.proxy import (
     proxy_env,
     redact_proxy_credentials,
 )
-from tests._http_harness import start_tracking_server
+from tests._http_harness import patch_dns, start_tracking_server
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -178,17 +178,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
         self.addCleanup(upstream.server_close)
 
         real_create_connection = socket.create_connection
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         dns_calls = []
-
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            if host == "cdn.example":
-                dns_calls.append(host)
-                # Return public IP first, loopback if erroneously queried a second time.
-                ip = "93.184.216.34" if len(dns_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
-            return real_getaddrinfo(host, port, *args, **kwargs)
 
         def fake_create_connection(address, *args, **kwargs):
             if address != (self.proxy.host, self.proxy.port):
@@ -198,7 +189,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
             return real_create_connection(address, *args, **kwargs)
 
         auth = _auth_header(self.proxy.url)
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        # Return public IP first, loopback if erroneously queried a second time.
+        with patch_dns({"cdn.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=dns_calls), \
              mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
             conn = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
             try:
@@ -248,16 +240,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
         t.start()
 
         real_create_connection = socket.create_connection
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         dns_calls = []
-
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            if host == "tunnel.example":
-                dns_calls.append(host)
-                ip = "93.184.216.34" if len(dns_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
-            return real_getaddrinfo(host, port, *args, **kwargs)
 
         def fake_create_connection(address, *args, **kwargs):
             if address != (self.proxy.host, self.proxy.port):
@@ -267,7 +251,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             return real_create_connection(address, *args, **kwargs)
 
         auth = _auth_header(self.proxy.url)
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"tunnel.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=dns_calls), \
              mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
             with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
                 sock.sendall(
@@ -1141,11 +1125,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
     def test_dns_cache_hit_normalizes_hostname_and_reuses_result(self):
         calls = []
 
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            calls.append((host, port))
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+        with patch_dns(default_ip="93.184.216.34", recorded_hosts=calls):
             first = netguard.validate_public_url("http://CDN.Example/seg1.ts")
             second = netguard.validate_public_url("https://cdn.example:8443/seg2.ts")
 
@@ -1157,13 +1137,8 @@ class NetguardDnsCacheTest(unittest.TestCase):
         now = [1000.0]
         calls = []
 
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            calls.append(host)
-            ip = "93.184.216.34" if len(calls) == 1 else "93.184.216.35"
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
-
         with mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+             patch_dns({"ttl.example": ["93.184.216.34", "93.184.216.35"]}, recorded_hosts=calls):
             self.assertEqual(netguard.validate_public_url("https://ttl.example/a"), ("93.184.216.34",))
             now[0] += netguard._DNS_CACHE_TTL - 0.5
             self.assertEqual(netguard.validate_public_url("https://ttl.example/b"), ("93.184.216.34",))
@@ -1209,11 +1184,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
             with self.subTest(host=host):
                 calls = []
 
-                def fake_getaddrinfo(h, p, *args, _rv=return_value, **kwargs):
-                    calls.append(h)
-                    return _rv
-
-                with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                with patch_dns({host: return_value}, recorded_hosts=calls):
                     with self.assertRaises(ValueError):
                         netguard.validate_public_url(f"https://{host}/a")
                     with self.assertRaises(ValueError):
@@ -1257,12 +1228,9 @@ class NetguardDnsCacheTest(unittest.TestCase):
             "d.example": "93.184.216.4",
         }
 
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ips[host], port))]
-
         with mock.patch("bvd.netguard._DNS_CACHE_MAX_ENTRIES", 2), \
              mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+             patch_dns(ips):
             netguard.validate_public_url("https://a.example/1")
             now[0] = 1005.0
             netguard.validate_public_url("https://b.example/1")

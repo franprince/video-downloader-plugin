@@ -1,6 +1,6 @@
 """Shared loopback HTTP server and netguard connection-routing helpers for tests."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import contextlib
 import http.server
 import socket
@@ -11,6 +11,7 @@ from unittest import mock
 import bvd.netguard as netguard
 
 DEFAULT_PUBLIC_IPS = ("93.184.216.34", "93.184.216.35")
+_REAL_GETADDRINFO = socket.getaddrinfo
 
 
 def _start_server(
@@ -139,4 +140,75 @@ def patch_loopback_connect(
 
     with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
          mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
+        yield
+
+
+def _make_addrinfo(ip: str, port: int | str | None) -> tuple:
+    resolved_port = port or 80
+    if ":" in ip:
+        return (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, resolved_port, 0, 0))
+    return (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, resolved_port))
+
+
+@contextlib.contextmanager
+def patch_dns(
+    hosts: Mapping[str, object] | None = None,
+    *,
+    suffixes: Mapping[str, object] | None = None,
+    default_ip: object = None,
+    recorded_hosts: list[str] | None = None,
+):
+    """Patch bvd.netguard.socket.getaddrinfo with declarative host/suffix/default rules.
+
+    Each rule value may be:
+    - an IP string (e.g. "93.184.216.34")
+    - a non-empty list of IP strings for sequential per-call responses (clamping at the last IP)
+    - a tuple of IP strings (including ()) for multi-record or empty single-call responses
+    - an empty list or list of raw getaddrinfo 5-tuples
+    - a BaseException instance or subclass to raise (e.g. socket.gaierror(...))
+
+    Lookups for "127.0.0.1" (unless explicitly listed in ``hosts``) and any unmatched host
+    delegate to the unpatched ``socket.getaddrinfo``.
+    """
+    host_map = dict(hosts) if hosts is not None else {}
+    suffix_items = tuple(suffixes.items()) if suffixes is not None else ()
+    seq_counts: dict[str, int] = {}
+    lock = threading.Lock()
+
+    def _resolve_spec(key: str, spec: object, port: int | str | None):
+        if isinstance(spec, BaseException):
+            raise spec
+        if isinstance(spec, type) and issubclass(spec, BaseException):
+            raise spec()
+        if isinstance(spec, str):
+            return [_make_addrinfo(spec, port)]
+        if isinstance(spec, tuple):
+            return [_make_addrinfo(ip, port) for ip in spec]
+        if isinstance(spec, list):
+            if not spec or isinstance(spec[0], tuple):
+                return list(spec)
+            with lock:
+                idx = seq_counts.get(key, 0)
+                seq_counts[key] = idx + 1
+            ip = spec[idx] if idx < len(spec) else spec[-1]
+            return [_make_addrinfo(ip, port)]
+        raise TypeError(f"Unsupported DNS mock spec: {spec!r}")
+
+    def fake_getaddrinfo(host, port=None, *args, **kwargs):
+        if host == "127.0.0.1" and host not in host_map:
+            return _REAL_GETADDRINFO(host, port, *args, **kwargs)
+        if recorded_hosts is not None:
+            with lock:
+                recorded_hosts.append(host)
+        if host in host_map:
+            return _resolve_spec(f"host:{host}", host_map[host], port)
+        if isinstance(host, str):
+            for suffix, spec in suffix_items:
+                if host.endswith(suffix):
+                    return _resolve_spec(f"suffix:{suffix}", spec, port)
+        if default_ip is not None:
+            return _resolve_spec("default", default_ip, port)
+        return _REAL_GETADDRINFO(host, port, *args, **kwargs)
+
+    with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
         yield
