@@ -9,7 +9,6 @@ from .http_pool import (
     _KeepAliveConnectionPool,
     _close_connection,
     _connection_header_tokens,
-    _is_idle_socket_alive,  # noqa: F401 - re-exported for thumbnail/tests
 )
 from .netguard import ConnectCancelled, connect_pinned_with_addr
 

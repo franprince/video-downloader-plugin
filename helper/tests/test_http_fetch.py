@@ -218,7 +218,6 @@ class PinnedConnectionPoolTest(unittest.TestCase):
     def test_thumbnail_and_hls_share_pinned_connection_pool_type(self):
         from bvd import hls, thumbnail
 
-        self.assertIs(thumbnail._ThumbnailConnectionPool, PinnedConnectionPool)
         self.assertIsInstance(thumbnail._THUMBNAIL_POOL, PinnedConnectionPool)
         self.assertIsInstance(hls._HLS_POOL, PinnedConnectionPool)
 
