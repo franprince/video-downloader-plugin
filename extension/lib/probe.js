@@ -24,6 +24,7 @@ export function requestFields(item) {
 
 export function createProbeController({
   tabs, getTab, addThumbnail, collectCookies, helper, checkSite,
+  getTabContext = null,
   activeTabs = createActiveTabTracker(),
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
@@ -34,11 +35,21 @@ export function createProbeController({
     maxConcurrentPerTab,
     maxConcurrentGlobal,
     runProbe: async (tabId, item, { priority, isCancelled, onRequestId }) => {
+      const context = getTabContext ? await getTabContext(tabId).catch(() => null) : null;
+      if (isCancelled()) return null;
       const cookies = await collectCookies({ targetUrl: item.url, pageUrl: item.pageUrl, tabId });
       if (isCancelled()) return null;
+      const payload = {
+        ...requestFields(item),
+        cookies,
+        title: item.source === "stream" ? item.title : null,
+        priority,
+      };
+      if (context?.cookieStoreId !== undefined) payload.cookieStoreId = context.cookieStoreId;
+      if (context?.incognito !== undefined) payload.incognito = context.incognito;
       return helper.request(
         "probe",
-        { ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null, priority },
+        payload,
         { onId: onRequestId },
       );
     },

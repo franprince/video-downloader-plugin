@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCookieStoreCache } from "../lib/cookie-store.js";
+import { createCookieCollector, createCookieStoreCache } from "../lib/cookie-store.js";
 
 test("createCookieStoreCache populates all tabs on first miss and serves subsequent hits from cache", async () => {
   let calls = 0;
@@ -241,4 +241,145 @@ test("regression: getAllCookieStores runs only once for repeated and concurrent 
     assert.equal(await cache.get(tabId), expected);
   }
   assert.equal(calls, 1, "getAllCookieStores must not run more than once for known tabs");
+});
+
+test("createCookieStoreCache runs one follow-up refresh when a tab opens during an in-flight refresh", async () => {
+  let calls = 0;
+  let resolveFirst;
+  let resolveSecond;
+  const cache = createCookieStoreCache({
+    getAllCookieStores: () => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      if (calls === 2) {
+        return new Promise((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return Promise.resolve([
+        { id: "0", tabIds: [1] },
+        { id: "1", tabIds: [2, 3] },
+      ]);
+    },
+  });
+
+  // Tab 1 starts refresh #1.
+  const pNormal = cache.get(1);
+  assert.equal(calls, 1);
+
+  // Private tabs 2 and 3 open while refresh #1 is still pending, plus an unknown tab 99.
+  const pPrivateA = cache.get(2);
+  const pPrivateB = cache.get(3);
+  const pUnknown = cache.get(99);
+  assert.equal(calls, 1);
+
+  // Refresh #1 returns a stale snapshot that only includes tab 1.
+  resolveFirst([{ id: "0", tabIds: [1] }]);
+  assert.equal(await pNormal, "0");
+
+  // All tabs missed in the stale snapshot share one follow-up refresh (#2).
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  resolveSecond([
+    { id: "0", tabIds: [1] },
+    { id: "1", tabIds: [2, 3] },
+  ]);
+
+  assert.equal(await pPrivateA, "1");
+  assert.equal(await pPrivateB, "1");
+  // Unknown tab 99 is still absent after the single follow-up pass and returns null without looping.
+  assert.equal(await pUnknown, null);
+  assert.equal(calls, 2);
+});
+
+test("createCookieStoreCache hasStore verifies active stores freshly and fails closed on errors", async () => {
+  let stores = [
+    { id: "0", tabIds: [1] },
+    { id: "1", tabIds: [10] },
+  ];
+  let fail = false;
+  let calls = 0;
+  const cache = createCookieStoreCache({
+    getAllCookieStores: async () => {
+      calls++;
+      if (fail) throw new Error("cookies API unavailable");
+      return stores;
+    },
+  });
+
+  assert.equal(await cache.hasStore("1"), true);
+  assert.equal(await cache.hasStore("0"), true);
+  assert.equal(await cache.hasStore("missing"), false);
+  assert.equal(calls, 3);
+
+  // Invalid store IDs fail closed without IPC.
+  for (const invalid of [null, undefined, "", 123, {}]) {
+    assert.equal(await cache.hasStore(invalid), false);
+  }
+  assert.equal(calls, 3);
+
+  // When the Private window closes, store "1" disappears.
+  stores = [{ id: "0", tabIds: [1] }];
+  assert.equal(await cache.hasStore("1"), false);
+
+  // API error fails closed.
+  fail = true;
+  assert.equal(await cache.hasStore("0"), false);
+});
+
+test("createCookieCollector falls back to the calling profile (no storeId) when no store resolves, and uses a known store otherwise", async () => {
+  const getAllCalls = [];
+  const cookieStoreCache = createCookieStoreCache({
+    getAllCookieStores: async () => [{ id: "0", tabIds: [1] }],
+  });
+  const collectCookies = createCookieCollector({
+    cookieStoreCache,
+    getAllCookies: async (details) => {
+      getAllCalls.push(details);
+      return [{ name: "sid", value: "normal-secret", domain: "example.com", path: "/", secure: true }];
+    },
+  });
+
+  // Unknown / closed tab, or a retry after a restart (no tab): getAll without storeId, which in
+  // split incognito mode reads the calling worker's own profile (as before store ids existed).
+  for (const tabId of [999, null]) {
+    getAllCalls.length = 0;
+    const cookies = await collectCookies({
+      targetUrl: "https://example.com/video.mp4",
+      pageUrl: "https://example.com/watch",
+      tabId,
+    });
+    assert.equal(cookies.length, 1);
+    assert.ok(getAllCalls.length > 0);
+    for (const call of getAllCalls) assert.equal("storeId" in call, false);
+  }
+
+  // Explicit null storeId (the store lookup failed when the download started) with the tab still
+  // open: the tab's store is looked up again.
+  getAllCalls.length = 0;
+  await collectCookies({
+    targetUrl: "https://example.com/video.mp4",
+    pageUrl: "https://example.com/watch",
+    tabId: 1,
+    cookieStoreId: null,
+  });
+  for (const call of getAllCalls) assert.equal(call.storeId, "0");
+  getAllCalls.length = 0;
+
+  // Known tab -> passes explicit storeId on every getAllCookies call.
+  const normalCookies = await collectCookies({
+    targetUrl: "https://example.com/video.mp4",
+    pageUrl: "https://example.com/watch",
+    tabId: 1,
+  });
+  assert.equal(normalCookies.length, 1);
+  assert.equal(normalCookies[0].value, "normal-secret");
+  assert.ok(getAllCalls.length > 0);
+  for (const call of getAllCalls) {
+    assert.equal(call.storeId, "0");
+  }
 });
