@@ -1138,11 +1138,16 @@ test("createPopupMessageHandler validates tabId on subscribe, download, and repr
     popups,
     tabs,
     downloads,
+    downloadController: {
+      startDownload: async (tabId, key, height) => {
+        startedDownloads.push({ tabId, key, height });
+        return { downloadId: "dl-1" };
+      },
+      retry: () => false,
+    },
     helper,
     fetchedThumbnails: new Map(),
     stateFor,
-    startDownload: (tabId, key, height) => startedDownloads.push({ tabId, key, height }),
-    retry: () => {},
     probe: (tabId, item, opts) => probed.push({ tabId, key: item.key, opts }),
     startHelper: () => {},
     getTab: async (id) => {
@@ -1195,11 +1200,13 @@ test("createPopupMessageHandler validates tabId on subscribe, download, and repr
     popups,
     tabs,
     downloads,
+    downloadController: {
+      startDownload: async () => null,
+      retry: () => false,
+    },
     helper,
     fetchedThumbnails: new Map(),
     stateFor,
-    startDownload: () => {},
-    retry: () => {},
     probe: () => {},
     startHelper: () => {},
     getTab: () => new Promise((resolve) => { resolveSlowTab = resolve; }),
