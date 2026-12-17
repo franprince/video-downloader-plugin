@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createActiveTabTracker } from "../lib/active-tabs.js";
 import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
 import { classifyRequest } from "../lib/media.js";
+import { createNavigationController } from "../lib/navigation.js";
 import { createProbeController } from "../lib/probe.js";
 import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "../lib/request.js";
 import { MAX_STREAMS_PER_TAB, TabStore } from "../lib/tabs.js";
@@ -1657,4 +1658,203 @@ test("the probe slot freed by evicting a stream goes to the manifest that evicte
   assert.equal(cancelledIds.length, 1);
   assert.equal(startedProbes.at(-1).url, STREAM_1);
   assert.equal(startedProbes.length, 3);
+});
+
+test("onStreamFound discards stale streams after onCommitted, cancelTab, or clear during pending getTab and ignores unloaded tabs", async () => {
+  const pendingGetTabs = [];
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    getTab: () => {
+      const d = deferred();
+      pendingGetTabs.push(d);
+      return d.promise;
+    },
+  });
+  const nav = createNavigationController({
+    tabs,
+    probeController: controller,
+  });
+
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+
+  // Case 1: main-frame onCommitted resets the tab while getTab is in flight.
+  const staleNav = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(pendingGetTabs.length, 1);
+  nav.onCommitted({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  pendingGetTabs[0].resolve({ url: OTHER_PAGE, title: "New Page" });
+  await staleNav;
+
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  assert.deepEqual(changed, []);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(probeCalls.length, 0);
+
+  // Case 2: a second full-tab cancelTab during pending getTab still discards (monotonic counter).
+  const staleCancel = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(pendingGetTabs.length, 2);
+  controller.cancelTab(1);
+  pendingGetTabs[1].resolve({ url: OTHER_PAGE, title: "New Page 2" });
+  await staleCancel;
+
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  assert.deepEqual(changed, []);
+  assert.equal(probeCalls.length, 0);
+
+  // Case 3: clear() during pending getTab discards the stale stream.
+  const staleClear = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(pendingGetTabs.length, 3);
+  controller.clear();
+  pendingGetTabs[2].resolve({ url: OTHER_PAGE, title: "After Clear" });
+  await staleClear;
+
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  assert.deepEqual(changed, []);
+  assert.equal(probeCalls.length, 0);
+
+  // Case 4: unloaded or discarded tabs are ignored.
+  const discardedStream = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  const unloadedStream = controller.onStreamFound(2, { kind: "hls", url: STREAM_2, size: null }, {});
+  pendingGetTabs[3].resolve({ url: OTHER_PAGE, title: "Discarded", discarded: true });
+  pendingGetTabs[4].resolve({ url: OTHER_PAGE, title: "Unloaded", status: "unloaded" });
+  await Promise.all([discardedStream, unloadedStream]);
+
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  assert.equal(tabs.get(2, STREAM_2), undefined);
+  assert.deepEqual(changed, []);
+  assert.equal(probeCalls.length, 0);
+
+  // Case 5: scoped cancelTab (site-only or subframe) does not discard a valid stream.
+  const validStream = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  controller.cancelTab(1, { source: "site" });
+  controller.cancelTab(1, { frameId: 5 });
+  pendingGetTabs[5].resolve({ url: OTHER_PAGE, title: "Valid Page" });
+  await validStream;
+
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).pageUrl, OTHER_PAGE);
+  assert.equal(tabs.get(1, STREAM_1).title, "Valid Page");
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+});
+
+test("streams arriving during pending main-frame onRouteTransition to a matching site emit 0 UI flashes and 0 stream probes", async () => {
+  const checkGate = deferred();
+  const {
+    tabs,
+    controller,
+    thumbnails,
+    startedProbes,
+    pendingProbes,
+  } = makeHarness({
+    deferredProbes: true,
+    maxConcurrentPerTab: 2,
+    checkSiteImpl: async ({ tabs: store, controller: ctrl, tabId, url }) => {
+      await checkGate.promise;
+      const item = store.addSite(tabId, { url, pageUrl: url, referer: null, extractor: "Youtube" });
+      if (item) await ctrl.probe(tabId, item);
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+
+  // Start main-frame SPA route transition to SITE_B (clears SITE_A synchronously, awaits checkSite).
+  const navPromise = controller.onRouteTransition({ tabId: 1, frameId: 0, url: SITE_B });
+  assert.equal(tabs.hasSite(1), false);
+
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+
+  // Two streams arrive while checkSite is still pending: neither should flash in UI or launch probes.
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+  await tick();
+
+  assert.deepEqual(changed, []);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(startedProbes.length, 0);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+
+  // Destination matches SITE_B: site probe starts immediately with full concurrency slots and streams stay deferred.
+  checkGate.resolve();
+  await tick();
+  assert.deepEqual(startedProbes.map((p) => ({ url: p.url, kind: p.kind })), [
+    { url: SITE_B, kind: "site" },
+  ]);
+  assert.deepEqual(changed, [1]);
+
+  pendingProbes.get(SITE_B).resolve({ info: okInfo({ title: "Site B" }) });
+  await navPromise;
+
+  assert.equal(thumbnails.length, 0);
+  assert.equal(startedProbes.length, 1);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [SITE_B]);
+});
+
+test("streams arriving during pending main-frame onRouteTransition to a non-matching route suppress UI flashes until flushed", async () => {
+  const checkGate = deferred();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    tabTitle: "Live",
+    checkSiteImpl: async () => {
+      await checkGate.promise;
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+
+  const navPromise = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  assert.equal(tabs.hasSite(1), false);
+
+  const events = [];
+  tabs.onChange((tabId) => events.push(`change:${tabId}`));
+
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  // Zero onChange flashes, thumbnails, or probes while main-frame checkSite is pending.
+  assert.deepEqual(events, []);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+
+  // Non-matching route finishes: takeDeferredVisibleStreams emits onChange and flushes both streams once.
+  checkGate.resolve();
+  await navPromise;
+
+  assert.ok(events.includes("change:1"), "expected onChange when deferred streams flush");
+  assert.deepEqual(thumbnails, [[1, STREAM_1], [1, STREAM_2]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1, STREAM_2]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+  assert.equal(tabs.get(1, STREAM_2).deferred, false);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+});
+
+test("reprobeAll defers streams while a main-frame onRouteTransition is pending", async () => {
+  const checkGate = deferred();
+  const { tabs, controller, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    checkSiteImpl: async () => {
+      await checkGate.promise;
+    },
+  });
+
+  tabs.addStream(1, { kind: "hls", url: STREAM_1, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "S1" });
+  tabs.setProbe(1, STREAM_1, { ok: false, error: "Helper disconnected", drm: false });
+
+  const navPromise = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+
+  await controller.reprobeAll();
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+
+  checkGate.resolve();
+  await navPromise;
+
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
 });

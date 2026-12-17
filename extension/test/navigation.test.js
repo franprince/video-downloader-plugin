@@ -291,16 +291,19 @@ test("main-frame SPA route transition keeps streams fetched before it (as develo
   pendingProbes.get(STREAM_OLD).resolve({ info: okInfo({ title: "Old Stream" }) });
   await oldStreamPromise;
 
-  // A new stream sniffed AFTER the transition started (while checkSite is still in-flight) must survive.
+  // A new stream sniffed AFTER the transition started (while checkSite is still in-flight) is deferred until checkSite finishes.
   const newStreamPromise = probeController.onStreamFound(1, { kind: "hls", url: STREAM_NEW, size: null }, {});
   await tick();
   assert.ok(tabs.get(1, STREAM_NEW));
+  assert.equal(tabs.get(1, STREAM_NEW).deferred, true);
+  assert.equal(pendingProbes.has(STREAM_NEW), false);
 
   pendingMatches.get(FEED).resolve(null);
-  await navPromise;
+  await tick();
+  assert.equal(pendingProbes.has(STREAM_NEW), true);
 
   pendingProbes.get(STREAM_NEW).resolve({ info: okInfo({ title: "New Stream" }) });
-  await newStreamPromise;
+  await Promise.all([navPromise, newStreamPromise]);
 
   assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_OLD, STREAM_NEW]);
   assert.equal(tabs.get(1, STREAM_NEW).status, "ready");
