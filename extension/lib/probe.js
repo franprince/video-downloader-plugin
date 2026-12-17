@@ -120,21 +120,6 @@ export function createProbeController({
     await probeStream(tabId, item);
   }
 
-  async function onHistoryStateUpdated(d) {
-    if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
-    let navGen = null;
-    if (d.frameId === 0) {
-      navGen = nextNavGen++;
-      navGenerations.set(d.tabId, navGen);
-      cancelTab(d.tabId, { source: "site" });
-      tabs.resetSite(d.tabId);
-    }
-    await checkSite(d.tabId, d.frameId, d.url);
-    if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
-      await flushDeferredStreams(d.tabId);
-    }
-  }
-
   // A real same-document route change in a frame. In the main frame this is what develop did for
   // any history update: drop the site rows and site probes, keep the streams (one fetched just
   // before pushState is never requested again), recheck, and release streams if no site is left.
@@ -198,7 +183,6 @@ export function createProbeController({
 
   return {
     onStreamFound,
-    onHistoryStateUpdated,
     onRouteTransition,
     flushDeferredStreams,
     probe,
