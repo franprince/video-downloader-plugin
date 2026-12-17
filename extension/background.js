@@ -17,6 +17,7 @@ import {
   handleCancelRequest,
   handleFetchThumbnailRequest,
   handleRevealRequest,
+  postToPopup,
 } from "./lib/popup-state.js";
 import { createProbeController } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
@@ -262,7 +263,7 @@ function handlePopup(port, msg) {
   switch (msg.type) {
     case "subscribe":
       popups.set(port, msg.tabId);
-      port.postMessage(stateFor(msg.tabId));
+      postToPopup(popups, port, stateFor(msg.tabId));
       break;
     case "download":
       downloadController.startDownload(msg.tabId, msg.key, msg.height);

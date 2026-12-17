@@ -22,6 +22,7 @@ from bvd.thumbnail import (
     fetch_thumbnail,
 )
 from tests._http_harness import (
+    patch_dns,
     patch_loopback_connect,
     start_http_server,
     start_tracking_server,
@@ -159,17 +160,9 @@ class FetchThumbnailTest(unittest.TestCase):
 
         port = start_http_server(self, OkHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
         getaddrinfo_calls = []
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "rebind.example":
-                getaddrinfo_calls.append(host)
-                ip = "93.184.216.34" if len(getaddrinfo_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"rebind.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=getaddrinfo_calls), \
              patch_loopback_connect(port):
             data_url = fetch_thumbnail(f"http://rebind.example:{port}/thumb.png")
 
@@ -274,14 +267,7 @@ class FetchThumbnailTest(unittest.TestCase):
 
         port = start_http_server(self, ChainHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
-
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "public.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"public.example": "93.184.216.34"}), \
              patch_loopback_connect(port):
             # Exactly MAX_REDIRECTS (3) hops succeeds without carrying cookies.
             data_url = fetch_thumbnail(f"http://public.example:{port}/{MAX_REDIRECTS}")
@@ -339,7 +325,6 @@ class FetchThumbnailTest(unittest.TestCase):
 
         port = start_http_server(self, ChainHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
         wrapped_hostnames = []
 
         class FakeSSLContext:
@@ -352,12 +337,7 @@ class FetchThumbnailTest(unittest.TestCase):
                 wrapped_hostnames.append(server_hostname)
                 return sock
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "public.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"public.example": "93.184.216.34"}), \
              patch_loopback_connect(port), \
              mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()) as create_ctx:
@@ -576,15 +556,8 @@ class FetchThumbnailTest(unittest.TestCase):
         port = server.port
         self.addCleanup(close_thumbnail_pool)
 
-        real_getaddrinfo = socket.getaddrinfo
-
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "public.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
         expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"public.example": "93.184.216.34"}), \
              patch_loopback_connect(port):
             self.assertEqual(fetch_thumbnail(f"http://public.example:{port}/start/old.png"), expected)
             self.assertEqual(server.accepted_connections, 1)
