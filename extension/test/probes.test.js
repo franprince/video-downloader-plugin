@@ -469,3 +469,59 @@ test("manual priority reprobe bypasses global concurrency cap and forwards prior
     { tabId: 3, url: "https://t3/1.m3u8", priority: true },
   );
 });
+
+test("cancelTab with source and frameId filters cancels only matching frame probes and preserves main-frame, sibling, and stream probes", async () => {
+  const { scheduler, started, pending, cancelled, results } = makeProbeScheduler({
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+    startRequestId: 50,
+  });
+
+  const mainSite = { ...siteItem("https://yt/main"), frameId: 0 };
+  const frame5Active = { ...siteItem("https://vimeo/f5-a"), frameId: 5 };
+  const frame5Queued = { ...siteItem("https://vimeo/f5-b"), frameId: 5 };
+  const frame8Queued = { ...siteItem("https://vimeo/f8-a"), frameId: 8 };
+  const streamQueued = item("https://cdn/1.m3u8");
+
+  const pMain = scheduler.enqueue(1, mainSite);
+  const pF5A = scheduler.enqueue(1, frame5Active);
+  const pF5B = scheduler.enqueue(1, frame5Queued);
+  const pF8 = scheduler.enqueue(1, frame8Queued);
+  const pStream = scheduler.enqueue(1, streamQueued);
+
+  assert.equal(scheduler.activeCount(1), 2);
+  assert.equal(scheduler.queuedCount(1), 3);
+
+  scheduler.cancelTab(1, { source: "site", frameId: 5 });
+
+  // Only frame 5's active probe (id 51) is cancelled; frame 5's queued probe is dropped;
+  // main-frame site (id 50) stays active, and frame 8 drains into the freed slot.
+  assert.deepEqual(cancelled, [51]);
+  assert.equal(scheduler.activeCount(1), 2);
+  assert.equal(scheduler.queuedCount(1), 1);
+  assert.deepEqual(started.map((s) => s.url), [
+    "https://yt/main",
+    "https://vimeo/f5-a",
+    "https://vimeo/f8-a",
+  ]);
+  assert.equal(pending.has("https://vimeo/f5-b"), false);
+
+  await pF5B;
+  pending.get("https://vimeo/f5-a").resolve({ info: { title: "stale" } });
+  await pF5A;
+  assert.equal(results.length, 0);
+
+  pending.get("https://yt/main").resolve({ info: { title: "main" } });
+  pending.get("https://vimeo/f8-a").resolve({ info: { title: "f8" } });
+  await tick();
+  pending.get("https://cdn/1.m3u8").resolve({ info: { title: "stream" } });
+  await Promise.all([pMain, pF8, pStream]);
+
+  assert.deepEqual(results.map((r) => r.key), [
+    "https://yt/main",
+    "https://vimeo/f8-a",
+    "https://cdn/1.m3u8",
+  ]);
+  assert.equal(scheduler.activeCount(1), 0);
+  assert.equal(scheduler.queuedCount(1), 0);
+});

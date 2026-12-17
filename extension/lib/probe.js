@@ -29,7 +29,8 @@ export function createProbeController({
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
 }) {
-  const navGenerations = new Map(); // tabId -> number
+  const navGenerations = new Map(); // tabId -> Map<frameId, number>
+  const pendingMainRoutes = new Map(); // tabId -> navGen
   let nextNavGen = 1;
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
@@ -76,6 +77,7 @@ export function createProbeController({
 
   function clear() {
     navGenerations.clear();
+    pendingMainRoutes.clear();
     scheduler.clear();
   }
 
@@ -101,6 +103,7 @@ export function createProbeController({
   }
 
   function flushDeferredStreams(tabId) {
+    if (pendingMainRoutes.has(tabId)) return Promise.resolve([]);
     const items = tabs.takeDeferredVisibleStreams(tabId);
     return Promise.all(items.map((item) => probeStream(tabId, item)));
   }
@@ -110,7 +113,10 @@ export function createProbeController({
   }
 
   function cancelTab(tabId, options) {
-    if (!options?.source) navGenerations.delete(tabId);
+    if (!options?.source && options?.frameId == null) {
+      navGenerations.delete(tabId);
+      pendingMainRoutes.delete(tabId);
+    }
     scheduler.cancelTab(tabId, options);
   }
 
@@ -136,17 +142,31 @@ export function createProbeController({
   // before pushState is never requested again), recheck, and release streams if no site is left.
   // In a subframe only that frame's site rows go; its streams are released the same way.
   async function onRouteTransition(d) {
-    let navGen = null;
-    if (d.frameId === 0) {
-      navGen = nextNavGen++;
-      navGenerations.set(d.tabId, navGen);
+    const frameId = d.frameId ?? 0;
+    const navGen = nextNavGen++;
+    if (frameId === 0) {
+      navGenerations.set(d.tabId, new Map([[0, navGen]]));
+      pendingMainRoutes.set(d.tabId, navGen);
       cancelTab(d.tabId, { source: "site" });
       tabs.resetSite(d.tabId);
     } else {
-      tabs.resetFrame(d.tabId, d.frameId);
+      let frames = navGenerations.get(d.tabId);
+      if (!frames) {
+        frames = new Map();
+        navGenerations.set(d.tabId, frames);
+      }
+      frames.set(frameId, navGen);
+      cancelTab(d.tabId, { source: "site", frameId });
+      tabs.resetFrame(d.tabId, frameId);
     }
-    await checkSite(d.tabId, d.frameId, d.url);
-    const current = d.frameId !== 0 || navGenerations.get(d.tabId) === navGen;
+    try {
+      await checkSite(d.tabId, frameId, d.url);
+    } finally {
+      if (frameId === 0 && pendingMainRoutes.get(d.tabId) === navGen) {
+        pendingMainRoutes.delete(d.tabId);
+      }
+    }
+    const current = navGenerations.get(d.tabId)?.get(frameId) === navGen;
     if (current && !tabs.hasSite(d.tabId)) {
       await flushDeferredStreams(d.tabId);
     }

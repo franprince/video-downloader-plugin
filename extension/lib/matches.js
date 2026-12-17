@@ -33,10 +33,10 @@ function recomputePriority(entry) {
   entry.priority = best;
 }
 
-function cancelWaitersForTab(entry, tabId) {
+function cancelWaiters(entry, predicate) {
   const kept = [];
   for (const waiter of entry.waiters) {
-    if (waiter.tabId === tabId) {
+    if (predicate(waiter)) {
       waiter.resolve(null);
     } else {
       kept.push(waiter);
@@ -66,6 +66,7 @@ export class MatchScheduler {
     this._activeCount = 0;
     this._nextSeq = 1;
     this._tabGenerations = new Map(); // tabId -> number
+    this._frameGenerations = new Map(); // tabId -> Map<frameId, number>
   }
 
   match(url, { tabId = null, frameId = 0, priority = MATCH_PRIORITY.BACKGROUND_MAIN } = {}) {
@@ -137,12 +138,10 @@ export class MatchScheduler {
     }
   }
 
-  cancelTab(tabId) {
-    this._tabGenerations.set(tabId, (this._tabGenerations.get(tabId) ?? 0) + 1);
-
+  _cancelMatching(predicate) {
     for (let i = this._queue.length - 1; i >= 0; i--) {
       const entry = this._queue[i];
-      if (!cancelWaitersForTab(entry, tabId)) continue;
+      if (!cancelWaiters(entry, predicate)) continue;
       if (entry.waiters.length === 0) {
         this._queue.splice(i, 1);
         this._queuedByUrl.delete(entry.url);
@@ -152,8 +151,24 @@ export class MatchScheduler {
     }
 
     for (const entry of this._inFlightByUrl.values()) {
-      cancelWaitersForTab(entry, tabId);
+      cancelWaiters(entry, predicate);
     }
+  }
+
+  cancelTab(tabId) {
+    this._tabGenerations.set(tabId, (this._tabGenerations.get(tabId) ?? 0) + 1);
+    this._frameGenerations.delete(tabId);
+    this._cancelMatching((waiter) => waiter.tabId === tabId);
+  }
+
+  cancelFrame(tabId, frameId = 0) {
+    let frames = this._frameGenerations.get(tabId);
+    if (!frames) {
+      frames = new Map();
+      this._frameGenerations.set(tabId, frames);
+    }
+    frames.set(frameId, (frames.get(frameId) ?? 0) + 1);
+    this._cancelMatching((waiter) => waiter.tabId === tabId && waiter.frameId === frameId);
   }
 
   clear(reason = "Helper disconnected") {
@@ -173,6 +188,10 @@ export class MatchScheduler {
 
   generation(tabId) {
     return this._tabGenerations.get(tabId) ?? 0;
+  }
+
+  frameGeneration(tabId, frameId = 0) {
+    return this._frameGenerations.get(tabId)?.get(frameId) ?? 0;
   }
 
   activeCount() {
@@ -270,7 +289,12 @@ export function createSiteMatcher({
 
   async function checkSite(tabId, frameId, url, { active } = {}) {
     if (!/^https?:/.test(url) || isLocalOrPrivateUrl(url)) return;
-    const gen = scheduler.generation(tabId);
+    const tabGen = scheduler.generation(tabId);
+    const frameGen = scheduler.frameGeneration?.(tabId, frameId) ?? 0;
+    const isStale = () => (
+      scheduler.generation(tabId) !== tabGen ||
+      (scheduler.frameGeneration?.(tabId, frameId) ?? 0) !== frameGen
+    );
     const priority = matchPriority({
       active: active !== undefined ? !!active : activeTabs.isActiveTab(tabId),
       frameId,
@@ -281,9 +305,9 @@ export function createSiteMatcher({
     } catch {
       return; // helper not available; checkOpenTabs() runs again once it is
     }
-    if (!extractor || scheduler.generation(tabId) !== gen) return;
+    if (!extractor || isStale()) return;
     const tab = await getTab(tabId).catch(() => null);
-    if (isUnloadedTab(tab) || scheduler.generation(tabId) !== gen) return;
+    if (isUnloadedTab(tab) || isStale()) return;
     // An embedded player (e.g. player.vimeo.com in an iframe) needs the embedding page as Referer.
     const item = tabs.addSite(tabId, {
       url,

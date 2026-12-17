@@ -123,6 +123,7 @@ export function createNavigationController({
       return checkSite?.(tabId, frameId, url);
     }
     setLastUrl(tabId, frameId, url);
+    matchScheduler?.cancelFrame?.(tabId, frameId);
     // Through the probe controller, so streams waiting on this frame's old site are released.
     return probeController.onRouteTransition(d);
   }
@@ -156,6 +157,7 @@ export function createNavigationController({
     }
 
     setLastUrl(tabId, frameId, url);
+    matchScheduler?.cancelFrame?.(tabId, frameId);
     return probeController.onRouteTransition(d);
   }
 
