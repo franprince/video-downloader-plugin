@@ -28,6 +28,7 @@ from bvd.netguard import (
 )
 from tests._http_harness import (
     StalledConnectSocket,
+    make_get_handler,
     patch_dns,
     patch_loopback_connect,
     start_http_server,
@@ -122,17 +123,10 @@ class FetchTextTest(unittest.TestCase):
     def test_rejects_http_redirects_to_loopback(self):
         canary_hits = []
 
-        class CanaryHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                canary_hits.append(self.path)
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n")
-
-            def log_message(self, *args):
-                pass
-
-        canary_port = start_http_server(self, CanaryHandler)
+        canary_port = start_http_server(
+            self,
+            make_get_handler(b"#EXTM3U\n", on_request=lambda h: canary_hits.append(h.path)),
+        )
 
         status_holder = {"code": 302}
 
@@ -159,18 +153,14 @@ class FetchTextTest(unittest.TestCase):
     def test_pins_validated_ip_and_preserves_host_header(self):
         seen_hosts = []
 
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen_hosts.append(self.headers.get("Host"))
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(
+                b"#EXTM3U\n#EXT-X-ENDLIST\n",
+                headers={"Content-Type": "application/vnd.apple.mpegurl"},
+                on_request=lambda h: seen_hosts.append(h.headers.get("Host")),
+            ),
+        )
 
         connected_addrs = []
         getaddrinfo_calls = []
@@ -188,18 +178,14 @@ class FetchTextTest(unittest.TestCase):
     def test_https_pins_validated_ip_and_wraps_with_server_hostname(self):
         seen_hosts = []
 
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen_hosts.append(self.headers.get("Host"))
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(
+                b"#EXTM3U\n#EXT-X-ENDLIST\n",
+                headers={"Content-Type": "application/vnd.apple.mpegurl"},
+                on_request=lambda h: seen_hosts.append(h.headers.get("Host")),
+            ),
+        )
 
         connected_addrs = []
         wrapped_hostnames = []
@@ -231,17 +217,13 @@ class FetchTextTest(unittest.TestCase):
     def test_pinned_addrs_reuses_addresses_without_dns_lookup(self):
         seen_hosts = []
 
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen_hosts.append(self.headers.get("Host"))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(
+                b"#EXTM3U\n#EXT-X-ENDLIST\n",
+                on_request=lambda h: seen_hosts.append(h.headers.get("Host")),
+            ),
+        )
 
         connected_addrs = []
         hostname_lookups = []
@@ -279,17 +261,10 @@ class FetchTextTest(unittest.TestCase):
     def test_redirect_validates_target_even_when_pinned_addrs_passed(self):
         canary_hits = []
 
-        class CanaryHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                canary_hits.append(self.path)
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n")
-
-            def log_message(self, *args):
-                pass
-
-        canary_port = start_http_server(self, CanaryHandler)
+        canary_port = start_http_server(
+            self,
+            make_get_handler(b"#EXTM3U\n", on_request=lambda h: canary_hits.append(h.path)),
+        )
 
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -387,16 +362,7 @@ class FetchTextTest(unittest.TestCase):
     def test_multi_ip_racing_staggers_past_stalled_ip_and_demotes_it(self):
         from bvd import netguard as netguard_mod
 
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"#EXTM3U\n#EXT-X-ENDLIST\n")
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(self, make_get_handler(b"#EXTM3U\n#EXT-X-ENDLIST\n"))
 
         cleanup_peers: list[socket.socket] = []
         self.addCleanup(lambda: [s.close() for s in cleanup_peers])
@@ -785,18 +751,13 @@ class ProbeHlsTest(unittest.TestCase):
         received: list[tuple[str, str | None]] = []
         routes: dict[str, bytes] = {}
 
-        class CookieCaptureHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                received.append((self.path, self.headers.get("Cookie")))
-                body = routes[self.path]
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, CookieCaptureHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(
+                routes,
+                on_request=lambda h: received.append((h.path, h.headers.get("Cookie"))),
+            ),
+        )
         routes["/same-master.m3u8"] = (
             f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n"
         ).encode()
@@ -1038,24 +999,15 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
         )
         variant_body = (MEDIA + "#EXT-X-ENDLIST\n").encode()
 
-        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            disable_nagle_algorithm = True
-
-            def do_GET(self):
-                seen_conn_headers.append(self.headers.get("Connection"))
-                body = master_body if self.path == "/master.m3u8" else variant_body
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        server = start_tracking_server(self, KeepAliveHandler)
+        server = start_tracking_server(
+            self,
+            make_get_handler(
+                lambda path: master_body if path == "/master.m3u8" else variant_body,
+                headers={"Content-Type": "application/vnd.apple.mpegurl"},
+                keep_alive=True,
+                on_request=lambda h: seen_conn_headers.append(h.headers.get("Connection")),
+            ),
+        )
         port = server.port
         self.addCleanup(close_hls_pool)
 
