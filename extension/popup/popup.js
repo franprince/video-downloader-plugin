@@ -99,8 +99,15 @@ function postToCurrentPort(msg) {
 
 function send(msg) {
   if (postToCurrentPort(msg)) return true;
+  // The port is gone (service worker restarted). A click gets a fresh reconnect budget, and the
+  // message goes out on the new port right after its subscribe, instead of being dropped.
   disconnectCurrentPort();
-  connectPort();
+  portReconnectAttempts = 0;
+  if (connectPort() && postToCurrentPort(msg)) return true;
+  if (port) {
+    disconnectCurrentPort();
+    schedulePortReconnect();
+  }
   return false;
 }
 
@@ -167,10 +174,8 @@ function requestThumbnail(safeThumb, helperReady) {
   const cached = cachedThumbnailImg(safeThumb);
   if (cached) return cached;
   if (!pendingThumbnails.has(safeThumb) && port) {
-    pendingThumbnails.add(safeThumb);
-    if (!send({ type: "fetch_thumbnail", url: safeThumb })) {
-      pendingThumbnails.delete(safeThumb);
-    }
+    // Mark it pending only once sent: a reconnect inside send() clears the pending set.
+    if (send({ type: "fetch_thumbnail", url: safeThumb })) pendingThumbnails.add(safeThumb);
   }
   return null;
 }
@@ -1191,13 +1196,7 @@ function handleTransientDownloadError({ downloadId, message }, errorMap, fallbac
 
 function handleReconnectClick() {
   portReconnectAttempts = 0;
-  if (!port && !connectPort()) return;
-  if (!send({ type: "reconnect" }) && port) {
-    if (!postToCurrentPort({ type: "reconnect" })) {
-      disconnectCurrentPort();
-      schedulePortReconnect();
-    }
-  }
+  send({ type: "reconnect" });
 }
 
 document.getElementById("reconnect").addEventListener("click", handleReconnectClick);
