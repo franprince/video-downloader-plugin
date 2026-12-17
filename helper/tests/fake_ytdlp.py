@@ -1,5 +1,6 @@
 """Test double for yt-dlp. Behaviour is chosen by FAKE_YTDLP_MODE."""
 
+import itertools
 import json
 import os
 import signal
@@ -29,7 +30,7 @@ def emit_playlist_probe(info):
 def paths(args):
     """(home dir, temp dir, final file) from yt-dlp's -P and -o arguments."""
     home = temp = output = None
-    for flag, value in zip(args, args[1:]):
+    for flag, value in itertools.pairwise(args):
         if flag == "-P" and value.startswith("home:"):
             home = Path(value[5:])
         elif flag == "-P" and value.startswith("temp:"):

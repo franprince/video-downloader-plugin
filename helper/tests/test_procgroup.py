@@ -1,3 +1,4 @@
+import contextlib
 import os
 import signal
 import subprocess
@@ -209,15 +210,11 @@ class TerminateProcessGroupTest(unittest.TestCase):
             self.assertIn(signal.SIGKILL, signals_sent)
         finally:
             if child_pid is not None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             if proc.poll() is None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 proc.wait()
             proc.communicate()
 
@@ -247,15 +244,11 @@ class TerminateProcessGroupTest(unittest.TestCase):
             self.assertIn(signal.SIGKILL, signals_sent)
         finally:
             if child_pid is not None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             if proc.poll() is None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 proc.wait()
             proc.communicate()
 

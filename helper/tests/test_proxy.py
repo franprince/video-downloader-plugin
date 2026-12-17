@@ -792,7 +792,7 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
                 disable_nagle_algorithm = True
 
                 def do_GET(self):
-                    body = f"reply:{self.path}".encode("utf-8")
+                    body = f"reply:{self.path}".encode()
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -837,7 +837,7 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
                 body = resp.read()
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.getheader("Connection"), "keep-alive")
-                self.assertEqual(body, f"reply:/seg-{i}.ts".encode("utf-8"))
+                self.assertEqual(body, f"reply:/seg-{i}.ts".encode())
 
             # HEAD responses with Content-Length should also preserve both connections.
             conn.request(
@@ -1185,7 +1185,7 @@ class UpstreamResponseFramingTest(unittest.TestCase):
             b"   ",
             b"5, ",
             b", 5",
-            "５".encode("utf-8"),  # full-width Unicode digit
+            "５".encode(),  # full-width Unicode digit
         ]
         current = [b""]
         upstream = _ScriptedUpstream(lambda conn, _req: conn.sendall(current[0]))
