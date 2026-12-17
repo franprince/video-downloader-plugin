@@ -4,12 +4,10 @@ import base64
 from collections.abc import Callable
 import http.client
 import threading
-import time  # noqa: F401 - preserved for tests patching bvd.thumbnail.time.monotonic
 
 from .http_fetch import (
     _READ_CHUNK_BYTES,
     PinnedConnectionPool,
-    _is_idle_socket_alive,  # noqa: F401 - preserved for tests patching bvd.thumbnail._is_idle_socket_alive
     fetch_pooled_get,
 )
 
@@ -21,8 +19,6 @@ MAX_THUMBNAIL_BYTES = 512 * 1024
 MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT = 5.0
 _ACCEPT_HEADER = "image/webp,image/png,image/jpeg,image/gif"
-
-_ThumbnailConnectionPool = PinnedConnectionPool
 
 
 def _user_agent() -> str:
@@ -59,7 +55,7 @@ def _get_request_headers() -> tuple[tuple[str, str], ...]:
         return headers
 
 
-_THUMBNAIL_POOL = _ThumbnailConnectionPool()
+_THUMBNAIL_POOL = PinnedConnectionPool()
 
 
 def close_thumbnail_pool() -> None:
