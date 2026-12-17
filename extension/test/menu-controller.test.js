@@ -2,97 +2,24 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMenuController } from "../popup/menu-controller.js";
 import { tick } from "./helpers/async.js";
-
-function createFakeDoc() {
-  const doc = {
-    activeElement: null,
-    listeners: new Map(),
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    },
-    dispatch(type, props = {}) {
-      const event = {
-        target: null,
-        defaultPrevented: false,
-        propagationStopped: false,
-        preventDefault() { this.defaultPrevented = true; },
-        stopPropagation() { this.propagationStopped = true; },
-        ...props,
-      };
-      for (const fn of this.listeners.get(type) || []) fn(event);
-      return event;
-    },
-  };
-  return doc;
-}
-
-function createFakeEl(doc, { tag = "button", role = null, children = [] } = {}) {
-  const attrs = new Map();
-  if (role) attrs.set("role", role);
-  const listeners = new Map();
-  const writeCounts = { setAttribute: 0 };
-  const queryCounts = { menuitem: 0 };
-  const focusCalls = [];
-  const el = {
-    tag,
-    id: "",
-    hidden: false,
-    children,
-    writeCounts,
-    queryCounts,
-    focusCalls,
-    setAttribute(name, value) {
-      writeCounts.setAttribute++;
-      attrs.set(name, String(value));
-    },
-    getAttribute(name) {
-      return attrs.has(name) ? attrs.get(name) : null;
-    },
-    addEventListener(type, fn) {
-      if (!listeners.has(type)) listeners.set(type, []);
-      listeners.get(type).push(fn);
-    },
-    dispatch(type, props = {}) {
-      const event = {
-        target: el,
-        defaultPrevented: false,
-        propagationStopped: false,
-        preventDefault() { this.defaultPrevented = true; },
-        stopPropagation() { this.propagationStopped = true; },
-        ...props,
-      };
-      for (const fn of listeners.get(type) || []) fn(event);
-      return event;
-    },
-    focus(...args) {
-      doc.activeElement = el;
-      focusCalls.push(args.length > 0 ? args[0] : undefined);
-    },
-    contains(target) {
-      return target === el || children.some((c) => c === target || c.contains?.(target));
-    },
-    querySelectorAll(selector) {
-      if (selector === '[role="menuitem"]') {
-        queryCounts.menuitem++;
-        return children.filter((c) => c.getAttribute("role") === "menuitem");
-      }
-      return [];
-    },
-  };
-  return el;
-}
+import { createFakeDom } from "./helpers/popup-dom.js";
 
 function setupMenu(controller, doc, key, labels = ["1080p", "720p", "480p"]) {
-  const caret = createFakeEl(doc, { tag: "button" });
-  const items = labels.map(() => createFakeEl(doc, { tag: "button", role: "menuitem" }));
-  const menu = createFakeEl(doc, { tag: "div", role: "menu", children: items });
+  const caret = doc.createElement("button");
+  const items = labels.map(() => {
+    const item = doc.createElement("button");
+    item.setAttribute("role", "menuitem");
+    return item;
+  });
+  const menu = doc.createElement("div");
+  menu.setAttribute("role", "menu");
+  menu.append(...items);
   controller.attach(key, { caret, menu });
   return { caret, menu, items };
 }
 
 test("attach sets ARIA semantics, unique menu id, and hidden closed state", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, menu, items } = setupMenu(controller, doc, "video-1");
 
@@ -111,22 +38,30 @@ test("attach sets ARIA semantics, unique menu id, and hidden closed state", () =
 });
 
 test("attach applies contextual menu aria-label and falls back to Other qualities when blank", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
 
-  const caret1 = createFakeEl(doc, { tag: "button" });
-  const menu1 = createFakeEl(doc, { tag: "div", role: "menu", children: [createFakeEl(doc, { tag: "button", role: "menuitem" })] });
+  const caret1 = doc.createElement("button");
+  const menu1 = doc.createElement("div");
+  menu1.setAttribute("role", "menu");
+  const item1 = doc.createElement("button");
+  item1.setAttribute("role", "menuitem");
+  menu1.append(item1);
   controller.attach("video-1", { caret: caret1, menu: menu1, label: "  Other qualities for Ocean Documentary  " });
   assert.equal(menu1.getAttribute("aria-label"), "Other qualities for Ocean Documentary");
 
-  const caret2 = createFakeEl(doc, { tag: "button" });
-  const menu2 = createFakeEl(doc, { tag: "div", role: "menu", children: [createFakeEl(doc, { tag: "button", role: "menuitem" })] });
+  const caret2 = doc.createElement("button");
+  const menu2 = doc.createElement("div");
+  menu2.setAttribute("role", "menu");
+  const item2 = doc.createElement("button");
+  item2.setAttribute("role", "menuitem");
+  menu2.append(item2);
   controller.attach("video-2", { caret: caret2, menu: menu2, label: "   " });
   assert.equal(menu2.getAttribute("aria-label"), "Other qualities");
 });
 
 test("caret Enter, Space, ArrowDown, and ArrowUp open menu with focus and roving tabindex", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, menu, items } = setupMenu(controller, doc, "video-1");
 
@@ -169,7 +104,7 @@ test("caret Enter, Space, ArrowDown, and ArrowUp open menu with focus and roving
 });
 
 test("caret Escape closes an open menu with focus restoration and is ignored when closed", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, menu, items } = setupMenu(controller, doc, "video-1");
 
@@ -196,7 +131,7 @@ test("caret Escape closes an open menu with focus restoration and is ignored whe
 });
 
 test("menu supports ArrowDown, ArrowRight, ArrowUp, ArrowLeft, Home, End, Escape, and Tab", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, menu, items } = setupMenu(controller, doc, "video-1");
 
@@ -249,7 +184,7 @@ test("menu supports ArrowDown, ArrowRight, ArrowUp, ArrowLeft, Home, End, Escape
 });
 
 test("opening another card menu closes the previous one, and outside click closes", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
   const second = setupMenu(controller, doc, "video-2");
@@ -267,7 +202,7 @@ test("opening another card menu closes the previous one, and outside click close
   assert.equal(second.caret.getAttribute("aria-expanded"), "true");
 
   // Click outside closes second menu
-  const outside = createFakeEl(doc, { tag: "div" });
+  const outside = doc.createElement("div");
   doc.dispatch("click", { target: outside });
   assert.equal(second.menu.hidden, true);
   assert.equal(second.caret.getAttribute("aria-expanded"), "false");
@@ -276,7 +211,7 @@ test("opening another card menu closes the previous one, and outside click close
 });
 
 test("unregister clears open menu state", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   setupMenu(controller, doc, "video-1");
 
@@ -290,7 +225,7 @@ test("unregister clears open menu state", () => {
 test("open scrolls the revealed menu into view with block nearest and respects reduced motion", () => {
   const scrollCalls = [];
   let reducedMotion = false;
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   doc.defaultView = {
     matchMedia(query) {
       assert.equal(query, "(prefers-reduced-motion: reduce)");
@@ -331,7 +266,7 @@ test("open scrolls the revealed menu into view with block nearest and respects r
 });
 
 test("open falls back safely when scrollIntoView or matchMedia is unavailable", () => {
-  const docWithoutView = createFakeDoc();
+  const docWithoutView = createFakeDom().doc;
   const controller1 = createMenuController({ doc: docWithoutView });
   const scrollCalls = [];
   const first = setupMenu(controller1, docWithoutView, "video-1");
@@ -350,7 +285,7 @@ test("open falls back safely when scrollIntoView or matchMedia is unavailable", 
 test("keyboard open passes preventScroll when scrollIntoView runs, while in-menu navigation and focusActiveItem use default focus", () => {
   const scrollCalls = [];
   let reducedMotion = false;
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   doc.defaultView = {
     matchMedia(query) {
       assert.equal(query, "(prefers-reduced-motion: reduce)");
@@ -431,7 +366,7 @@ test("keyboard open passes preventScroll when scrollIntoView runs, while in-menu
 });
 
 test("keyboard open falls back to default focus when scrollIntoView is unavailable", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, items } = setupMenu(controller, doc, "video-1");
 
@@ -456,7 +391,7 @@ test("keyboard open falls back to default focus when scrollIntoView is unavailab
 });
 
 test("attach preserves and clamps saved active index while open, and close or unregister resets it", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
 
@@ -499,7 +434,7 @@ test("attach preserves and clamps saved active index while open, and close or un
 });
 
 test("syncActiveItem, focusActiveItem, and focusin keep roving tabindex aligned and handle closed or disabled menus", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, menu, items } = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
 
@@ -514,7 +449,8 @@ test("syncActiveItem, focusActiveItem, and focusin keep roving tabindex aligned 
   assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
 
   // Non-member element returns false and leaves active index untouched.
-  const otherBtn = createFakeEl(doc, { tag: "button", role: "menuitem" });
+  const otherBtn = doc.createElement("button");
+  otherBtn.setAttribute("role", "menuitem");
   assert.equal(controller.syncActiveItem("video-1", otherBtn), false);
   assert.deepEqual(items.map((i) => i.getAttribute("tabindex")), ["-1", "0", "-1"]);
 
@@ -542,11 +478,11 @@ test("syncActiveItem, focusActiveItem, and focusin keep roving tabindex aligned 
 });
 
 test("outside focusin closes open menu without stealing focus, while focusin inside caret or menu keeps it open", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
   const second = setupMenu(controller, doc, "video-2");
-  const downloadBtn = createFakeEl(doc, { tag: "button" });
+  const downloadBtn = doc.createElement("button");
 
   // Open via click (focus stays on caret).
   first.caret.focus();
@@ -594,10 +530,10 @@ test("outside focusin closes open menu without stealing focus, while focusin ins
 });
 
 test("document Escape closes an open menu with preventDefault and stopPropagation and is a no-op when closed", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const { caret, menu, items } = setupMenu(controller, doc, "video-1");
-  const outside = createFakeEl(doc, { tag: "button" });
+  const outside = doc.createElement("button");
 
   // No menu open: document Escape is a no-op.
   const closedEsc = doc.dispatch("keydown", { key: "Escape", target: outside });
@@ -642,7 +578,7 @@ test("document Escape closes an open menu with preventDefault and stopPropagatio
 });
 
 test("reattaching via attach during a live render keeps menu open when focusin targets rebuilt caret or menuitem", () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const initial = setupMenu(controller, doc, "video-1", ["1080p", "720p", "480p"]);
 
@@ -668,7 +604,7 @@ test("reattaching via attach during a live render keeps menu open when focusin t
   assert.equal(rebuilt.menu.hidden, false);
 
   // Moving focus outside rebuilt caret/menu closes it cleanly.
-  const outside = createFakeEl(doc, { tag: "button" });
+  const outside = doc.createElement("button");
   outside.focus();
   doc.dispatch("focusin", { target: outside });
   assert.equal(controller.isOpen("video-1"), false);
@@ -677,10 +613,10 @@ test("reattaching via attach during a live render keeps menu open when focusin t
 });
 
 test("outside pointerdown defers focusin close until click on a Download button", async () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
-  const downloadBtn = createFakeEl(doc, { tag: "button" });
+  const downloadBtn = doc.createElement("button");
   let downloadClicked = 0;
   downloadBtn.addEventListener("click", () => {
     downloadClicked++;
@@ -720,7 +656,7 @@ test("outside pointerdown defers focusin close until click on a Download button"
 });
 
 test("outside pointerdown on another card caret keeps Card 1 open until click and leaves Card 2 open after macrotask", async () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
   const second = setupMenu(controller, doc, "video-2");
@@ -753,10 +689,10 @@ test("outside pointerdown on another card caret keeps Card 1 open until click an
 });
 
 test("outside pointerdown on a non-focusable element stays open until click closes it", async () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
-  const outsideDiv = createFakeEl(doc, { tag: "div" });
+  const outsideDiv = doc.createElement("div");
 
   first.caret.dispatch("click");
   assert.equal(controller.isOpen("video-1"), true);
@@ -776,17 +712,17 @@ test("outside pointerdown on a non-focusable element stays open until click clos
 });
 
 test("aborted outside drag with pointerup or pointercancel and no click closes menu in trailing macrotask", async () => {
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
-  const downloadBtn = createFakeEl(doc, { tag: "button" });
+  const downloadBtn = doc.createElement("button");
 
   // Aborted drag ending in pointerup without click.
   first.caret.dispatch("click");
   doc.dispatch("pointerdown", { target: downloadBtn });
   downloadBtn.focus();
   doc.dispatch("focusin", { target: downloadBtn });
-  doc.dispatch("pointerup", { target: createFakeEl(doc, { tag: "div" }) });
+  doc.dispatch("pointerup", { target: doc.createElement("div") });
 
   assert.equal(controller.isOpen("video-1"), true);
   assert.equal(first.menu.hidden, false);
@@ -812,7 +748,7 @@ test("aborted outside drag with pointerup or pointercancel and no click closes m
 
 test("window blur and capture-phase keydown clear active pointer press state when pointerup never fires", () => {
   const viewListeners = new Map();
-  const doc = createFakeDoc();
+  const doc = createFakeDom().doc;
   doc.defaultView = {
     addEventListener(type, fn) {
       if (!viewListeners.has(type)) viewListeners.set(type, []);
@@ -825,7 +761,7 @@ test("window blur and capture-phase keydown clear active pointer press state whe
 
   const controller = createMenuController({ doc });
   const first = setupMenu(controller, doc, "video-1");
-  const outside = createFakeEl(doc, { tag: "button" });
+  const outside = doc.createElement("button");
 
   // Release outside popup window: blur clears active pointer flag so next focusin closes immediately.
   first.caret.dispatch("click");
