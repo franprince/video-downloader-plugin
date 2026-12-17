@@ -1,5 +1,6 @@
 """The native messaging host: read requests from Brave, dispatch, reply."""
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -290,10 +291,8 @@ class Host:
                     if job.key is not None and self._in_flight_by_url.get(job.key) is job:
                         del self._in_flight_by_url[job.key]
                     if not job.started:
-                        try:
+                        with contextlib.suppress(ValueError):
                             self._probe_queue.remove(job)
-                        except ValueError:
-                            pass
         if cancelled:
             self._send({"id": req_id, "ok": False, "error": "Probe cancelled", "cancelled": True})
 

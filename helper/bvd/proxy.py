@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import contextlib
 import hmac
 import http.client
 import http.server
@@ -214,10 +215,8 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
         sock = conn.sock
         if sock is not None:
             netguard.abort_socket(sock)
-        try:
+        with contextlib.suppress(OSError):
             conn.close()
-        except OSError:
-            pass
 
     def acquire_upstream(
         self,
@@ -239,10 +238,8 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
         for sock in sockets:
             netguard.abort_socket(sock)
         for conn in pooled_conns:
-            try:
+            with contextlib.suppress(OSError):
                 conn.close()
-            except OSError:
-                pass
 
 
 class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -655,10 +652,8 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             # Covers refused/reset/timed-out upstreams and malformed or truncated replies.
             self.close_connection = True
             if not self._headers_sent:
-                try:
+                with contextlib.suppress(OSError):
                     self._send_plain(502, "Bad Gateway", "Upstream request failed")
-                except OSError:
-                    pass
             else:
                 # Headers are already out: drop the connection so the client sees a short body
                 # (missing bytes or no terminating chunk) instead of a clean end.

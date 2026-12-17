@@ -1,5 +1,6 @@
 """Shared process-group termination helpers for yt-dlp subprocesses."""
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -8,10 +9,8 @@ import subprocess
 def signal_process_group(process: subprocess.Popen, sig: int) -> None:
     if process.poll() is not None:
         return
-    try:
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, sig)
-    except ProcessLookupError:
-        pass
 
 
 def escalate_kill(process: subprocess.Popen, grace_seconds: float, *, wait_after_kill: bool = False) -> None:
