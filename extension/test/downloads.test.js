@@ -505,6 +505,60 @@ test("failActive transitions cancelling downloads to error", () => {
   assert.equal(store.get("d2").state, "done");
 });
 
+test("hasActiveItem tracks downloading, merging, and cancelling states only", () => {
+  const { store, create } = setup();
+  assert.equal(store.hasActiveItem(ITEM.key), false);
+  assert.equal(store.hasActiveItem(null), false);
+
+  create(); // d1: downloading
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+
+  store.apply({ event: "merging", downloadId: "d1" });
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+
+  store.markCancelling("d1");
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+
+  store.apply({ event: "done", downloadId: "d1", path: "/x1.mp4" });
+  assert.equal(store.hasActiveItem(ITEM.key), false);
+
+  create(); // d2: downloading -> error
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+  store.apply({ event: "error", downloadId: "d2", message: "boom" });
+  assert.equal(store.hasActiveItem(ITEM.key), false);
+
+  create(); // d3: downloading -> cancelled
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+  store.apply({ event: "cancelled", downloadId: "d3" });
+  assert.equal(store.hasActiveItem(ITEM.key), false);
+});
+
+test("apply ignores late progress, merging, and stray events after done or error", async () => {
+  const { store, create } = setup();
+  create(); // d1 -> done
+  create(); // d2 -> error
+  store.apply({ event: "done", downloadId: "d1", path: "/saved.mp4" });
+  store.apply({ event: "error", downloadId: "d2", message: "HTTP 403" });
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  for (const downloadId of ["d1", "d2"]) {
+    store.apply({ event: "progress", downloadId, percent: 50, speed: 1_000_000 });
+    store.apply({ event: "merging", downloadId });
+    store.apply({ event: "done", downloadId, path: "/other.mp4" });
+    store.apply({ event: "error", downloadId, message: "late error" });
+    store.apply({ event: "cancelled", downloadId });
+  }
+
+  assert.equal(changes.length, 0);
+  assert.equal(store.get("d1").state, "done");
+  assert.equal(store.get("d1").path, "/saved.mp4");
+  assert.equal(store.get("d1").percent, 100);
+  assert.equal(store.get("d2").state, "error");
+  assert.equal(store.get("d2").error, "HTTP 403");
+});
+
 test("create persists active downloads, progress and merging do not write storage, and cancelled removes from storage", async () => {
   let setCalls = 0;
   const storage = new FakeStorage();

@@ -2779,6 +2779,50 @@ test("completing cancel restores focus to the item row in On this tab instead of
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
 
+test("rapid clicks on Download, quality menu, and Retry are deduplicated until the next state update", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const itemA = makeItem("dup-a", { title: "Video A" });
+  const itemB = makeItem("dup-b", { title: "Video B" });
+  const failedDl = makeDownload("dl-fail", { itemKey: "failed-item", state: "error", error: "HTTP 500" });
+
+  emitState({ items: [itemA, itemB], downloads: [failedDl] });
+  sent.length = 0;
+
+  const cards = getCards(list);
+  const cardA = cards[0];
+  const cardB = cards[1];
+  const cardFail = cards[2];
+
+  // Double-clicking Download on itemA sends only one download message.
+  const downloadBtnA = cardA.querySelector("button.primary");
+  downloadBtnA.click();
+  downloadBtnA.click();
+  assert.deepEqual(sent, [{ type: "download", tabId: 7, key: "dup-a", height: null }]);
+
+  // Clicking a quality menu item for itemA before state update is also ignored.
+  cardA.querySelector("button.caret").click();
+  cardA.querySelectorAll('[role="menuitem"]')[1].click();
+  assert.equal(sent.length, 1);
+
+  // Clicking Download on a different item (itemB) still works immediately.
+  cardB.querySelector("button.primary").click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "dup-b", height: null });
+  assert.equal(sent.length, 2);
+
+  // Double-clicking Retry on a failed download sends only one retry message.
+  const retryBtn = Array.from(cardFail.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.click();
+  retryBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "retry", downloadId: "dl-fail" });
+  assert.equal(sent.length, 3);
+
+  // Next state update clears pending click guards so clicking again is allowed.
+  emitState({ items: [itemA, itemB], downloads: [failedDl] });
+  getCards(list)[0].querySelector("button.primary").click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "dup-a", height: null });
+  assert.equal(sent.length, 4);
+});
+
 test("port onDisconnect reconnects with bounded exponential backoff, re-subscribes, and resets backoff after state", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { ports, disconnectPort, emitState, window: win } = await mountPopup();
@@ -2883,10 +2927,11 @@ test("send catches disconnected-port errors, reconnects immediately, and ignores
     });
     assert.equal(banner.hidden, true);
 
-    // Active port still accepts messages cleanly.
-    downloadBtn.click();
-    assert.equal(ports[1].sent.length, 3);
-    assert.deepEqual(ports[1].sent[2], {
+    // Active port still accepts messages cleanly (after the state update that follows a download).
+    emitState({ items: [makeItem("v1")] });
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports[1].sent.filter((m) => m.type === "download").length, 2);
+    assert.deepEqual(ports[1].sent.at(-1), {
       type: "download",
       tabId: 7,
       key: "v1",
@@ -2997,7 +3042,8 @@ test("a click while the port is down reconnects and sends the click on the new p
     t.mock.timers.tick(5000);
     assert.equal(ports.length, 2); // the pending timer was cancelled, no extra port
 
-    // 2. Clicked after every automatic retry has failed.
+    // 2. Clicked after every automatic retry has failed (the background answered the first click).
+    emitState({ items: [makeItem("v1")] });
     setConnectBehavior(() => {
       throw new Error("Service worker unavailable");
     });
@@ -3013,4 +3059,26 @@ test("a click while the port is down reconnects and sends the click on the new p
   } finally {
     win.dispatch("pagehide");
   }
+});
+
+test("the second click of a double-click on Download does not cancel the download it just started", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const { doc, list, sent, emitState } = await mountPopup();
+  emitState({ items: [makeItem("a")] });
+  const downloadBtn = getCards(list)[0].querySelector("button.primary");
+  downloadBtn.focus();
+  downloadBtn.click();
+
+  // The background answers at once: the row turns into a download and focus lands on Cancel.
+  emitState({ items: [makeItem("a")], downloads: [makeDownload("d-a", { itemKey: "a" })] });
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+
+  t.mock.timers.tick(200);
+  cancelBtn.click(); // second click of the double-click, or a repeated Enter
+  assert.equal(sent.filter((m) => m.type === "cancel").length, 0);
+
+  t.mock.timers.tick(1000);
+  getCards(list)[0].querySelector("button.danger").click(); // a deliberate cancel later
+  assert.deepEqual(sent.filter((m) => m.type === "cancel"), [{ type: "cancel", downloadId: "d-a" }]);
 });

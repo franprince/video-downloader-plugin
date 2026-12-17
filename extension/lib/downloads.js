@@ -116,13 +116,21 @@ export class DownloadStore {
     return this._downloads.get(downloadId);
   }
 
+  hasActiveItem(itemKey) {
+    if (!itemKey) return false;
+    for (const d of this._downloads.values()) {
+      if (d.itemKey === itemKey && ACTIVE.has(d.state)) return true;
+    }
+    return false;
+  }
+
   list() {
     return [...this._downloads.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   apply(event) {
     const d = this._downloads.get(event.downloadId);
-    if (!d) return;
+    if (!d || FINISHED.has(d.state)) return;
     let change;
     switch (event.event) {
       case "progress": {

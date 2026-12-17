@@ -46,6 +46,12 @@ const renderedSections = new Map(); // section id -> {snapshot, element, refs: {
 const expandedErrors = new Set(); // row keys with inline expanded error details
 const revealErrors = new Map(); // downloadId -> transient reveal failure message
 const cancelErrors = new Map(); // downloadId -> transient cancel failure message
+const pendingDownloads = new Set(); // item keys with a pending download click until next state update
+const pendingRetries = new Set(); // downloadIds with a pending retry click until next state update
+// The new row's Cancel takes the Download button's place (and focus), so the second click of a
+// double-click, or a repeated Enter, would cancel the download just started. Ignore it briefly.
+const CANCEL_GUARD_MS = 700;
+const recentDownloadClicks = new Map(); // item key -> Date.now() of its Download click
 const failedThumbnails = new Set(); // thumbnail URLs that failed to load during this popup session
 const resolvedThumbnails = new Map(); // normalized http(s) thumbnail URL -> validated data:image/... URI
 const pendingThumbnails = new Set(); // normalized http(s) thumbnail URLs currently requested from helper
@@ -463,9 +469,12 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
 
   const heights = info.heights || [];
   const download = (height) => {
+    if (pendingDownloads.has(item.key)) return;
+    pendingDownloads.add(item.key);
+    recentDownloadClicks.set(item.key, Date.now());
     const restoreFocus = menuController.isOpen(item.key);
     menuController.close({ restoreFocus });
-    send({ type: "download", tabId, key: item.key, height });
+    if (!send({ type: "download", tabId, key: item.key, height })) pendingDownloads.delete(item.key);
   };
   const labelTarget = typeof title === "string" ? title.trim() : "";
   const qualitiesLabel = labelTarget ? `Other qualities for ${labelTarget}` : "Other qualities";
@@ -532,6 +541,9 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
     "danger",
     helperReady
       ? () => {
+          const clickedAt = recentDownloadClicks.get(d.itemKey);
+          if (clickedAt !== undefined && Date.now() - clickedAt < CANCEL_GUARD_MS) return;
+          recentDownloadClicks.delete(d.itemKey);
           if (cancelErrors.delete(d.downloadId) && prevState) render(prevState);
           send({ type: "cancel", downloadId: d.downloadId });
         }
@@ -612,7 +624,11 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         idPrefix,
         titleId,
         message: d.error,
-        onRetry: () => send({ type: "retry", downloadId: d.downloadId }),
+        onRetry: () => {
+          if (pendingRetries.has(d.downloadId)) return;
+          pendingRetries.add(d.downloadId);
+          if (!send({ type: "retry", downloadId: d.downloadId })) pendingRetries.delete(d.downloadId);
+        },
         helperReady,
         helperDisabledTitle,
       });
@@ -1224,6 +1240,8 @@ if (copyCommandBtn) {
 function handlePortMessage(msg) {
   if (msg.type === "state") {
     portReconnectAttempts = 0;
+    pendingDownloads.clear();
+    pendingRetries.clear();
     render(msg);
   } else if (msg.type === "progress") {
     applyProgress(msg);
