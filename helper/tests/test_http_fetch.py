@@ -59,7 +59,7 @@ class PinnedTransportTest(unittest.TestCase):
             if event == "http.client.connect":
                 events.append(("audit", event, args))
 
-        def record_connect(address, timeout=None, source_address=None):
+        def record_connect(address, *_args, **_kwargs):
             events.append(("create_connection", address))
             return raw_sock
 

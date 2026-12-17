@@ -388,7 +388,7 @@ class FetchTextTest(unittest.TestCase):
                 self.addCleanup(lambda peers=cleanup_peers: [s.close() for s in peers])
                 stalled_socks = []
 
-                def stalled_create_nonblocking(addr, target_port, source_address=None):
+                def stalled_create_nonblocking(addr, target_port, _source_address=None):
                     stalled = StalledConnectSocket(cleanup_peers)
                     stalled_socks.append(stalled)
                     entered.set()
@@ -702,7 +702,7 @@ class ProbeHlsTest(unittest.TestCase):
         )
         seen_cookies = []
 
-        def fake_fetch(url, headers, cookies, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fake_fetch(url, _headers, cookies, *_args, **_kwargs):
             seen_cookies.append((url, cookies))
             if url.endswith("master.m3u8"):
                 return master, url
@@ -715,7 +715,7 @@ class ProbeHlsTest(unittest.TestCase):
                 {},
                 jar,
                 pinned_addrs=("93.184.216.34",),
-                same_site=lambda a, b: False,
+                same_site=lambda _a, _b: False,
             )
         self.assertIsNotNone(res)
         self.assertEqual(seen_cookies, [
@@ -803,7 +803,7 @@ class ProbeHlsTest(unittest.TestCase):
         )
         timeouts_seen = []
 
-        def slow_first_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def slow_first_fetch(url, *_args, timeout=15, **_kwargs):
             timeouts_seen.append(timeout)
             time.sleep(0.08)
             return master, url
@@ -852,7 +852,7 @@ class ProbeHlsTest(unittest.TestCase):
         cancel_after_master = threading.Event()
         calls: list[str] = []
 
-        def fetch_then_cancel(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fetch_then_cancel(url, *_args, **_kwargs):
             calls.append(url)
             cancel_after_master.set()
             return master, url
@@ -874,7 +874,7 @@ class ProbeHlsTest(unittest.TestCase):
     def test_post_error_cancellation_translates_to_fetch_cancelled(self):
         cancel_initial = threading.Event()
 
-        def fail_and_cancel_initial(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fail_and_cancel_initial(*_args, **_kwargs):
             cancel_initial.set()
             raise OSError("connection reset")
 
@@ -897,7 +897,7 @@ class ProbeHlsTest(unittest.TestCase):
         )
         cancel_variant = threading.Event()
 
-        def fail_and_cancel_variant(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fail_and_cancel_variant(url, *_args, **_kwargs):
             if url.endswith("master.m3u8"):
                 return master, url
             cancel_variant.set()
@@ -934,7 +934,7 @@ class ProbeHlsTest(unittest.TestCase):
             "https://93.184.216.35/720.m3u8\n"
         )
 
-        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fake_fetch(url, *_args, **_kwargs):
             if url.endswith("master.m3u8"):
                 return master, url
             raise UnresolvableHostError("redirect host unresolvable")
@@ -1002,7 +1002,7 @@ class ProbeHlsTest(unittest.TestCase):
                     f"{variant_uri}\n"
                 )
 
-                def fake_fetch(url, headers, cookie_jar, timeout=15, *, pinned_addrs=None, cancel_event=None):
+                def fake_fetch(url, headers, *_args, **_kwargs):
                     seen_calls.append((url, dict(headers)))
                     if url == master_url:
                         return master, final_master_url

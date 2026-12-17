@@ -325,7 +325,7 @@ class RunProbeTest(unittest.TestCase):
     def test_hls_details_skips_non_public_format_url(self):
         with mock.patch("bvd.probe.fetch_text") as fetch, \
              mock.patch("bvd.netguard.socket.getaddrinfo",
-                        side_effect=lambda host, port, **kw: [(2, 1, 6, "", ("127.0.0.1" if host == "c" else "93.184.216.34", port))]):
+                        side_effect=lambda host, port, **_kw: [(2, 1, 6, "", ("127.0.0.1" if host == "c" else "93.184.216.34", port))]):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()

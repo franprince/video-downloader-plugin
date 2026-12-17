@@ -1411,7 +1411,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
         calls = []
         calls_lock = threading.Lock()
 
-        def slow_getaddrinfo(host, port, *args, **kwargs):
+        def slow_getaddrinfo(host, port, *_args, **_kwargs):
             with calls_lock:
                 calls.append(host)
             entered.set()
@@ -1451,7 +1451,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
 
         error_calls = []
 
-        def failing_getaddrinfo(h, p, *args, **kwargs):
+        def failing_getaddrinfo(h, *_args, **_kwargs):
             error_calls.append(h)
             raise socket.gaierror("temporary failure")
 
@@ -1634,7 +1634,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         closed_port = self._closed_loopback_port()
         real_create = netguard._create_nonblocking_socket
 
-        def refuse_first(addr, port, source_address=None):
+        def refuse_first(addr, _port, source_address=None):
             if addr == "198.51.100.20":
                 return real_create("127.0.0.1", closed_port, source_address)
             return real_create("127.0.0.1", ok_port, source_address)
@@ -1719,7 +1719,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         cancel_event = threading.Event()
         num_cancel = 12
 
-        def fake_stalled_create(addr, port, source_address=None):
+        def fake_stalled_create(addr, port, _source_address=None):
             nonlocal entered_count
             local_peers: list[socket.socket] = []
             stalled = StalledConnectSocket(local_peers)
@@ -1768,7 +1768,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         entered = threading.Event()
         stalled_socks: list[StalledConnectSocket] = []
 
-        def fake_create(addr, port, source_address=None):
+        def fake_create(addr, port, _source_address=None):
             stalled = StalledConnectSocket(self._cleanup_sockets)
             stalled_socks.append(stalled)
             entered.set()
@@ -1837,7 +1837,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 return first_sock, (addr, port)
             return real_create("127.0.0.1", ok_port, source_address)
 
-        def fake_select(rlist, wlist, xlist, timeout):
+        def fake_select(_rlist, wlist, xlist, _timeout):
             if first_sock in xlist:
                 return ([], [], [first_sock])
             return ([], list(wlist), [])
