@@ -1,3 +1,4 @@
+import contextlib
 import http.cookiejar
 import http.server
 import socket
@@ -1111,17 +1112,13 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                     if mode["chunked"]:
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
-                        try:
+                        with contextlib.suppress(OSError):
                             self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n")
-                        except OSError:
-                            pass
                     else:
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
-                        try:
+                        with contextlib.suppress(OSError):
                             self.wfile.write(payload)
-                        except OSError:
-                            pass
                     return
                 body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
                 self.send_response(200)
@@ -1259,10 +1256,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             self.assertEqual(server.accepted_connections, 1)
 
             # 2. Server closes socket while idle; acquire discards it and opens fresh connection.
-            try:
+            with contextlib.suppress(OSError):
                 server.sockets[0].shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
             server.sockets[0].close()
 
             self.assertEqual(

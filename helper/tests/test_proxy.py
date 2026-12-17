@@ -1,5 +1,6 @@
 import base64
 import concurrent.futures
+import contextlib
 import errno
 import http.client
 import http.server
@@ -432,10 +433,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
             self.assertTrue(resp.startswith(b"HTTP/1.1 503 "), resp[:120])
         finally:
             for sock in sockets:
-                try:
+                with contextlib.suppress(OSError):
                     sock.close()
-                except OSError:
-                    pass
 
         # Wait for the closed idle handlers to release their semaphore slots.
         deadline = time.monotonic() + 3.0
@@ -470,10 +469,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
                  mock.patch.object(proxy._server, "handle_error") as mock_handle_error:
                 with socket.create_connection((proxy.host, proxy.port), timeout=5) as sock:
                     sock.settimeout(2.0)
-                    try:
+                    with contextlib.suppress(ConnectionError):
                         self.assertEqual(sock.recv(1024), b"")
-                    except ConnectionError:
-                        pass
                 mock_handle_error.assert_called_once()
 
             # The single semaphore slot must have been released so the next request succeeds.
@@ -682,10 +679,8 @@ class PlainHttpRelayTest(unittest.TestCase):
         self.addCleanup(idle.close)
         threading.Event().wait(0.2)  # let the handler thread pick the connection up
         proxy.close()
-        try:
+        with contextlib.suppress(ConnectionError):  # a reset is an equally clear close
             self.assertEqual(idle.recv(1), b"")
-        except ConnectionError:
-            pass  # a reset is an equally clear close
 
     def test_rejects_oversized_content_length_with_413_before_reading_body(self):
         upstream = self.upstream(
@@ -1546,10 +1541,8 @@ class ConnectPinnedRacingTest(unittest.TestCase):
 
     def _close_cleanup_sockets(self):
         for s in self._cleanup_sockets:
-            try:
+            with contextlib.suppress(OSError):
                 s.close()
-            except OSError:
-                pass
         self._cleanup_sockets.clear()
 
     def _start_loopback_listener(self) -> tuple[socket.socket, int]:
