@@ -87,64 +87,12 @@ export class ProbeScheduler {
     return promise;
   }
 
-  cancelTab(tabId, options) {
-    const tab = this._tabs.get(tabId);
-    if (!tab) return;
-    const source = options?.source ?? null;
-    const frameId = options?.frameId ?? null;
-    const filtered = source != null || frameId != null;
-
+  _cancelMatching(tabId, tab, matchesQueued, matchesActive, { deferDrain = false } = {}) {
     if (tab.queued.size > 0) {
       const kept = [];
       const dropped = [];
       for (const entry of this._queue) {
-        if (
-          entry.tabId === tabId &&
-          (source == null || entry.item.source === source) &&
-          (frameId == null || (entry.item.frameId ?? null) === frameId)
-        ) {
-          dropped.push(entry);
-        } else {
-          kept.push(entry);
-        }
-      }
-      this._queue = kept;
-      if (!filtered) {
-        tab.queued.clear();
-      } else {
-        for (const queued of dropped) tab.queued.delete(queued.item.key);
-      }
-      for (const queued of dropped) queued.resolve();
-    }
-
-    const requestIds = [];
-    for (const [key, entry] of tab.active) {
-      if (source != null && entry.source !== source) continue;
-      if (frameId != null && entry.frameId !== frameId) continue;
-      entry.cancelled = true;
-      if (entry.requestId !== null) requestIds.push(entry.requestId);
-      tab.active.delete(key);
-      this._activeTotal--;
-    }
-    this._cleanupTab(tabId);
-
-    if (requestIds.length > 0) {
-      this._cancelRequests(requestIds);
-    }
-    this._drain();
-  }
-
-  cancelKeys(tabId, keys) {
-    const tab = this._tabs.get(tabId);
-    if (!tab) return;
-    const keySet = keys instanceof Set ? keys : new Set(keys ?? []);
-    if (keySet.size === 0) return;
-
-    if (tab.queued.size > 0) {
-      const kept = [];
-      const dropped = [];
-      for (const entry of this._queue) {
-        if (entry.tabId === tabId && keySet.has(entry.item.key)) {
+        if (entry.tabId === tabId && matchesQueued(entry)) {
           dropped.push(entry);
         } else {
           kept.push(entry);
@@ -158,9 +106,8 @@ export class ProbeScheduler {
     }
 
     const requestIds = [];
-    for (const key of keySet) {
-      const entry = tab.active.get(key);
-      if (!entry) continue;
+    for (const [key, entry] of tab.active) {
+      if (!matchesActive(key, entry)) continue;
       entry.cancelled = true;
       if (entry.requestId !== null) requestIds.push(entry.requestId);
       tab.active.delete(key);
@@ -171,10 +118,46 @@ export class ProbeScheduler {
     if (requestIds.length > 0) {
       this._cancelRequests(requestIds);
     }
+    if (deferDrain) {
+      queueMicrotask(() => this._drain());
+    } else {
+      this._drain();
+    }
+  }
+
+  cancelTab(tabId, options) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return;
+    const source = options?.source ?? null;
+    const frameId = options?.frameId ?? null;
+    this._cancelMatching(
+      tabId,
+      tab,
+      (entry) =>
+        (source == null || entry.item.source === source) &&
+        (frameId == null || (entry.item.frameId ?? null) === frameId),
+      (_key, entry) =>
+        (source == null || entry.source === source) &&
+        (frameId == null || entry.frameId === frameId),
+      { deferDrain: false },
+    );
+  }
+
+  cancelKeys(tabId, keys) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return;
+    const keySet = keys instanceof Set ? keys : new Set(keys ?? []);
+    if (keySet.size === 0) return;
     // Streams are removed while TabStore admits the one that displaced them, whose probe is queued
     // right after, in the same task. Refill a beat later so it gets the freed slot, instead of the
     // next queued (often chunk or file) probe that it was meant to make room for.
-    queueMicrotask(() => this._drain());
+    this._cancelMatching(
+      tabId,
+      tab,
+      (entry) => keySet.has(entry.item.key),
+      (key) => keySet.has(key),
+      { deferDrain: true },
+    );
   }
 
   clear() {

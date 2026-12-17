@@ -678,3 +678,65 @@ test("cancelKeys is a safe no-op for unknown tabs, empty key sets, and non-match
   assert.equal(scheduler.activeCount(), 0);
 });
 
+test("cancelKeys defers drain until microtask so a synchronous enqueue claims the freed slot", async () => {
+  const { scheduler, started, pending, cancelled, results } = makeProbeScheduler({
+    maxConcurrentPerTab: 1,
+    maxConcurrentGlobal: 1,
+    startRequestId: 20,
+  });
+
+  const pActive = scheduler.enqueue(1, item("https://a/active.m4v"));
+  const pQueued = scheduler.enqueue(1, item("https://a/queued.m4v"));
+
+  assert.deepEqual(started.map((s) => s.url), ["https://a/active.m4v"]);
+  assert.equal(scheduler.activeCount(1), 1);
+  assert.equal(scheduler.queuedCount(1), 1);
+
+  scheduler.cancelKeys(1, ["https://a/active.m4v"]);
+
+  // Drain is deferred to a microtask, so the queued item has not claimed the freed slot yet.
+  assert.deepEqual(cancelled, [20]);
+  assert.deepEqual(started.map((s) => s.url), ["https://a/active.m4v"]);
+  assert.equal(scheduler.activeCount(1), 0);
+  assert.equal(scheduler.queuedCount(1), 1);
+
+  // A synchronous enqueue in the same task claims the freed slot ahead of the queued item.
+  const pDisplacer = scheduler.enqueue(1, item("https://a/displacer.m3u8"));
+  assert.deepEqual(started.map((s) => s.url), [
+    "https://a/active.m4v",
+    "https://a/displacer.m3u8",
+  ]);
+  assert.equal(scheduler.activeCount(1), 1);
+  assert.equal(scheduler.queuedCount(1), 1);
+
+  // Once the microtask runs, the slot is already occupied so the queued item remains queued.
+  await tick();
+  assert.deepEqual(started.map((s) => s.url), [
+    "https://a/active.m4v",
+    "https://a/displacer.m3u8",
+  ]);
+  assert.equal(scheduler.queuedCount(1), 1);
+
+  // Completing the displacer drains the queued item next.
+  pending.get("https://a/active.m4v").reject(new Error("Probe cancelled"));
+  pending.get("https://a/displacer.m3u8").resolve({ info: { title: "displacer" } });
+  await Promise.all([pActive, pDisplacer]);
+
+  assert.deepEqual(started.map((s) => s.url), [
+    "https://a/active.m4v",
+    "https://a/displacer.m3u8",
+    "https://a/queued.m4v",
+  ]);
+
+  pending.get("https://a/queued.m4v").resolve({ info: { title: "queued" } });
+  await pQueued;
+
+  assert.deepEqual(results.map((r) => r.key), [
+    "https://a/displacer.m3u8",
+    "https://a/queued.m4v",
+  ]);
+  assert.equal(scheduler.activeCount(), 0);
+  assert.equal(scheduler.queuedCount(), 0);
+});
+
+
