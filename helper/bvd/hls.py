@@ -323,6 +323,9 @@ def probe_hls(
         return None
     use_variant_cookies = cookie_jar is not None and same_site is not None and same_site(url, best_url)
     variant_cookies = cookie_jar if use_variant_cookies else None
+    # The variant isn't a redirect: the page's player requests it itself, with the page's Referer
+    # and Origin, whatever host it is on. So the captured headers go out as sent (redirects
+    # inside each fetch are still handled like a browser would, in http_fetch).
 
     variant_fetched = _fetch_probe_playlist(
         best_url,

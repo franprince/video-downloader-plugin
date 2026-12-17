@@ -416,6 +416,106 @@ class FetchPooledGetTest(unittest.TestCase):
             [("/start", "custom.example"), ("/dest", f"target.example:{port}")],
         )
 
+    def test_redirect_sanitizes_referer_and_drops_origin_cross_origin_but_preserves_same_origin(self):
+        seen = []
+
+        class HeaderEchoHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((
+                    self.path,
+                    self.headers.get("Host"),
+                    self.headers.get("Referer"),
+                    self.headers.get("Origin"),
+                    self.headers.get("User-Agent"),
+                ))
+                if self.path == "/same-start":
+                    self.send_response(302)
+                    self.send_header("Location", "/same-dest")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/cross-downgrade":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://origin-b.test:{port}/redirected.m3u8")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/cross-http":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://origin-b.test:{port}/http-dest.m3u8")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._start_threaded_server(HeaderEchoHandler)
+        marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
+        marker_origin = "https://origin-a.test"
+
+        with patch_loopback_connect(port), patch_dns(suffixes={".test": "93.184.216.34"}):
+            # 1. Same-origin redirect preserves Referer and Origin verbatim.
+            body, final_url = fetch_pooled_get(
+                f"http://origin-a.test:{port}/same-start",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                headers={"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"},
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(body, b"ok")
+            self.assertEqual(final_url, f"http://origin-a.test:{port}/same-dest")
+            self.assertEqual(
+                seen[-1],
+                ("/same-dest", f"origin-a.test:{port}", marker_referer, marker_origin, "UA/1"),
+            )
+
+            # 2. Cross-origin redirect with HTTPS Referer to HTTP target drops Referer and Origin.
+            seen.clear()
+            body, final_url = fetch_pooled_get(
+                f"http://origin-a.test:{port}/cross-downgrade",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                headers={"referer": marker_referer, "origin": marker_origin, "User-Agent": "UA/1"},
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(body, b"ok")
+            self.assertEqual(final_url, f"http://origin-b.test:{port}/redirected.m3u8")
+            self.assertEqual(
+                seen[-1],
+                ("/redirected.m3u8", f"origin-b.test:{port}", None, None, "UA/1"),
+            )
+
+            # 3. Cross-origin HTTP->HTTP redirect reduces HTTP Referer to origin-only and drops Origin.
+            seen.clear()
+            http_referer = f"http://origin-a.test:{port}/private/watch?token=INERT_MARKER_TOKEN"
+            body, final_url = fetch_pooled_get(
+                f"http://origin-a.test:{port}/cross-http",
+                pool=self.pool,
+                timeout=5.0,
+                max_redirects=3,
+                headers={"Referer": http_referer, "Origin": f"http://origin-a.test:{port}", "User-Agent": "UA/1"},
+                consume=self._read_all,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(body, b"ok")
+            self.assertEqual(final_url, f"http://origin-b.test:{port}/http-dest.m3u8")
+            self.assertEqual(
+                seen[-1],
+                ("/http-dest.m3u8", f"origin-b.test:{port}", f"http://origin-a.test:{port}/", None, "UA/1"),
+            )
+
     def test_connection_close_request_header_prevents_pooling(self):
         client_ports = []
 

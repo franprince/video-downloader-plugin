@@ -200,6 +200,7 @@ export class DownloadStore {
     if (!d || (d.state !== "downloading" && d.state !== "merging")) return false;
     d.cancellingFrom = d.state;
     d.state = "cancelling";
+    this._persist();
     this._changed();
     return true;
   }
@@ -210,6 +211,7 @@ export class DownloadStore {
     const prevState = d.cancellingFrom;
     delete d.cancellingFrom;
     d.state = prevState || "downloading";
+    this._persist();
     this._changed();
     return true;
   }
@@ -235,8 +237,11 @@ export class DownloadStore {
 
   failActive(message) {
     let changed = false;
-    for (const d of this._downloads.values()) {
-      if (ACTIVE.has(d.state)) {
+    for (const [id, d] of this._downloads) {
+      if (d.state === "cancelling") {
+        this._downloads.delete(id);
+        changed = true;
+      } else if (ACTIVE.has(d.state)) {
         delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: message, finishedAt: this._now() });
         changed = true;
