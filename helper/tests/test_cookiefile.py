@@ -146,9 +146,25 @@ class CookieFileTest(unittest.TestCase):
             "https://other.example/live/stream.m3u8",
             "https://unrelated.example/",
         )
+        subdomain_live_urls = {
+            "https://www.bitfan.net/live/stream.m3u8",
+            "https://cdn.bitfan.net/live/stream.m3u8",
+        }
         for url in urls:
             with self.subTest(url=url):
-                self.assertEqual(self._cookie_header(mem_jar, url), self._cookie_header(disk_jar, url))
+                mem_header = self._cookie_header(mem_jar, url)
+                disk_header = self._cookie_header(disk_jar, url)
+                if url in subdomain_live_urls:
+                    # YoutubeDLCookieJar uses DomainLiberal and leaks parent hostOnly cookies
+                    # to subdomains; build_cookie_jar enforces DomainStrictNonDomain.
+                    self.assertNotIn("tok=host-sess", mem_header or "")
+                    disk_without_leaked_tok = "; ".join(
+                        part for part in (disk_header or "").split("; ")
+                        if part and part != "tok=host-sess"
+                    ) or None
+                    self.assertEqual(mem_header, disk_without_leaked_tok)
+                else:
+                    self.assertEqual(mem_header, disk_header)
 
         # Verify HttpOnly metadata, hostOnly domain flags, session discard flag, and expired exclusion explicitly.
         by_name = {c.name: c for c in mem_jar}
@@ -168,8 +184,47 @@ class CookieFileTest(unittest.TestCase):
         self.assertNotIn("old=expired", self._cookie_header(mem_jar, "https://bitfan.net/live/stream.m3u8") or "")
         self.assertNotIn("sid=sec-sub", self._cookie_header(mem_jar, "http://bitfan.net/live/stream.m3u8") or "")
         self.assertIn("sid=sec-sub", self._cookie_header(mem_jar, "https://cdn.bitfan.net/live/stream.m3u8") or "")
+        self.assertIn("tok=host-sess", self._cookie_header(mem_jar, "https://bitfan.net/live/stream.m3u8") or "")
+        self.assertNotIn("tok=host-sess", self._cookie_header(mem_jar, "https://www.bitfan.net/live/stream.m3u8") or "")
+        self.assertNotIn("tok=host-sess", self._cookie_header(mem_jar, "https://cdn.bitfan.net/live/stream.m3u8") or "")
         self.assertIn("wwwonly=exact", self._cookie_header(mem_jar, "https://www.bitfan.net/live/stream.m3u8") or "")
         self.assertNotIn("wwwonly=exact", self._cookie_header(mem_jar, "https://cdn.bitfan.net/live/stream.m3u8") or "")
+
+    def test_build_cookie_jar_enforces_host_only_isolation_on_subdomains(self):
+        cookies = [
+            {"name": "__Host-session", "value": "inert-canary", "domain": "example.com",
+             "path": "/", "secure": True, "httpOnly": True, "hostOnly": True},
+            {"name": "host_upper", "value": "upper-canary", "domain": "EXAMPLE.COM",
+             "path": "/", "secure": True, "httpOnly": False, "hostOnly": True},
+            {"name": "sub_ok", "value": "inert-domain", "domain": ".example.com",
+             "path": "/", "secure": True, "httpOnly": False, "hostOnly": False},
+            {"name": "sub_upper", "value": "upper-domain", "domain": ".EXAMPLE.COM",
+             "path": "/", "secure": True, "httpOnly": False, "hostOnly": False},
+        ]
+        jar = build_cookie_jar(cookies)
+
+        for parent_url in ("https://example.com/variant.m3u8", "https://EXAMPLE.COM/variant.m3u8"):
+            with self.subTest(url=parent_url):
+                header = self._cookie_header(jar, parent_url) or ""
+                self.assertIn("__Host-session=inert-canary", header)
+                self.assertIn("host_upper=upper-canary", header)
+                self.assertIn("sub_ok=inert-domain", header)
+                self.assertIn("sub_upper=upper-domain", header)
+
+        for sub_url in ("https://sub.example.com/variant.m3u8", "https://untrusted.example.com/variant.m3u8"):
+            with self.subTest(url=sub_url):
+                header = self._cookie_header(jar, sub_url) or ""
+                self.assertNotIn("__Host-session=inert-canary", header)
+                self.assertNotIn("host_upper=upper-canary", header)
+                self.assertIn("sub_ok=inert-domain", header)
+                self.assertIn("sub_upper=upper-domain", header)
+
+        host_only_jar = build_cookie_jar([cookies[0]])
+        self.assertEqual(
+            self._cookie_header(host_only_jar, "https://example.com/variant.m3u8"),
+            "__Host-session=inert-canary",
+        )
+        self.assertIsNone(self._cookie_header(host_only_jar, "https://sub.example.com/variant.m3u8"))
 
     def test_build_cookie_jar_skips_malformed_expiry_and_non_dicts(self):
         bad = [
