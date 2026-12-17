@@ -571,3 +571,153 @@ test("subframe about:blank commit during main-frame SPA navigation does not flus
   assert.equal(tabs.get(1, STREAM_OLD).status, "ready");
   assert.deepEqual(probeCalls.map((p) => p.url), [VIDEO_A, STREAM_OLD]);
 });
+
+test("lifecycle handlers execute teardown side effects in exact order and respect optional dependencies", () => {
+  const events = [];
+  const controller = createNavigationController({
+    tabs: {
+      reset(tabId) {
+        events.push(["tabs.reset", tabId]);
+      },
+      removeTab(tabId) {
+        events.push(["tabs.removeTab", tabId]);
+      },
+    },
+    thumbnailCache: {
+      clear(tabId) {
+        events.push(["thumbnailCache.clear", tabId]);
+      },
+    },
+    matchScheduler: {
+      cancelTab(tabId) {
+        events.push(["matchScheduler.cancelTab", tabId]);
+      },
+      cancelFrame(tabId, frameId) {
+        events.push(["matchScheduler.cancelFrame", tabId, frameId]);
+      },
+    },
+    probeController: {
+      cancelTab(tabId) {
+        events.push(["probeController.cancelTab", tabId]);
+      },
+      onRouteTransition(d) {
+        events.push(["probeController.onRouteTransition", d.tabId, d.frameId ?? 0, d.url]);
+        return `route:${d.url}`;
+      },
+    },
+    checkSite(tabId, frameId, url) {
+      events.push(["checkSite", tabId, frameId, url]);
+      return `check:${url}`;
+    },
+  });
+
+  // Main-frame commit
+  assert.equal(
+    controller.onCommitted({ tabId: 1, frameId: 0, url: VIDEO_A }),
+    `check:${VIDEO_A}`,
+  );
+  assert.deepEqual(events, [
+    ["thumbnailCache.clear", 1],
+    ["matchScheduler.cancelTab", 1],
+    ["probeController.cancelTab", 1],
+    ["tabs.reset", 1],
+    ["checkSite", 1, 0, VIDEO_A],
+  ]);
+  assert.equal(controller.getLastUrl(1, 0), VIDEO_A);
+
+  // Subframe commit
+  events.length = 0;
+  assert.equal(
+    controller.onCommitted({ tabId: 1, frameId: 5, url: EMBED_1 }),
+    `route:${EMBED_1}`,
+  );
+  assert.deepEqual(events, [
+    ["matchScheduler.cancelFrame", 1, 5],
+    ["probeController.onRouteTransition", 1, 5, EMBED_1],
+  ]);
+  assert.equal(controller.getLastUrl(1, 5), EMBED_1);
+
+  // Main-frame history route transition (must not call probeController.cancelTab or tabs.reset)
+  events.length = 0;
+  assert.equal(
+    controller.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: VIDEO_B }),
+    `route:${VIDEO_B}`,
+  );
+  assert.deepEqual(events, [
+    ["thumbnailCache.clear", 1],
+    ["matchScheduler.cancelTab", 1],
+    ["probeController.onRouteTransition", 1, 0, VIDEO_B],
+  ]);
+  assert.equal(controller.getLastUrl(1, 0), VIDEO_B);
+  assert.equal(controller.getLastUrl(1, 5), null);
+
+  // Subframe history route transition
+  events.length = 0;
+  assert.equal(
+    controller.onHistoryStateUpdated({ tabId: 1, frameId: 5, url: EMBED_2 }),
+    `route:${EMBED_2}`,
+  );
+  assert.deepEqual(events, [
+    ["matchScheduler.cancelFrame", 1, 5],
+    ["probeController.onRouteTransition", 1, 5, EMBED_2],
+  ]);
+  assert.equal(controller.getLastUrl(1, 5), EMBED_2);
+
+  // Main-frame hash-route transition via onReferenceFragmentUpdated
+  events.length = 0;
+  const hashRoute1 = "https://spa.example/#/video/1";
+  assert.equal(
+    controller.onReferenceFragmentUpdated({ tabId: 1, frameId: 0, url: hashRoute1 }),
+    `route:${hashRoute1}`,
+  );
+  assert.deepEqual(events, [
+    ["thumbnailCache.clear", 1],
+    ["matchScheduler.cancelTab", 1],
+    ["probeController.onRouteTransition", 1, 0, hashRoute1],
+  ]);
+
+  // Subframe hash-route transition via onReferenceFragmentUpdated
+  events.length = 0;
+  const embedHash = "https://player.example.com/#/clip/1";
+  assert.equal(
+    controller.onReferenceFragmentUpdated({ tabId: 1, frameId: 5, url: embedHash }),
+    `route:${embedHash}`,
+  );
+  assert.deepEqual(events, [
+    ["matchScheduler.cancelFrame", 1, 5],
+    ["probeController.onRouteTransition", 1, 5, embedHash],
+  ]);
+
+  // Tab removal
+  events.length = 0;
+  controller.onTabRemoved(1);
+  assert.deepEqual(events, [
+    ["thumbnailCache.clear", 1],
+    ["matchScheduler.cancelTab", 1],
+    ["probeController.cancelTab", 1],
+    ["tabs.removeTab", 1],
+  ]);
+  assert.equal(controller.getLastUrl(1, 0), null);
+  assert.equal(controller.getLastUrl(1, 5), null);
+
+  // Optional dependencies omitted remain safe
+  const empty = createNavigationController();
+  assert.equal(empty.onCommitted({ tabId: 2, frameId: 0, url: ARTICLE }), undefined);
+  assert.doesNotThrow(() => empty.onTabRemoved(2));
+
+  const withoutCancelFrame = createNavigationController({
+    matchScheduler: {
+      cancelTab() {},
+    },
+    probeController: {
+      cancelTab() {},
+      onRouteTransition(d) {
+        return d.url;
+      },
+    },
+  });
+  assert.equal(withoutCancelFrame.onCommitted({ tabId: 3, frameId: 0, url: ARTICLE }), undefined);
+  assert.equal(withoutCancelFrame.onCommitted({ tabId: 3, frameId: 4, url: EMBED_1 }), EMBED_1);
+  assert.equal(withoutCancelFrame.onHistoryStateUpdated({ tabId: 3, frameId: 0, url: FEED }), FEED);
+  assert.doesNotThrow(() => withoutCancelFrame.onTabRemoved(3));
+});
