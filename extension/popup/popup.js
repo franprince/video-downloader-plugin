@@ -579,47 +579,63 @@ function itemActions(item, ctx) {
   return result;
 }
 
-function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null, activeItemKeys = null }) {
-  const cancelError = cancelErrors.get(d.downloadId) || null;
-  const cancelErrorEl = cancelError
-    ? el("span", { className: "error cancel-error", title: cancelError }, cancelError)
-    : null;
-  const cancel = scopedButton(
-    "Cancel",
-    "danger",
-    helperReady
-      ? () => {
-          const clickedAt = recentDownloadClicks.get(d.itemKey);
-          if (clickedAt !== undefined && Date.now() - clickedAt < CANCEL_GUARD_MS) return;
-          recentDownloadClicks.delete(d.itemKey);
-          if (cancelErrors.delete(d.downloadId) && prevState) render(prevState);
-          send({ type: "cancel", downloadId: d.downloadId });
-        }
-      : null,
-    `${idPrefix}-cancel`,
+function downloadActions(
+  d,
+  {
+    key,
+    idPrefix,
     titleId,
-    helperReady ? {} : { disabled: true, title: helperDisabledTitle },
-  );
-  const labelTarget = progressLabelTarget(d);
+    helperReady = true,
+    helperDisabledTitle = null,
+    revealError = null,
+    cancelError = null,
+    retryDisabled = false,
+    retryDisabledTitle = null,
+  },
+) {
+  const cancelControls = () => [
+    scopedButton(
+      "Cancel",
+      "danger",
+      helperReady
+        ? () => {
+            const clickedAt = recentDownloadClicks.get(d.itemKey);
+            if (clickedAt !== undefined && Date.now() - clickedAt < CANCEL_GUARD_MS) return;
+            recentDownloadClicks.delete(d.itemKey);
+            if (cancelErrors.delete(d.downloadId) && prevState) render(prevState);
+            send({ type: "cancel", downloadId: d.downloadId });
+          }
+        : null,
+      `${idPrefix}-cancel`,
+      titleId,
+      helperReady ? {} : { disabled: true, title: helperDisabledTitle },
+    ),
+    cancelError
+      ? el("span", { className: "error cancel-error", title: cancelError }, cancelError)
+      : null,
+  ];
   switch (d.state) {
     case "downloading": {
+      const labelTarget = progressLabelTarget(d);
       const label = labelTarget ? `Download progress for ${labelTarget}` : "Download progress";
       const { bar, fill, pct } = progressBar({ label, percent: d.percent });
       const speed = el("span", { className: "speed" }, formatSpeed(d.speed));
       return {
-        actions: [bar, speed, cancel, cancelErrorEl],
+        actions: [bar, speed, ...cancelControls()],
         refs: { bar, fill, pct, speed },
       };
     }
     case "merging": {
+      const labelTarget = progressLabelTarget(d);
       const label = labelTarget ? `Merging ${labelTarget}` : "Merging download";
       const { bar } = progressBar({ label, indeterminate: true });
       return {
-        actions: [bar, cancel, cancelErrorEl],
+        actions: [bar, ...cancelControls()],
         refs: {},
       };
     }
     case "cancelling": {
+      const labelTarget = progressLabelTarget(d);
       const label = labelTarget ? `Cancelling ${labelTarget}` : "Cancelling download";
       const { bar } = progressBar({
         label,
@@ -644,7 +660,6 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
       };
     }
     case "done": {
-      const revealError = revealErrors.get(d.downloadId) || null;
       const showBtn = scopedButton(
         "Show in folder",
         "primary reveal",
@@ -669,8 +684,6 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
       };
     }
     default: {
-      const retryDisabled = Boolean(d.itemKey && activeItemKeys?.has(d.itemKey));
-      const retryDisabledTitle = retryDisabled ? "Already downloading" : null;
       return buildErrorActions({
         key,
         idPrefix,
@@ -839,7 +852,17 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null, activeIt
           key,
           snapshot,
           buildActions: ({ idPrefix, titleId }) =>
-            downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle, activeItemKeys }),
+            downloadActions(d, {
+              key,
+              idPrefix,
+              titleId,
+              helperReady,
+              helperDisabledTitle,
+              revealError,
+              cancelError,
+              retryDisabled,
+              retryDisabledTitle,
+            }),
           cardProps: {
             thumbnail: d.thumbnail,
             duration: d.duration,

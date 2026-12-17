@@ -3627,3 +3627,37 @@ test("the second click of a double-click on Retry does not cancel the retried do
   getCards(list)[0].querySelector("button.danger").click();
   assert.deepEqual(sent.filter((m) => m.type === "cancel"), [{ type: "cancel", downloadId: "d-retried" }]);
 });
+
+test("done, error, and cancelling download renders do not create unused cancel elements", async () => {
+  const { list, counts, resetCounts, emitState } = await mountPopup();
+  const countElements = (node) =>
+    1 + node.children.reduce((sum, child) => sum + countElements(child), 0);
+
+  resetCounts();
+  emitState({
+    downloads: [
+      makeDownload("d-done", { state: "done", path: "/tmp/video.mp4" }),
+      makeDownload("d-err", { state: "error", error: "Network failed" }),
+      makeDownload("d-cancelling", { state: "cancelling", percent: 40 }),
+    ],
+  });
+
+  const mountedElements = getSections(list).reduce((sum, section) => sum + countElements(section), 0);
+  assert.equal(counts.createElement, mountedElements);
+
+  const cards = getCards(list);
+  assert.equal(cards.length, 3);
+
+  const cancellingCard = cards.find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-cancelling");
+  assert.equal(cancellingCard.querySelector("button.danger")?.textContent, "Cancelling…");
+
+  const doneCard = cards.find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-done");
+  assert.equal(doneCard.querySelector(".status-saved")?.textContent, "Saved");
+  assert.equal(doneCard.querySelector("button.reveal")?.textContent, "Show in folder");
+  assert.equal(doneCard.querySelector("button.danger"), null);
+
+  const errorCard = cards.find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-err");
+  assert.equal(errorCard.querySelector(".error")?.textContent, "Network failed");
+  assert.equal(errorCard.querySelector("button.secondary")?.textContent, "Retry");
+  assert.equal(errorCard.querySelector("button.danger"), null);
+});
