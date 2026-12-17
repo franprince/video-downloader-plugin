@@ -2778,3 +2778,201 @@ test("completing cancel restores focus to the item row in On this tab instead of
   emitState({ downloads: [betaDl], items: [betaItem] });
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
+
+test("port onDisconnect reconnects with bounded exponential backoff, re-subscribes, and resets backoff after state", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ports, disconnectPort, emitState, window: win } = await mountPopup();
+  try {
+    assert.equal(ports.length, 1);
+    assert.deepEqual(ports[0].sent, [{ type: "subscribe", tabId: 7 }]);
+
+    // First disconnect: 100 ms backoff.
+    disconnectPort(ports[0]);
+    t.mock.timers.tick(99);
+    assert.equal(ports.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [{ type: "subscribe", tabId: 7 }]);
+
+    // Consecutive disconnects before a state message back off exponentially up to 2000 ms.
+    const expectedDelays = [200, 400, 800, 1600, 2000, 2000];
+    for (const delay of expectedDelays) {
+      const before = ports.length;
+      disconnectPort(ports[before - 1]);
+      t.mock.timers.tick(delay - 1);
+      assert.equal(ports.length, before, `should not reconnect before ${delay}ms`);
+      t.mock.timers.tick(1);
+      assert.equal(ports.length, before + 1, `should reconnect at ${delay}ms`);
+      assert.deepEqual(ports[before].sent, [{ type: "subscribe", tabId: 7 }]);
+    }
+
+    // Receiving a valid state message resets the backoff counter back to 100 ms.
+    emitState({ items: [] });
+    const countAfterState = ports.length;
+    disconnectPort(ports[countAfterState - 1]);
+    t.mock.timers.tick(99);
+    assert.equal(ports.length, countAfterState);
+    t.mock.timers.tick(1);
+    assert.equal(ports.length, countAfterState + 1);
+    assert.deepEqual(ports[countAfterState].sent, [{ type: "subscribe", tabId: 7 }]);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("chrome.runtime.connect errors retry with bounded backoff and stop at max attempts until manual reconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ports, connectAttempts, disconnectPort, setConnectBehavior, reconnect, window: win } = await mountPopup();
+  try {
+    assert.equal(connectAttempts.length, 1);
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+
+    disconnectPort(ports[0]);
+    for (let i = 0; i < 15; i++) {
+      t.mock.timers.tick(2000);
+    }
+
+    // 1 initial connect + 10 bounded retries, then stops instead of looping forever.
+    assert.equal(connectAttempts.length, 11);
+    assert.equal(ports.length, 1);
+
+    // Manual #reconnect resets attempts and connects immediately once worker is back.
+    setConnectBehavior(null);
+    reconnect.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "reconnect" },
+    ]);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("send catches disconnected-port errors, reconnects immediately, and ignores stale port events", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { list, banner, ports, emitState, emitMessageOnPort, disconnectPort, window: win } = await mountPopup();
+  try {
+    emitState({ items: [makeItem("v1")] });
+    const downloadBtn = getCards(list)[0].querySelector("button.primary");
+
+    // Simulate a dead port whose postMessage throws before onDisconnect has fired.
+    ports[0].throwOnPostMessage = true;
+    assert.doesNotThrow(() => downloadBtn.click());
+
+    // Immediately reconnected and re-subscribed on a fresh port.
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [{ type: "subscribe", tabId: 7 }]);
+
+    // Stale port's late onDisconnect must not tear down the active port.
+    disconnectPort(ports[0]);
+    t.mock.timers.tick(500);
+    assert.equal(ports.length, 2);
+
+    // Stale port's late onMessage must be ignored.
+    emitMessageOnPort(ports[0], {
+      type: "state",
+      helper: { status: "missing", message: "stale banner", fix: "./install.sh" },
+      items: [],
+      downloads: [],
+    });
+    assert.equal(banner.hidden, true);
+
+    // Active port still accepts messages cleanly.
+    downloadBtn.click();
+    assert.deepEqual(ports[1].sent[1], {
+      type: "download",
+      tabId: 7,
+      key: "v1",
+      height: null,
+    });
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("clicking #reconnect while disconnected reconnects first and sends subscribe then reconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ports, reconnect, disconnectPort, window: win } = await mountPopup();
+  try {
+    // Case 1: port already cleared via onDisconnect.
+    disconnectPort(ports[0]);
+    assert.equal(ports.length, 1);
+
+    reconnect.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "reconnect" },
+    ]);
+
+    // Case 2: port still assigned but throws on postMessage.
+    ports[1].throwOnPostMessage = true;
+    assert.doesNotThrow(() => reconnect.click());
+    assert.equal(ports.length, 3);
+    assert.deepEqual(ports[2].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "reconnect" },
+    ]);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("pendingThumbnails are cleared on disconnect and failed send so thumbnails re-fetch on fresh state", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ports, emitState, disconnectPort, window: win } = await mountPopup();
+  try {
+    const thumbA = "https://cdn.example.com/item-a.jpg";
+    const thumbB = "https://cdn.example.com/item-b.jpg";
+
+    emitState({ items: [makeItem("a", { thumbnail: thumbA })] });
+    assert.deepEqual(
+      ports[0].sent.filter((m) => m.type === "fetch_thumbnail"),
+      [{ type: "fetch_thumbnail", url: thumbA }],
+    );
+
+    // Port disconnects while thumbA is still pending (no thumbnail reply arrived).
+    disconnectPort(ports[0]);
+    t.mock.timers.tick(100);
+    assert.equal(ports.length, 2);
+
+    // Fresh state snapshot renders: thumbA must be re-requested on the new port.
+    emitState({ items: [makeItem("a", { thumbnail: thumbA })] });
+    assert.deepEqual(
+      ports[1].sent.filter((m) => m.type === "fetch_thumbnail"),
+      [{ type: "fetch_thumbnail", url: thumbA }],
+    );
+
+    // If postMessage throws during requestThumbnail, thumbB is not left wedged in pendingThumbnails.
+    ports[1].throwOnPostMessage = true;
+    emitState({ items: [makeItem("b", { thumbnail: thumbB })] });
+    assert.equal(ports.length, 3);
+
+    // Fresh state on the reconnected port fetches thumbB.
+    emitState({ items: [makeItem("b", { thumbnail: thumbB })] });
+    assert.deepEqual(
+      ports[2].sent.filter((m) => m.type === "fetch_thumbnail"),
+      [{ type: "fetch_thumbnail", url: thumbB }],
+    );
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("pending port reconnect timer is cleared on pagehide and unload", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  for (const eventType of ["pagehide", "unload"]) {
+    const { ports, disconnectPort, window: win } = await mountPopup();
+    assert.equal(ports.length, 1);
+
+    disconnectPort(ports[0]);
+    win.dispatch(eventType);
+
+    t.mock.timers.tick(10_000);
+    assert.equal(ports.length, 1, `should not reconnect after ${eventType}`);
+  }
+});
