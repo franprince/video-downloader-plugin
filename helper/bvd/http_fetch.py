@@ -169,9 +169,7 @@ def _can_reuse_connection(conn: _PinnedConn | None, resp: http.client.HTTPRespon
         return False
     if not resp.chunked and resp.length not in (None, 0):
         return False
-    if "close" in _connection_header_tokens(resp.headers):
-        return False
-    return True
+    return "close" not in _connection_header_tokens(resp.headers)
 
 
 class PinnedConnectionPool:
