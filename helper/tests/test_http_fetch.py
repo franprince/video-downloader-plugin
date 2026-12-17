@@ -184,36 +184,6 @@ class PublicRedirectHandlerTest(unittest.TestCase):
         self.assertIn("Authorization", new_req.headers)
         self.assertIn("Cookie", new_req.headers)
         self.assertEqual(new_req._bvd_pinned_addrs, ("93.184.216.34",))
-        self.assertFalse(hasattr(new_req, "_bvd_redirect_hops"))
-        self.assertFalse(hasattr(new_req, "_bvd_max_redirects"))
-
-    def test_custom_strip_headers_and_unredirected_headers_and_hop_limit(self):
-        handler = _PublicRedirectHandler(
-            strip_headers=frozenset({"host", "cookie", "authorization"}),
-            strip_unredirected_headers=True,
-            default_max_redirects=2,
-        )
-        req = urllib.request.Request(
-            "https://a.example/start",
-            headers={"Host": "a.example", "Authorization": "Bearer tok", "Cookie": "sid=1", "Accept": "image/png"},
-        )
-        req.add_unredirected_header("Authorization", "Bearer unredir")
-        req.add_unredirected_header("Cookie", "unredir=1")
-        fp = mock.Mock()
-        with mock.patch("bvd.http_fetch.validate_public_url", return_value=("93.184.216.34",)):
-            hop1 = handler.redirect_request(req, fp, 302, "Found", {}, "https://b.example/1")
-            hop2 = handler.redirect_request(hop1, fp, 302, "Found", {}, "https://b.example/2")
-            with self.assertRaises(ValueError):
-                handler.redirect_request(hop2, fp, 302, "Found", {}, "https://b.example/3")
-
-        fp.close.assert_called_once()
-        for hdr in ("Host", "Cookie", "Authorization"):
-            self.assertNotIn(hdr, hop1.headers)
-            self.assertNotIn(hdr, hop1.unredirected_hdrs)
-        self.assertEqual(hop1.headers.get("Accept"), "image/png")
-        self.assertEqual(hop1._bvd_redirect_hops, 1)
-        self.assertEqual(hop2._bvd_redirect_hops, 2)
-        self.assertEqual(hop2._bvd_max_redirects, 2)
 
     def test_cancelled_redirect_closes_fp_and_raises_fetch_cancelled(self):
         handler = _PublicRedirectHandler()
@@ -225,12 +195,6 @@ class PublicRedirectHandlerTest(unittest.TestCase):
         with self.assertRaises(FetchCancelled):
             handler.redirect_request(req, fp, 302, "Found", {}, "https://b.example/next")
         fp.close.assert_called_once()
-
-    def test_build_pinned_opener_sets_optional_user_agent(self):
-        default_opener = build_pinned_opener()
-        custom_opener = build_pinned_opener(user_agent="Mozilla/5.0 TestAgent")
-        self.assertEqual(custom_opener.addheaders, [("User-Agent", "Mozilla/5.0 TestAgent")])
-        self.assertNotEqual(default_opener.addheaders, custom_opener.addheaders)
 
 
 class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):

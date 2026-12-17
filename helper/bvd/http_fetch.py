@@ -1,6 +1,5 @@
 """Shared DNS-pinned, SSRF-guarded urllib HTTP(S) transport."""
 
-from collections.abc import Iterable
 import http.client
 import http.cookiejar
 import ssl
@@ -9,8 +8,6 @@ import threading
 import urllib.request
 
 from .netguard import ConnectCancelled, connect_pinned_with_addr, validate_public_url
-
-_DEFAULT_STRIP_REDIRECT_HEADERS = frozenset({"host"})
 
 
 class FetchCancelled(Exception):
@@ -109,29 +106,11 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(
-        self,
-        *,
-        strip_headers: Iterable[str] = _DEFAULT_STRIP_REDIRECT_HEADERS,
-        strip_unredirected_headers: bool = False,
-        default_max_redirects: int | None = None,
-    ):
-        self._strip_headers = frozenset(h.lower() for h in strip_headers)
-        self._strip_unredirected_headers = strip_unredirected_headers
-        self._default_max_redirects = default_max_redirects
-
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         cancel_state = getattr(req, "_bvd_cancel_state", None)
         if cancel_state is not None and cancel_state.is_cancelled():
             fp.close()
             raise FetchCancelled("HLS fetch cancelled")
-        max_hops = getattr(req, "_bvd_max_redirects", self._default_max_redirects)
-        hops = None
-        if max_hops is not None:
-            hops = getattr(req, "_bvd_redirect_hops", 0) + 1
-            if hops > max_hops:
-                fp.close()
-                raise ValueError(f"too many redirects (limit {max_hops})")
         try:
             addrs = validate_public_url(newurl)
         except ValueError:
@@ -140,39 +119,23 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
             for k in list(new_req.headers):
-                if k.lower() in self._strip_headers:
+                if k.lower() == "host":
                     del new_req.headers[k]
-            if self._strip_unredirected_headers:
-                for k in list(new_req.unredirected_hdrs):
-                    if k.lower() in self._strip_headers:
-                        del new_req.unredirected_hdrs[k]
             new_req._bvd_pinned_addrs = addrs
             if cancel_state is not None:
                 new_req._bvd_cancel_state = cancel_state
-            if max_hops is not None:
-                new_req._bvd_redirect_hops = hops
-                new_req._bvd_max_redirects = max_hops
         return new_req
 
 
 def build_pinned_opener(
     cookie_jar: http.cookiejar.CookieJar | None = None,
-    *,
-    user_agent: str | None = None,
-    strip_redirect_headers: Iterable[str] = _DEFAULT_STRIP_REDIRECT_HEADERS,
-    strip_unredirected_headers: bool = False,
-    max_redirects: int | None = None,
 ) -> urllib.request.OpenerDirector:
     """Build a DNS-pinned, SSRF-guarded urllib OpenerDirector."""
     opener = urllib.request.OpenerDirector()
     handlers: list[urllib.request.BaseHandler] = [
         _PinnedHTTPHandler(),
         _PinnedHTTPSHandler(),
-        _PublicRedirectHandler(
-            strip_headers=strip_redirect_headers,
-            strip_unredirected_headers=strip_unredirected_headers,
-            default_max_redirects=max_redirects,
-        ),
+        _PublicRedirectHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
     ]
@@ -180,6 +143,4 @@ def build_pinned_opener(
         handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
     for handler in handlers:
         opener.add_handler(handler)
-    if user_agent is not None:
-        opener.addheaders = [("User-Agent", user_agent)]
     return opener
