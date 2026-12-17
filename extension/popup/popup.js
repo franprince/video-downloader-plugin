@@ -4,6 +4,8 @@ import {
   CONNECTING_MESSAGE,
   DRM_MESSAGE,
   LIVE_MESSAGE,
+  PORT_DISCONNECTED_MESSAGE,
+  PORT_RECONNECTED_MESSAGE,
   RECONNECTING_MESSAGE,
   createLiveAnnouncer,
   diffAnnouncements,
@@ -34,6 +36,7 @@ const PORT_RECONNECT_MAX_MS = 2000;
 const PORT_RECONNECT_MAX_ATTEMPTS = 10;
 
 let port = null;
+let portStatus = "reconnecting"; // "connected" | "reconnecting" | "disconnected"
 let tabId;
 let portReconnectTimer = null;
 let portReconnectAttempts = 0;
@@ -81,10 +84,33 @@ function disconnectCurrentPort() {
   }
 }
 
+// Called once the automatic reconnects have run out.
+function enterPortDisconnected() {
+  if (portStatus === "disconnected") return;
+  portStatus = "disconnected";
+  const disconnectAnnouncement = [{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }];
+  if (prevState) {
+    render(prevState, { extraAnnouncements: disconnectAnnouncement });
+    return;
+  }
+  const focusCtx = captureFocusContext();
+  menuController.close();
+  pendingThumbnails.clear();
+  clearThumbnailObservations();
+  renderBanner(null);
+  list.hidden = true;
+  empty.hidden = true;
+  restoreFocusAfterRender(focusCtx, []);
+  liveAnnouncer.announce(disconnectAnnouncement);
+}
+
 function schedulePortReconnect() {
   if (popupClosing || tabId === undefined) return;
   if (portReconnectTimer !== null) return;
-  if (portReconnectAttempts >= PORT_RECONNECT_MAX_ATTEMPTS) return;
+  if (portReconnectAttempts >= PORT_RECONNECT_MAX_ATTEMPTS) {
+    enterPortDisconnected();
+    return;
+  }
   const delay = Math.min(PORT_RECONNECT_BASE_MS * (2 ** portReconnectAttempts), PORT_RECONNECT_MAX_MS);
   portReconnectAttempts += 1;
   portReconnectTimer = setTimeout(() => {
@@ -115,6 +141,7 @@ function send(msg) {
     disconnectCurrentPort();
     schedulePortReconnect();
   }
+  // No banner yet: retries are still pending. schedulePortReconnect shows it once they run out.
   return false;
 }
 
@@ -1094,13 +1121,26 @@ function selectBannerFixCommand() {
 }
 
 function renderBanner(helper) {
+  const fixEl = banner.querySelector(".banner-fix");
+  const actionsEl = banner.querySelector(".banner-actions");
+  const codeEl = banner.querySelector("code");
+  if (portStatus === "disconnected") {
+    banner.hidden = false;
+    banner.className = "banner";
+    banner.querySelector(".banner-message").textContent = PORT_DISCONNECTED_MESSAGE;
+    if (codeEl) codeEl.textContent = "";
+    if (fixEl) fixEl.hidden = true;
+    if (copyCommandBtn) copyCommandBtn.hidden = true;
+    if (actionsEl) actionsEl.hidden = false;
+    currentFix = "";
+    resetCopyButton();
+    return true;
+  }
   const status = helper?.status;
   const isError = status === "missing" || status === "deps" || status === "reconnecting" || status === "stopped";
   const isConnecting = status === "connecting";
   const show = isError || isConnecting;
   banner.hidden = !show;
-  const fixEl = banner.querySelector(".banner-fix");
-  const actionsEl = banner.querySelector(".banner-actions");
   if (!show) {
     banner.className = "banner";
     currentFix = "";
@@ -1113,7 +1153,6 @@ function renderBanner(helper) {
     if (fixEl) fixEl.hidden = true;
     if (copyCommandBtn) copyCommandBtn.hidden = true;
     if (actionsEl) actionsEl.hidden = true;
-    const codeEl = banner.querySelector("code");
     if (codeEl) codeEl.textContent = "";
     currentFix = "";
     resetCopyButton();
@@ -1122,7 +1161,6 @@ function renderBanner(helper) {
   banner.className = "banner";
   banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
   const nextFix = (helper.fix || "").trim();
-  const codeEl = banner.querySelector("code");
   if (codeEl) codeEl.textContent = nextFix;
   if (fixEl) fixEl.hidden = !nextFix;
   if (copyCommandBtn) copyCommandBtn.hidden = !nextFix;
@@ -1150,9 +1188,10 @@ function placeChildAt(parent, element, index) {
   else parent.append(element);
 }
 
-function render(state) {
+function render(state, { extraAnnouncements = [] } = {}) {
   const focusCtx = captureFocusContext();
   const bannerVisible = renderBanner(state.helper);
+  // A lost popup port doesn't disable anything: a click reconnects and is sent on the new port.
   const helperReady = state.helper?.status === "ok";
   currentHelperReady = helperReady;
   const helperDisabledTitle = helperReady
@@ -1236,7 +1275,7 @@ function render(state) {
   empty.hidden = sectionPlans.length > 0 || bannerVisible;
   syncAllErrorOverflows();
   restoreFocusAfterRender(focusCtx, allRowViews);
-  const announcements = diffAnnouncements(prevState, state);
+  const announcements = [...extraAnnouncements, ...diffAnnouncements(prevState, state)];
   prevState = state;
   liveAnnouncer.announce(announcements);
 }
@@ -1273,6 +1312,13 @@ function handleTransientDownloadError({ downloadId, message }, errorMap, fallbac
 
 function handleReconnectClick() {
   portReconnectAttempts = 0;
+  if (portStatus === "disconnected") {
+    // The popup lost the background, not the helper: reconnect the popup only. Sending
+    // "reconnect" would restart a working helper and fail the downloads in progress.
+    disconnectCurrentPort();
+    if (!connectPort()) liveAnnouncer.announce([{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }]);
+    return;
+  }
   send({ type: "reconnect" });
 }
 
@@ -1300,10 +1346,16 @@ if (copyCommandBtn) {
 
 function handlePortMessage(msg) {
   if (msg.type === "state") {
+    const wasDisconnected = portStatus === "disconnected";
+    portStatus = "connected";
     portReconnectAttempts = 0;
     pendingDownloads.clear();
     pendingRetries.clear();
-    render(msg);
+    render(msg, {
+      extraAnnouncements: wasDisconnected
+        ? [{ politeness: "polite", text: PORT_RECONNECTED_MESSAGE }]
+        : [],
+    });
   } else if (msg.type === "progress") {
     applyProgress(msg);
   } else if (msg.type === "reveal_error") {
@@ -1336,6 +1388,7 @@ function connectPort() {
   currentPort.onDisconnect?.addListener(() => {
     if (currentPort !== port) return;
     port = null;
+    if (portStatus === "connected") portStatus = "reconnecting";
     pendingThumbnails.clear();
     schedulePortReconnect();
   });

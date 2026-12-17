@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { PORT_DISCONNECTED_MESSAGE, PORT_RECONNECTED_MESSAGE } from "../lib/announcements.js";
 import { mountPopup } from "./helpers/popup-dom.js";
 
 function makeDownload(id, extra = {}) {
@@ -2916,14 +2917,12 @@ test("chrome.runtime.connect errors retry with bounded backoff and stop at max a
     assert.equal(connectAttempts.length, 11);
     assert.equal(ports.length, 1);
 
-    // Manual #reconnect resets attempts and connects immediately once worker is back.
+    // Manual #reconnect resets attempts and connects immediately once worker is back. The popup
+    // lost the background, not the helper, so it doesn't ask for a helper restart.
     setConnectBehavior(null);
     reconnect.click();
     assert.equal(ports.length, 2);
-    assert.deepEqual(ports[1].sent, [
-      { type: "subscribe", tabId: 7 },
-      { type: "reconnect" },
-    ]);
+    assert.deepEqual(ports[1].sent, [{ type: "subscribe", tabId: 7 }]);
   } finally {
     win.dispatch("pagehide");
   }
@@ -3187,6 +3186,124 @@ test("stopped banner renders crash message without install copy, hides copy-comm
   assert.equal(empty.hidden, false);
   assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
 });
+
+test("initial disconnect exhaustion shows disconnect banner, announces assertively, and recovers via #reconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const {
+    banner,
+    bannerFix,
+    bannerActions,
+    copyCommand,
+    reconnect,
+    empty,
+    list,
+    livePolite,
+    liveAssertive,
+    ports,
+    connectAttempts,
+    disconnectPort,
+    setConnectBehavior,
+    emitState,
+    window: win,
+  } = await mountPopup();
+  try {
+    // Realistic initial DOM visibility matches popup.html.
+    assert.equal(banner.hidden, true);
+    assert.equal(empty.hidden, true);
+    assert.equal(connectAttempts.length, 1);
+
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[0]);
+
+    // Exhaust all 10 retries (100+200+400+800+1600+2000*5 = 13,100 ms).
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(2000);
+    }
+    assert.equal(connectAttempts.length, 11);
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.className, "banner");
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(bannerFix.hidden, true);
+    assert.equal(copyCommand.hidden, true);
+    assert.equal(bannerActions.hidden, false);
+    assert.equal(reconnect.hidden, false);
+    assert.equal(empty.hidden, true);
+    assert.equal(list.hidden, true);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Clicking #reconnect while still unavailable re-announces assertively.
+    liveAssertive.textContent = "";
+    reconnect.click();
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Once the service worker recovers, #reconnect opens a new port (no helper restart) and fresh
+    // state restores the UI.
+    setConnectBehavior(null);
+    reconnect.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [{ type: "subscribe", tabId: 7 }]);
+
+    emitState({ helper: { status: "ok", message: null, fix: null }, items: [], downloads: [] });
+    assert.equal(banner.hidden, true);
+    assert.equal(empty.hidden, false);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("after port reconnects run out the banner shows, but controls stay enabled and a click is sent on a new port", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { doc, list, banner, reconnect, livePolite, liveAssertive, ports, emitState, disconnectPort, setConnectBehavior, window: win } =
+    await mountPopup();
+  try {
+    const state = {
+      helper: { status: "ok", message: null, fix: null },
+      items: [makeItem("v1", { info: { duration: 120, live: false, drm: false, heights: [1080, 720] } })],
+      downloads: [
+        makeDownload("dl-active", { state: "downloading", percent: 45 }),
+        makeDownload("dl-done", { state: "done", percent: 100, path: "/tmp/video.mp4" }),
+      ],
+    };
+    emitState(state);
+    const downloadBtn = getCards(list).find((c) => c.querySelector("button.caret")).querySelector("button.primary");
+    downloadBtn.focus();
+
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[0]);
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(2000);
+    }
+
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(reconnect.hidden, false);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Nothing is disabled and focus stays put: a click is what reconnects.
+    const buttons = Array.from(list.querySelectorAll("button")).filter((b) => !b.hasClass("error-toggle"));
+    for (const btn of buttons) assert.equal(btn.getAttribute("disabled"), null, `${btn.textContent || btn.className} disabled`);
+    const liveDownloadBtn = getCards(list).find((c) => c.querySelector("button.caret")).querySelector("button.primary");
+    assert.equal(doc.activeElement, liveDownloadBtn);
+
+    setConnectBehavior(null);
+    liveDownloadBtn.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent[0], { type: "subscribe", tabId: 7 });
+    assert.equal(ports[1].sent[1].type, "download");
+
+    emitState(state);
+    assert.equal(banner.hidden, true);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
 
 test("reconnecting banner shows error styling, keeps Try again visible, emits one alert, and stopped shows no install command", async () => {
   const { list, banner, bannerFix, bannerActions, copyCommand, reconnect, empty, livePolite, liveAssertive, sent, emitState } =

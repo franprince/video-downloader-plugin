@@ -9,6 +9,8 @@ export const EMPTY_MESSAGE = "Waiting for media…";
 export const CONNECTING_MESSAGE = "Connecting to helper…";
 export const RECONNECTING_MESSAGE = "Reconnecting to helper…";
 export const HELPER_CONNECTED_MESSAGE = "Helper connected.";
+export const PORT_DISCONNECTED_MESSAGE = "Lost connection to the extension background.";
+export const PORT_RECONNECTED_MESSAGE = "Reconnected to the extension background.";
 
 const HELPER_ERROR_STATUSES = new Set(["missing", "deps", "reconnecting", "stopped"]);
 const HELPER_CRASH_STATUSES = new Set(["reconnecting", "stopped", "missing"]);
