@@ -1,6 +1,7 @@
 """Small HLS playlist reader: live or finished, total duration, DRM."""
 
 import http.client
+import http.cookiejar
 import logging
 import re
 import socket
@@ -10,9 +11,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Sequence
 
+from .cookiefile import build_cookie_jar
 from .http_fetch import (
     FetchCancelled,
     PinnedConnectionPool,
@@ -232,11 +233,23 @@ def _release_if_clean(
     _HLS_POOL.release(scheme, host, port, ssl_context, conn)
     return True
 
+CookieInput = http.cookiejar.CookieJar | Sequence[dict] | None
+
+
+def _coerce_cookie_jar(cookies: CookieInput) -> http.cookiejar.CookieJar | None:
+    if cookies is None:
+        return None
+    if isinstance(cookies, http.cookiejar.CookieJar):
+        return cookies
+    if isinstance(cookies, Sequence) and not isinstance(cookies, (str, bytes)):
+        return build_cookie_jar(cookies) if cookies else None
+    raise TypeError(f"unsupported cookies argument: {type(cookies).__name__}")
+
 
 def fetch_text_with_url(
     url: str,
     headers: dict,
-    cookie_path: Path | None,
+    cookies: CookieInput,
     timeout: float = 15,
     *,
     pinned_addrs: tuple[str, ...] | None = None,
@@ -247,17 +260,10 @@ def fetch_text_with_url(
     # The URL can come from a remote playlist, so only public web fetches are allowed:
     # no file:, ftp:, data:, or non-public IP targets, not even through a redirect or DNS rebinding.
     addrs = validate_public_url(url, pinned_addrs=pinned_addrs)
-    jar = None
-    if cookie_path:
-        from yt_dlp.cookies import YoutubeDLCookieJar  # handles #HttpOnly_ lines and 0 = session
-
-        jar = YoutubeDLCookieJar(str(cookie_path))
-        jar.load()
-
+    jar = _coerce_cookie_jar(cookies)
     req_headers = dict(headers or {})
     current_url = url
     hops = 0
-
     cancel_state: _FetchCancelState | None = None
     if cancel_event is not None:
         cancel_state = _FetchCancelState(cancel_event)
@@ -460,7 +466,7 @@ def fetch_text_with_url(
 def fetch_text(
     url: str,
     headers: dict,
-    cookie_path: Path | None,
+    cookies: CookieInput,
     timeout: float = 15,
     *,
     pinned_addrs: tuple[str, ...] | None = None,
@@ -469,7 +475,7 @@ def fetch_text(
     text, _ = fetch_text_with_url(
         url,
         headers,
-        cookie_path,
+        cookies,
         timeout,
         pinned_addrs=pinned_addrs,
         cancel_event=cancel_event,
@@ -497,7 +503,7 @@ def _check_probe_budget(deadline: float, cancel_event: threading.Event | None) -
 def _fetch_probe_playlist(
     url: str,
     headers: dict,
-    cookie_path: Path | None,
+    cookies: CookieInput,
     *,
     deadline: float,
     pinned_addrs: tuple[str, ...] | None,
@@ -510,7 +516,7 @@ def _fetch_probe_playlist(
         return fetch_text_with_url(
             url,
             headers,
-            cookie_path,
+            cookies,
             timeout=remaining,
             pinned_addrs=pinned_addrs,
             cancel_event=cancel_event,
@@ -534,7 +540,7 @@ def _fetch_probe_playlist(
 def probe_hls(
     url: str,
     headers: dict,
-    cookie_path: Path | None,
+    cookies: CookieInput,
     *,
     timeout: float = 15,
     pinned_addrs: tuple[str, ...] | None = None,
@@ -543,10 +549,11 @@ def probe_hls(
 ) -> dict | None:
     """Probe an HLS stream URL in process, returning None to trigger yt-dlp fallback."""
     deadline = time.monotonic() + timeout
+    cookie_jar = _coerce_cookie_jar(cookies)
     fetched = _fetch_probe_playlist(
         url,
         headers,
-        cookie_path,
+        cookie_jar,
         deadline=deadline,
         pinned_addrs=pinned_addrs,
         cancel_event=cancel_event,
@@ -582,11 +589,8 @@ def probe_hls(
         # stream. A refused (non-public) variant still raises, since that playlist is hostile.
         log.debug("in-process HLS variant host unresolvable for %s: %s", best_url, e)
         return None
-    variant_cookies = (
-        cookie_path
-        if (cookie_path is not None and same_site is not None and same_site(url, best_url))
-        else None
-    )
+    use_variant_cookies = cookie_jar is not None and same_site is not None and same_site(url, best_url)
+    variant_cookies = cookie_jar if use_variant_cookies else None
 
     variant_fetched = _fetch_probe_playlist(
         best_url,

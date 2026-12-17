@@ -3,15 +3,13 @@ import http.cookiejar
 import http.server
 import socket
 import sys
-import tempfile
 import threading
 import time
-import types
 import unittest
 import urllib.error
-from pathlib import Path
 from unittest import mock
 
+from bvd.cookiefile import build_cookie_jar
 from bvd.hls import (
     FetchCancelled,
     close_hls_pool,
@@ -21,6 +19,7 @@ from bvd.hls import (
     parse_master_playlist,
     probe_hls,
 )
+from bvd.probe import is_same_site
 from bvd.netguard import (
     _FAILED_ADDRS,
     UnresolvableHostError,
@@ -852,26 +851,106 @@ class ProbeHlsTest(unittest.TestCase):
         )
         seen_cookies = []
 
-        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
-            seen_cookies.append((url, cookie_path))
+        def fake_fetch(url, headers, cookies, timeout=15, *, pinned_addrs=None, cancel_event=None):
+            seen_cookies.append((url, cookies))
             if url.endswith("master.m3u8"):
                 return master, url
             return MEDIA + "#EXT-X-ENDLIST\n", url
 
-        cookie_file = Path("/tmp/fake-cookies.txt")
+        jar = http.cookiejar.CookieJar()
         with mock.patch("bvd.hls.fetch_text_with_url", side_effect=fake_fetch):
             res = probe_hls(
                 "https://93.184.216.34/master.m3u8",
                 {},
-                cookie_file,
+                jar,
                 pinned_addrs=("93.184.216.34",),
                 same_site=lambda a, b: False,
             )
         self.assertIsNotNone(res)
         self.assertEqual(seen_cookies, [
-            ("https://93.184.216.34/master.m3u8", cookie_file),
+            ("https://93.184.216.34/master.m3u8", jar),
             ("https://93.184.216.35/720.m3u8", None),
         ])
+
+    def test_authenticated_probe_hls_without_yt_dlp_reuses_opener_and_isolates_cross_site(self):
+        received: list[tuple[str, str | None]] = []
+        routes: dict[str, bytes] = {}
+
+        class CookieCaptureHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append((self.path, self.headers.get("Cookie")))
+                body = routes[self.path]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, CookieCaptureHandler)
+        routes["/same-master.m3u8"] = (
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n"
+        ).encode()
+        routes["/cross-master.m3u8"] = (
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://other.example:{port}/720.m3u8\n"
+        ).encode()
+        routes["/720.m3u8"] = (MEDIA + "#EXT-X-ENDLIST\n").encode()
+
+        cookies = [
+            {"name": "sub", "value": "ok", "domain": ".bitfan.net", "path": "/", "secure": False,
+             "httpOnly": True, "hostOnly": False},
+            {"name": "host", "value": "only", "domain": "www.bitfan.net", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": True},
+            {"name": "sec", "value": "https-only", "domain": ".bitfan.net", "path": "/", "secure": True,
+             "httpOnly": False, "hostOnly": False},
+            {"name": "other", "value": "leak", "domain": ".other.example", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": False},
+        ]
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host in ("www.bitfan.net", "cdn.bitfan.net", "other.example"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        blocked = {"yt_dlp": None, "yt_dlp.cookies": None}
+        with mock.patch.dict(sys.modules, blocked), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_loopback_connect(port):
+            # Same-site master + variant with pre-built CookieJar: jar reused without rebuilding, cookies sent to both (with hostOnly isolation).
+            with mock.patch("bvd.hls.build_cookie_jar", wraps=build_cookie_jar) as build_jar:
+                res = probe_hls(
+                    f"http://www.bitfan.net:{port}/same-master.m3u8",
+                    {},
+                    build_cookie_jar(cookies),
+                    pinned_addrs=("93.184.216.34",),
+                    same_site=is_same_site,
+                )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["heights"], [720])
+            self.assertEqual(build_jar.call_count, 0)
+            self.assertEqual(len(received), 2)
+            self.assertIn("sub=ok", received[0][1] or "")
+            self.assertIn("host=only", received[0][1] or "")
+            self.assertNotIn("sec=", received[0][1] or "")
+            self.assertEqual(received[1], ("/720.m3u8", "sub=ok"))
+
+            # Cross-site variant with raw cookie list: 1 CookieJar built, cross-site variant omits Cookie header.
+            received.clear()
+            with mock.patch("bvd.hls.build_cookie_jar", wraps=build_cookie_jar) as build_jar:
+                res = probe_hls(
+                    f"http://www.bitfan.net:{port}/cross-master.m3u8",
+                    {},
+                    cookies,
+                    pinned_addrs=("93.184.216.34",),
+                    same_site=is_same_site,
+                )
+            self.assertIsNotNone(res)
+            self.assertEqual(build_jar.call_count, 1)
+            self.assertEqual(len(received), 2)
+            self.assertIn("sub=ok", received[0][1] or "")
+            self.assertEqual(received[1], ("/720.m3u8", None))
 
     def test_timeout_budget_enforced_across_both_fetches(self):
         master = (
@@ -1221,33 +1300,33 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
         port = start_http_server(self, CookieHandler, server_cls=CountingServer)
         self.addCleanup(close_hls_pool)
 
-        fake_yt_dlp = types.ModuleType("yt_dlp")
-        fake_cookies = types.ModuleType("yt_dlp.cookies")
-        fake_cookies.YoutubeDLCookieJar = http.cookiejar.MozillaCookieJar
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cookie_file = Path(tmpdir) / "cookies.txt"
-            cookie_file.write_text(
-                "# Netscape HTTP Cookie File\n"
-                "cdn.example\tFALSE\t/\tFALSE\t2147483647\tsid\tsecret123\n",
-                encoding="utf-8",
+        cookies = [
+            {
+                "name": "sid",
+                "value": "secret123",
+                "domain": "cdn.example",
+                "path": "/",
+                "secure": False,
+                "httpOnly": False,
+                "hostOnly": True,
+                "expirationDate": 2147483647,
+            }
+        ]
+        with patch_loopback_connect(port):
+            # 1. Authenticated request with cookies sends Cookie and pools the socket.
+            fetch_text(
+                f"http://cdn.example:{port}/auth.m3u8",
+                {},
+                cookies,
+                pinned_addrs=("93.184.216.34",),
             )
-            with mock.patch.dict(sys.modules, {"yt_dlp": fake_yt_dlp, "yt_dlp.cookies": fake_cookies}), \
-                 patch_loopback_connect(port):
-                # 1. Authenticated request with cookie_path sends Cookie and pools the socket.
-                fetch_text(
-                    f"http://cdn.example:{port}/auth.m3u8",
-                    {},
-                    cookie_file,
-                    pinned_addrs=("93.184.216.34",),
-                )
-                # 2. Cookieless request reuses the SAME socket and must NOT send any Cookie.
-                fetch_text(
-                    f"http://cdn.example:{port}/anon.m3u8",
-                    {},
-                    None,
-                    pinned_addrs=("93.184.216.34",),
-                )
+            # 2. Cookieless request reuses the SAME socket and must NOT send any Cookie.
+            fetch_text(
+                f"http://cdn.example:{port}/anon.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
 
         self.assertEqual(len(accepted), 1)
         self.assertEqual(
