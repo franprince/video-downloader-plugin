@@ -599,7 +599,7 @@ test("persist strips transient cancellingFrom without mutating in-memory record"
   assert.equal("cancellingFrom" in savedD1, false);
 });
 
-test("load reconciles downloading, merging, and cancelling records into retryable error records and persists", async () => {
+test("load turns interrupted downloads into retryable errors, drops ones being cancelled, and forgets old tab ids", async () => {
   const saved = [
     {
       downloadId: "d-downloading",
@@ -680,9 +680,15 @@ test("load reconciles downloading, merging, and cancelling records into retryabl
   await store.load();
   await tick();
 
-  for (const id of ["d-downloading", "d-merging", "d-cancelling"]) {
+  // The user was cancelling this one when the browser closed: it is not brought back.
+  assert.equal(store.get("d-cancelling"), undefined);
+  assert.equal(storage.data.downloads.some((d) => d.downloadId === "d-cancelling"), false);
+
+  for (const id of ["d-downloading", "d-merging"]) {
     const rec = store.get(id);
     assert.equal(rec.state, "error");
+    assert.equal(rec.error, "This download was interrupted before it finished.");
+    assert.equal(rec.tabId, null);
     assert.equal(typeof rec.error, "string");
     assert.ok(rec.error.length > 0);
     assert.equal(rec.speed, null);
@@ -700,6 +706,7 @@ test("load reconciles downloading, merging, and cancelling records into retryabl
 
   assert.equal(store.get("d-done").state, "done");
   assert.equal(store.get("d-done").path, "/done.mp4");
+  assert.equal(store.get("d-done").tabId, null);
 });
 
 test("persist is deferred while load is in flight and in-memory active downloads are not reconciled", async () => {

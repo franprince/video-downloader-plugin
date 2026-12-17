@@ -5,7 +5,8 @@ const STORAGE_KEY = "downloads";
 const KEEP_FINISHED = 20;
 const ACTIVE = new Set(["downloading", "merging", "cancelling"]);
 const FINISHED = new Set(["done", "error"]);
-const INTERRUPTED_ERROR = "The browser closed before this download finished.";
+// Shown after a browser restart, but also after the extension is reloaded or updated.
+const INTERRUPTED_ERROR = "This download was interrupted before it finished.";
 
 function serializeForStorage(download) {
   if (!("cancellingFrom" in download)) return download;
@@ -37,9 +38,15 @@ export class DownloadStore {
       let reconciled = false;
       try {
         const saved = (await this._storage.get(STORAGE_KEY))[STORAGE_KEY] || [];
-        for (const d of saved) {
-          if (this._downloads.has(d.downloadId)) continue;
-          if (ACTIVE.has(d.state)) {
+        for (const saved_d of saved) {
+          if (this._downloads.has(saved_d.downloadId)) continue;
+          // Tab ids from an earlier session can belong to another tab now (even a private one),
+          // and retry would read cookies through it, so restored rows forget theirs.
+          const d = { ...saved_d, tabId: null };
+          if (d.state === "cancelling") {
+            // The user was already cancelling it: don't bring it back as a retryable error.
+            reconciled = true;
+          } else if (ACTIVE.has(d.state)) {
             const { cancellingFrom, ...rest } = d;
             this._downloads.set(d.downloadId, {
               ...rest,
