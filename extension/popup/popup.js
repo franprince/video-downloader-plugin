@@ -1120,53 +1120,58 @@ function selectBannerFixCommand() {
   selection.addRange(range);
 }
 
-function renderBanner(helper) {
-  const fixEl = banner.querySelector(".banner-fix");
-  const actionsEl = banner.querySelector(".banner-actions");
-  const codeEl = banner.querySelector("code");
+function resolveBannerView(helper) {
   if (portStatus === "disconnected") {
-    banner.hidden = false;
-    banner.className = "banner";
-    banner.querySelector(".banner-message").textContent = PORT_DISCONNECTED_MESSAGE;
-    if (codeEl) codeEl.textContent = "";
-    if (fixEl) fixEl.hidden = true;
-    if (copyCommandBtn) copyCommandBtn.hidden = true;
-    if (actionsEl) actionsEl.hidden = false;
-    currentFix = "";
-    resetCopyButton();
-    return true;
+    return {
+      className: "banner",
+      message: PORT_DISCONNECTED_MESSAGE,
+      fix: "",
+      showActions: true,
+      forceResetCopy: true,
+    };
   }
   const status = helper?.status;
+  if (status === "connecting") {
+    return {
+      className: "banner connecting",
+      message: CONNECTING_MESSAGE,
+      fix: "",
+      showActions: false,
+      forceResetCopy: true,
+    };
+  }
   const isError = status === "missing" || status === "deps" || status === "reconnecting" || status === "stopped";
-  const isConnecting = status === "connecting";
-  const show = isError || isConnecting;
-  banner.hidden = !show;
-  if (!show) {
+  if (!isError) return null;
+  return {
+    className: "banner",
+    message: formatBannerMessage(helper),
+    fix: (helper.fix || "").trim(),
+    showActions: true,
+    forceResetCopy: false,
+  };
+}
+
+function renderBanner(helper) {
+  const view = resolveBannerView(helper);
+  if (!view) {
+    banner.hidden = true;
     banner.className = "banner";
     currentFix = "";
     resetCopyButton();
     return false;
   }
-  if (isConnecting) {
-    banner.className = "banner connecting";
-    banner.querySelector(".banner-message").textContent = CONNECTING_MESSAGE;
-    if (fixEl) fixEl.hidden = true;
-    if (copyCommandBtn) copyCommandBtn.hidden = true;
-    if (actionsEl) actionsEl.hidden = true;
-    if (codeEl) codeEl.textContent = "";
-    currentFix = "";
-    resetCopyButton();
-    return true;
-  }
-  banner.className = "banner";
-  banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
-  const nextFix = (helper.fix || "").trim();
-  if (codeEl) codeEl.textContent = nextFix;
-  if (fixEl) fixEl.hidden = !nextFix;
-  if (copyCommandBtn) copyCommandBtn.hidden = !nextFix;
-  if (actionsEl) actionsEl.hidden = false;
-  if (nextFix !== currentFix) {
-    currentFix = nextFix;
+  const fixEl = banner.querySelector(".banner-fix");
+  const actionsEl = banner.querySelector(".banner-actions");
+  const codeEl = banner.querySelector("code");
+  banner.hidden = false;
+  banner.className = view.className;
+  banner.querySelector(".banner-message").textContent = view.message;
+  if (codeEl) codeEl.textContent = view.fix;
+  if (fixEl) fixEl.hidden = !view.fix;
+  if (copyCommandBtn) copyCommandBtn.hidden = !view.fix;
+  if (actionsEl) actionsEl.hidden = !view.showActions;
+  if (view.forceResetCopy || view.fix !== currentFix) {
+    currentFix = view.fix;
     resetCopyButton();
   }
   return true;
