@@ -151,6 +151,164 @@ class RunProbeTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_probe_cancel_kills_sigterm_ignoring_child_and_unlinks_cookie(self):
+        child_pidfile = Path(self._tmp.name) / "child.pid"
+        child_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(child_pidfile)!r}).write_text(str(os.getpid())); "
+            "time.sleep(30)"
+        )
+        script = (
+            "import os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+            "time.sleep(30)\n"
+        )
+        cancel = threading.Event()
+        result = {}
+
+        def worker():
+            result["reply"] = run_probe(
+                req(extractor="Vimeo", url="https://vimeo.com/1"),
+                self.work,
+                [sys.executable, "-c", script],
+                timeout=30,
+                cancel_event=cancel,
+            )
+
+        with mock.patch("bvd.probe._KILL_GRACE_SECONDS", 0.2):
+            t = threading.Thread(target=worker)
+            t.start()
+            deadline = time.monotonic() + 5
+            while not child_pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(child_pidfile.exists(), "child script did not start")
+            child_pid = int(child_pidfile.read_text())
+            try:
+                started = time.monotonic()
+                cancel.set()
+                t.join(timeout=5)
+                elapsed = time.monotonic() - started
+                self.assertFalse(t.is_alive(), "probe hung after cancel with SIGTERM-ignoring child")
+                self.assertGreaterEqual(elapsed, 0.15)
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(
+                    result["reply"],
+                    {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True},
+                )
+                self.assertEqual(list(self.work.glob("cookies-*")), [])
+                wait_dead = time.monotonic() + 1.0
+                while time.monotonic() < wait_dead:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                try:
+                    os.kill(child_pid, 9)
+                except ProcessLookupError:
+                    pass
+
+    def test_probe_timeout_kills_sigterm_ignoring_child_and_unlinks_cookie(self):
+        child_pidfile = Path(self._tmp.name) / "child-timeout.pid"
+        child_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(child_pidfile)!r}).write_text(str(os.getpid())); "
+            "time.sleep(30)"
+        )
+        script = (
+            "import os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+            "time.sleep(30)\n"
+        )
+        with mock.patch("bvd.probe._KILL_GRACE_SECONDS", 0.2):
+            started = time.monotonic()
+            reply = run_probe(
+                req(extractor="Vimeo", url="https://vimeo.com/1"),
+                self.work,
+                [sys.executable, "-c", script],
+                timeout=0.3,
+            )
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(reply, {"ok": False, "error": "Timed out while checking this video", "drm": False})
+        self.assertEqual(list(self.work.glob("cookies-*")), [])
+        if child_pidfile.exists():
+            child_pid = int(child_pidfile.read_text())
+            try:
+                wait_dead = time.monotonic() + 1.0
+                while time.monotonic() < wait_dead:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                try:
+                    os.kill(child_pid, 9)
+                except ProcessLookupError:
+                    pass
+
+    def test_probe_cancel_bounds_pipe_drain_when_detached_child_holds_pipes(self):
+        detached_pidfile = Path(self._tmp.name) / "detached.pid"
+        script = (
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "child = subprocess.Popen([\n"
+            "    sys.executable, '-c', 'import time; time.sleep(30)',\n"
+            "], start_new_session=True)\n"
+            f"pathlib.Path({str(detached_pidfile)!r}).write_text(str(child.pid))\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            "time.sleep(30)\n"
+        )
+        cancel = threading.Event()
+        result = {}
+
+        def worker():
+            result["reply"] = run_probe(
+                req(extractor="Vimeo", url="https://vimeo.com/1"),
+                self.work,
+                [sys.executable, "-c", script],
+                timeout=30,
+                cancel_event=cancel,
+            )
+
+        with (
+            mock.patch("bvd.probe._KILL_GRACE_SECONDS", 0.1),
+            mock.patch("bvd.probe._PIPE_DRAIN_TIMEOUT_SECONDS", 0.2),
+        ):
+            t = threading.Thread(target=worker)
+            t.start()
+            deadline = time.monotonic() + 5
+            while not detached_pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(detached_pidfile.exists(), "detached child did not start")
+            detached_pid = int(detached_pidfile.read_text())
+            try:
+                started = time.monotonic()
+                cancel.set()
+                t.join(timeout=5)
+                elapsed = time.monotonic() - started
+                self.assertFalse(t.is_alive(), "probe hung on detached child holding pipes")
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(
+                    result["reply"],
+                    {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True},
+                )
+                self.assertEqual(list(self.work.glob("cookies-*")), [])
+            finally:
+                try:
+                    os.kill(detached_pid, 9)
+                except ProcessLookupError:
+                    pass
+
     def test_reports_the_url_that_worked(self):
         reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1", referer="https://blog/x"))
         self.assertEqual((reply["info"]["url"], reply["info"]["referer"]), ("https://vimeo.com/1", "https://blog/"))
@@ -325,7 +483,7 @@ class RunProbeTest(unittest.TestCase):
     def test_hls_details_skips_non_public_format_url(self):
         with mock.patch("bvd.probe.fetch_text") as fetch, \
              mock.patch("bvd.netguard.socket.getaddrinfo",
-                        side_effect=lambda host, port, **kw: [(2, 1, 6, "", ("127.0.0.1" if host == "c" else "93.184.216.34", port))]):
+                        side_effect=lambda host, port, **_kw: [(2, 1, 6, "", ("127.0.0.1" if host == "c" else "93.184.216.34", port))]):
             reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
         self.assertTrue(reply["ok"])
         fetch.assert_not_called()

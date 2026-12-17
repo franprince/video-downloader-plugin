@@ -15,8 +15,17 @@ export const PORT_RECONNECTED_MESSAGE = "Reconnected to the extension background
 const HELPER_ERROR_STATUSES = new Set(["missing", "deps", "reconnecting", "stopped"]);
 const HELPER_CRASH_STATUSES = new Set(["reconnecting", "stopped", "missing"]);
 
+export function isHelperErrorStatus(status) {
+  return HELPER_ERROR_STATUSES.has(status);
+}
+
 function isHelperBlocking(helper) {
-  return Boolean(helper && (HELPER_ERROR_STATUSES.has(helper.status) || helper.status === "connecting"));
+  return Boolean(helper && (isHelperErrorStatus(helper.status) || helper.status === "connecting"));
+}
+
+function formatHelperCrashMessage(helper) {
+  const base = (helper.message || "").trim() || "The helper stopped unexpectedly.";
+  return helper.status === "reconnecting" ? `${base} Reconnecting…` : base;
 }
 
 export function formatBannerMessage(helper) {
@@ -24,29 +33,21 @@ export function formatBannerMessage(helper) {
   if (helper.status === "missing") {
     return `${helper.message} Run this in the brave-video-downloader folder:`;
   }
-  if (helper.status === "reconnecting") {
-    const base = (helper.message || "").trim() || "The helper stopped unexpectedly.";
-    return `${base} Reconnecting…`;
-  }
-  if (helper.status === "stopped") {
-    return (helper.message || "").trim() || "The helper stopped unexpectedly.";
+  if (helper.status === "reconnecting" || helper.status === "stopped") {
+    return formatHelperCrashMessage(helper);
   }
   return `${helper.message}. Install with:`;
 }
 
 function formatHelperAnnouncement(helper) {
+  if (helper.status === "reconnecting" || helper.status === "stopped") {
+    return formatHelperCrashMessage(helper);
+  }
   const message = (helper.message || "").trim();
   const fix = (helper.fix || "").trim();
   if (helper.status === "missing") {
     if (message && fix) return `${message} Run ${fix} in the brave-video-downloader folder.`;
     return message || "The helper isn't installed or didn't start.";
-  }
-  if (helper.status === "reconnecting") {
-    const base = message || "The helper stopped unexpectedly.";
-    return `${base} Reconnecting…`;
-  }
-  if (helper.status === "stopped") {
-    return message || "The helper stopped unexpectedly.";
   }
   if (message && fix) return `${message}. Install with: ${fix}`;
   return message || "Missing required dependencies.";
@@ -122,7 +123,7 @@ export function diffAnnouncements(prevState, nextState) {
     if (!prevState || prevHelper?.status !== "connecting") {
       events.push({ politeness: "polite", text: CONNECTING_MESSAGE });
     }
-  } else if (nextHelper && HELPER_ERROR_STATUSES.has(nextHelper.status)) {
+  } else if (nextHelper && isHelperErrorStatus(nextHelper.status)) {
     if (!prevState || !sameHelperError(prevHelper, nextHelper)) {
       events.push({ politeness: "assertive", text: formatHelperAnnouncement(nextHelper) });
     }

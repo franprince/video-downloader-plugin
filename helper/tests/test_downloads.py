@@ -4,6 +4,7 @@ import os
 import queue
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -12,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.downloads import DownloadManager, sweep_stale_work_dirs
+from bvd.downloads import DownloadManager, place_file, sweep_stale_work_dirs
 from bvd.netguard import clear_dns_cache
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
@@ -367,9 +368,8 @@ class DownloadManagerTest(unittest.TestCase):
             ["d1"],
         ]
         for bad_id in invalid_ids:
-            with self.subTest(download_id=bad_id):
-                with self.assertRaises(ValueError):
-                    self.start("dl-ok", download_id=bad_id)
+            with self.subTest(download_id=bad_id), self.assertRaises(ValueError):
+                self.start("dl-ok", download_id=bad_id)
 
         with self.assertRaises(ValueError):
             self.manager.start({"url": "https://vimeo.com/1", "kind": "site", "title": "NoId"})
@@ -659,6 +659,328 @@ class DownloadManagerTest(unittest.TestCase):
             if stalled_thread is not None:
                 stalled_thread.join(timeout=5)
 
+    def test_cancel_kills_sigterm_ignoring_child_unblocks_pipes_and_cleans_temp(self):
+        child_pidfile = Path(self._tmp.name) / "dl-child.pid"
+        child_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(child_pidfile)!r}).write_text(str(os.getpid())); "
+            "time.sleep(30)"
+        )
+        script = (
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+            f"while not pathlib.Path({str(child_pidfile)!r}).exists(): time.sleep(0.01)\n"
+            "print('BVD-PARTS \"1\" []', flush=True)\n"
+            "print('BVD-PROGRESS \"1\" ' + json.dumps({'status': 'downloading', 'downloaded_bytes': 10, 'total_bytes': 100}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        manager = DownloadManager(self.events.put, self.dl, self.work, [sys.executable, "-c", script])
+        child_pid = None
+        try:
+            with mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.2):
+                manager.start({
+                    "downloadId": "d-orphan", "url": "https://vimeo.com/1", "kind": "site",
+                    "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                    "cookies": [], "useCookies": False, "title": "Orphan", "height": None,
+                })
+                wait_for(self.events, "progress")
+                child_pid = int(child_pidfile.read_text())
+                started = time.monotonic()
+                manager.cancel("d-orphan")
+                wait_for(self.events, "cancelled", timeout=5)
+                elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 2.0)
+            wait_dead = time.monotonic() + 1.0
+            while time.monotonic() < wait_dead:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            deadline = time.monotonic() + 2.0
+            while ((self.work / "d-orphan").exists() or "d-orphan" in manager._active) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((self.work / "d-orphan").exists())
+            self.assertNotIn("d-orphan", manager._active)
+        finally:
+            manager.cancel_all()
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_cancel_all_kills_sigterm_ignoring_children_in_parallel(self):
+        pid_dir = Path(self._tmp.name) / "children"
+        pid_dir.mkdir()
+        script = (
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"pidfile = pathlib.Path({str(pid_dir)!r}) / f'{{os.getpid()}}.pid'\n"
+            "child_code = (\n"
+            "    'import os, pathlib, signal, time; '\n"
+            "    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+            "    f'pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); '\n"
+            "    'time.sleep(30)'\n"
+            ")\n"
+            "subprocess.Popen([sys.executable, '-c', child_code])\n"
+            "while not pidfile.exists(): time.sleep(0.01)\n"
+            "print('BVD-PARTS \"1\" []', flush=True)\n"
+            "print('BVD-PROGRESS \"1\" ' + json.dumps({'status': 'downloading', 'downloaded_bytes': 10, 'total_bytes': 100}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        manager = DownloadManager(self.events.put, self.dl, self.work, [sys.executable, "-c", script])
+        child_pids: list[int] = []
+        try:
+            with mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.3):
+                for did in ("d1", "d2"):
+                    manager.start({
+                        "downloadId": did, "url": "https://vimeo.com/1", "kind": "site",
+                        "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                        "cookies": [], "useCookies": False, "title": f"Orphan-{did}", "height": None,
+                    })
+                seen_progress = set()
+                deadline = time.monotonic() + 10
+                while len(seen_progress) < 2 and time.monotonic() < deadline:
+                    e = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                    if e["event"] == "progress":
+                        seen_progress.add(e["downloadId"])
+                self.assertEqual(seen_progress, {"d1", "d2"})
+                child_pids = [int(p.read_text()) for p in pid_dir.glob("*.pid")]
+                self.assertEqual(len(child_pids), 2)
+
+                started = time.monotonic()
+                manager.cancel_all()
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+
+            for cpid in child_pids:
+                wait_dead = time.monotonic() + 1.0
+                while time.monotonic() < wait_dead:
+                    try:
+                        os.kill(cpid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(cpid, 0)
+
+            cancelled = set()
+            deadline = time.monotonic() + 5
+            while len(cancelled) < 2 and time.monotonic() < deadline:
+                e = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                if e["event"] == "cancelled":
+                    cancelled.add(e["downloadId"])
+            self.assertEqual(cancelled, {"d1", "d2"})
+            deadline = time.monotonic() + 2.0
+            while ((self.work / "d1").exists() or (self.work / "d2").exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((self.work / "d1").exists())
+            self.assertFalse((self.work / "d2").exists())
+        finally:
+            manager.cancel_all()
+            for cpid in child_pids:
+                try:
+                    os.kill(cpid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_cancel_bounds_pipe_drain_when_detached_child_holds_pipes(self):
+        detached_pidfile = Path(self._tmp.name) / "dl-detached.pid"
+        script = (
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "child = subprocess.Popen([\n"
+            "    sys.executable, '-c', 'import time; time.sleep(30)',\n"
+            "], start_new_session=True)\n"
+            f"pathlib.Path({str(detached_pidfile)!r}).write_text(str(child.pid))\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            "print('BVD-PARTS \"1\" []', flush=True)\n"
+            "print('BVD-PROGRESS \"1\" ' + json.dumps({'status': 'downloading', 'downloaded_bytes': 10, 'total_bytes': 100}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        manager = DownloadManager(self.events.put, self.dl, self.work, [sys.executable, "-c", script])
+        detached_pid = None
+        try:
+            with (
+                mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.1),
+                mock.patch("bvd.downloads._PIPE_DRAIN_TIMEOUT_SECONDS", 0.2),
+            ):
+                manager.start({
+                    "downloadId": "d-detached", "url": "https://vimeo.com/1", "kind": "site",
+                    "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                    "cookies": [], "useCookies": False, "title": "Detached", "height": None,
+                })
+                wait_for(self.events, "progress")
+                detached_pid = int(detached_pidfile.read_text())
+                started = time.monotonic()
+                manager.cancel("d-detached")
+                wait_for(self.events, "cancelled", timeout=5)
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 2.0)
+            deadline = time.monotonic() + 2.0
+            while ((self.work / "d-detached").exists() or "d-detached" in manager._active) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((self.work / "d-detached").exists())
+            self.assertNotIn("d-detached", manager._active)
+        finally:
+            manager.cancel_all()
+            if detached_pid is not None:
+                try:
+                    os.kill(detached_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+
+class PlaceFileTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.src_dir = root / "cache"
+        self.src_dir.mkdir()
+        self.dl = root / "downloads"
+        self.dl.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _exdev_from_src(self, real_link):
+        def link(src, dst):
+            if Path(src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst)
+        return link
+
+    def test_exdev_placement_succeeds_when_the_filesystem_refuses_chmod(self):
+        src = self.src_dir / "src.mp4"
+        src.write_bytes(b"video")
+        with mock.patch("bvd.downloads.os.link", side_effect=self._exdev_from_src(os.link)), \
+             mock.patch("bvd.downloads.shutil.copymode", side_effect=PermissionError(1, "Operation not permitted")):
+            placed = place_file(src, self.dl, "Clip")
+        self.assertEqual(placed.read_bytes(), b"video")
+        self.assertEqual([p.name for p in self.dl.iterdir()], ["Clip.mp4"])
+
+    def test_concurrent_exdev_same_stem_preserves_bytes_and_distinct_paths(self):
+        payloads = [bytes([0x41 + i]) * (128 * 1024) for i in range(4)]
+        sources = []
+        for i, payload in enumerate(payloads):
+            src = self.src_dir / f"src-{i}.mp4"
+            src.write_bytes(payload)
+            sources.append(src)
+
+        real_link = os.link
+        real_copyfile = shutil.copyfile
+        barrier = threading.Barrier(len(sources), timeout=10)
+
+        def synced_copyfile(src, dst, *args, **kwargs):
+            barrier.wait()
+            return real_copyfile(src, dst, *args, **kwargs)
+
+        results: list[Path] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker(src: Path):
+            try:
+                placed = place_file(src, self.dl, "My Video")
+                with lock:
+                    results.append(placed)
+            except BaseException as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(exc)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=self._exdev_from_src(real_link)), \
+             mock.patch("bvd.downloads.shutil.copyfile", side_effect=synced_copyfile):
+            threads = [threading.Thread(target=worker, args=(src,)) for src in sources]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), len(sources))
+        self.assertEqual(len(set(results)), len(sources))
+        expected_names = {"My Video.mp4", "My Video (1).mp4", "My Video (2).mp4", "My Video (3).mp4"}
+        self.assertEqual({p.name for p in results}, expected_names)
+        self.assertEqual({p.read_bytes() for p in results}, set(payloads))
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertEqual(sorted(p.name for p in self.dl.iterdir()), sorted(expected_names))
+        for src in sources:
+            self.assertFalse(src.exists())
+
+    def test_exdev_collision_retries_link_without_recopying(self):
+        src = self.src_dir / "source.mp4"
+        payload = b"unique-video-payload" * 1024
+        src.write_bytes(payload)
+        real_link = os.link
+        staged_link_attempts = 0
+
+        def link_with_collision(link_src, link_dst):
+            nonlocal staged_link_attempts
+            if Path(link_src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            staged_link_attempts += 1
+            if staged_link_attempts == 1:
+                # Simulate another writer claiming target between unique_path() and os.link().
+                Path(link_dst).write_bytes(b"racer")
+                raise FileExistsError(errno.EEXIST, "File exists", str(link_dst))
+            return real_link(link_src, link_dst)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=link_with_collision), \
+             mock.patch("bvd.downloads.shutil.copyfile", wraps=shutil.copyfile) as copy_spy:
+            placed = place_file(src, self.dl, "Clip")
+
+        self.assertEqual(copy_spy.call_count, 1)
+        self.assertEqual(staged_link_attempts, 2)
+        self.assertEqual(placed, self.dl / "Clip (1).mp4")
+        self.assertEqual(placed.read_bytes(), payload)
+        self.assertEqual((self.dl / "Clip.mp4").read_bytes(), b"racer")
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertFalse(src.exists())
+
+    def test_exdev_preserves_source_permissions(self):
+        src = self.src_dir / "readable.mp4"
+        src.write_bytes(b"video-data")
+        os.chmod(src, 0o644)
+        real_link = os.link
+
+        with mock.patch("bvd.downloads.os.link", side_effect=self._exdev_from_src(real_link)):
+            placed = place_file(src, self.dl, "Readable")
+
+        self.assertEqual(stat.S_IMODE(placed.stat().st_mode), 0o644)
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+
+    def test_exdev_cleans_staging_file_and_keeps_src_on_failure(self):
+        for failure_stage in ("copy", "link"):
+            with self.subTest(failure_stage=failure_stage):
+                src = self.src_dir / f"fail-{failure_stage}.mp4"
+                src.write_bytes(b"keep-source")
+                if failure_stage == "copy":
+                    with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EXDEV, "EXDEV")), \
+                         mock.patch("bvd.downloads.shutil.copyfile",
+                                    side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                        with self.assertRaises(OSError) as ctx:
+                            place_file(src, self.dl, "FailCopy")
+                    self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                else:
+                    def fail_staged_link(link_src, link_dst):
+                        if Path(link_src).parent == self.src_dir:
+                            raise OSError(errno.EXDEV, "EXDEV")
+                        raise OSError(errno.EACCES, "Permission denied")
+
+                    with mock.patch("bvd.downloads.os.link", side_effect=fail_staged_link):
+                        with self.assertRaises(OSError) as ctx:
+                            place_file(src, self.dl, "FailLink")
+                    self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+                self.assertTrue(src.exists())
+                self.assertEqual(src.read_bytes(), b"keep-source")
+                self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
 
 
 class SweepTest(unittest.TestCase):
@@ -677,3 +999,15 @@ class SweepTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PipeLinesTest(unittest.TestCase):
+    def test_bare_carriage_returns_end_lines_even_split_across_reads(self):
+        from bvd.downloads import _iter_pipe_lines
+
+        r, w = os.pipe()
+        with os.fdopen(r, "rb", buffering=0) as stream:
+            os.write(w, b"a\rb\nc\r")
+            os.write(w, b"\nd")
+            os.close(w)
+            self.assertEqual(list(_iter_pipe_lines(stream)), ["a\n", "b\n", "c\n", "d"])

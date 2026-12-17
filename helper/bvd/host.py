@@ -10,6 +10,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Sequence
@@ -34,12 +35,24 @@ MAX_PENDING_PROBES = 8
 REVEAL_WORKERS = 2
 THUMBNAIL_WORKERS = 4
 WRITER_JOIN_TIMEOUT = 5.0
+PROBE_JOIN_TIMEOUT = 5.0
 
 
 def _hashable_field(value: object) -> object:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _resolve_strict_path(path: Path, missing_message: str) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError as e:
+        raise ValueError(missing_message) from e
+    except PermissionError as e:
+        raise ValueError("Permission denied accessing the file.") from e
+    except (OSError, RuntimeError) as e:
+        raise ValueError("Could not access the file.") from e
 
 
 def _probe_dedup_key(msg: dict) -> tuple | None:
@@ -155,8 +168,11 @@ class Host:
                     log.error("ignoring a message that isn't a JSON object")
         finally:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
-            self._manager.cancel_all()
+            # Stop yt-dlp for downloads and probes first, then give a file being placed a short
+            # wait: Brave may kill the helper about 2 s after closing the pipe.
+            self._manager.cancel_all(join=False)
             self._shutdown_probes()
+            self._manager.join_threads()
             close_hls_pool()
             self._proxy.close()
             self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
@@ -309,8 +325,12 @@ class Host:
             self._in_flight_by_url.clear()
             self._jobs_by_id.clear()
             self._probe_cond.notify_all()
+        deadline = time.monotonic() + PROBE_JOIN_TIMEOUT
         for thread in self._probe_threads:
-            thread.join()
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                log.warning("timed out waiting for probe worker %s to exit", thread.name)
 
     def _hello(self, msg: dict) -> dict:
         return {"version": PROTOCOL_VERSION, **find_tools(), "downloadDir": str(self._downloads_dir)}
@@ -341,22 +361,8 @@ class Host:
         raw_path = msg.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise ValueError("reveal path is required")
-        try:
-            downloads_root = self._downloads_dir.resolve(strict=True)
-        except FileNotFoundError as e:
-            raise ValueError("Downloads folder not found.") from e
-        except PermissionError as e:
-            raise ValueError("Permission denied accessing the file.") from e
-        except (OSError, RuntimeError) as e:
-            raise ValueError("Could not access the file.") from e
-        try:
-            resolved = Path(raw_path).resolve(strict=True)
-        except FileNotFoundError as e:
-            raise ValueError("File not found. It may have been moved or deleted.") from e
-        except PermissionError as e:
-            raise ValueError("Permission denied accessing the file.") from e
-        except (OSError, RuntimeError) as e:
-            raise ValueError("Could not access the file.") from e
+        downloads_root = _resolve_strict_path(self._downloads_dir, "Downloads folder not found.")
+        resolved = _resolve_strict_path(Path(raw_path), "File not found. It may have been moved or deleted.")
         if not resolved.is_relative_to(downloads_root):
             raise ValueError("path is outside downloads directory")
         if not resolved.is_file():

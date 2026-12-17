@@ -3,8 +3,8 @@
 import re
 from pathlib import Path
 
-# ext4 allows 255 bytes per name. 200 leaves room for " (99)", ".mp4" and the
-# ".<name>.bvd-partial" copy used when moving across filesystems.
+# ext4 allows 255 bytes per name. 200 leaves room for " (99)" and ".mp4"
+# (cross-filesystem staging uses a short ".bvd-partial-<random>.tmp" name).
 DEFAULT_MAX_BYTES = 200
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")

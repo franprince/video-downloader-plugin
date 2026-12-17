@@ -31,6 +31,7 @@ export function createProbeController({
 }) {
   const navGenerations = new Map(); // tabId -> Map<frameId, number>
   const pendingMainRoutes = new Map(); // tabId -> navGen
+  const tabResetGenerations = new Map(); // tabId -> monotonic reset count
   let nextNavGen = 1;
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
@@ -77,6 +78,10 @@ export function createProbeController({
 
   tabs.onRemove?.((tabId, keys) => scheduler.cancelKeys(tabId, keys));
 
+  function shouldDeferStreams(tabId) {
+    return tabs.hasSite(tabId) || pendingMainRoutes.has(tabId);
+  }
+
   function clear() {
     navGenerations.clear();
     pendingMainRoutes.clear();
@@ -85,12 +90,17 @@ export function createProbeController({
 
   function onHelperDisconnected(reason) {
     clear();
+    // Streams held back only for a route that clear() just forgot would stay "probing" until the
+    // helper is back: release them so they fail with the rest (and are retried on reconnect).
+    for (const tabId of tabs.tabIds()) {
+      if (!tabs.hasSite(tabId)) tabs.takeDeferredVisibleStreams(tabId);
+    }
     tabs.failProbing(reason);
   }
 
   async function probeStream(tabId, item) {
     if (!tabs.get(tabId, item.key)) return;
-    if (tabs.hasSite(tabId)) {
+    if (shouldDeferStreams(tabId)) {
       tabs.setDeferred(tabId, item.key, true);
       return;
     }
@@ -116,26 +126,37 @@ export function createProbeController({
 
   function cancelTab(tabId, options) {
     if (!options?.source && options?.frameId == null) {
+      tabResetGenerations.set(tabId, (tabResetGenerations.get(tabId) ?? 0) + 1);
       navGenerations.delete(tabId);
       pendingMainRoutes.delete(tabId);
     }
     scheduler.cancelTab(tabId, options);
   }
 
+  // The tab is gone: drop what's kept per tab (cancelTab ran first; a stream lookup still in
+  // flight for it fails its tab lookup anyway).
+  function forgetTab(tabId) {
+    tabResetGenerations.delete(tabId);
+    navGenerations.delete(tabId);
+    pendingMainRoutes.delete(tabId);
+  }
+
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
     if (!tabs.canAddStream(tabId, media.url, media.kind, media.mediaElement)) return;
+    // A helper restart (clear()) doesn't make the tab's metadata stale, and the browser never
+    // requests a stream again, so only a reset of the tab itself drops it.
+    const resetGen = tabResetGenerations.get(tabId) ?? 0;
     const tab = await getTab(tabId).catch(() => null);
-    if (!tab) return;
-    const item = tabs.addStream(tabId, {
-      kind: media.kind, url: media.url, size: media.size, headers, pageUrl: tab.url,
-      title: tab.title, mediaElement: media.mediaElement,
-    });
-    if (!item) return;
-    if (tabs.hasSite(tabId)) {
-      tabs.setDeferred(tabId, item.key, true);
+    if (isUnloadedTab(tab) || (tabResetGenerations.get(tabId) ?? 0) !== resetGen) {
       return;
     }
+    const defer = shouldDeferStreams(tabId);
+    const item = tabs.addStream(tabId, {
+      kind: media.kind, url: media.url, size: media.size, headers, pageUrl: tab.url,
+      title: tab.title, mediaElement: media.mediaElement, deferred: defer,
+    });
+    if (!item || defer) return;
     await probeStream(tabId, item);
   }
 
@@ -201,7 +222,7 @@ export function createProbeController({
         if (!current || current.status === "ready") continue;
         // Candidates list a tab's sites first, so a site being retried already hides its streams:
         // those wait for the site, as in probeStream, instead of being probed alongside it.
-        if (current.source === "stream" && tabs.hasSite(tabId)) {
+        if (current.source === "stream" && shouldDeferStreams(tabId)) {
           tabs.setDeferred(tabId, current.key, true);
           continue;
         }
@@ -221,6 +242,7 @@ export function createProbeController({
     probe,
     reprobeAll,
     cancelTab,
+    forgetTab,
     clear,
     onHelperDisconnected,
   };

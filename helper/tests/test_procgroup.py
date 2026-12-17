@@ -6,7 +6,38 @@ import time
 import unittest
 from unittest import mock
 
-from bvd.procgroup import escalate_kill, signal_process_group, terminate_process_group
+from bvd.procgroup import (
+    escalate_kill,
+    is_process_group_alive,
+    release_process_group,
+    signal_process_group,
+    terminate_process_group,
+    track_process_group,
+)
+
+
+def _wait_pid_dead(pid: int, timeout: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+_LEADER_EXITS_CHILD_IGNORES_SIGTERM = (
+    "import os, signal, subprocess, sys, time\n"
+    "def on_sigterm(_signum, _frame):\n"
+    "    os._exit(0)\n"
+    "signal.signal(signal.SIGTERM, on_sigterm)\n"
+    "subprocess.Popen([\n"
+    "    sys.executable, '-c',\n"
+    "    'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(os.getpid(), flush=True); time.sleep(30)',\n"
+    "])\n"
+    "time.sleep(30)\n"
+)
 
 
 class SignalProcessGroupTest(unittest.TestCase):
@@ -74,9 +105,17 @@ class TerminateProcessGroupTest(unittest.TestCase):
         proc = mock.Mock(pid=12345)
         proc.poll.return_value = None
         proc.wait.return_value = 0
-        with mock.patch("os.killpg") as killpg:
+
+        def fake_killpg(pgid, sig):
+            if sig == 0:
+                raise ProcessLookupError
+
+        with mock.patch("os.killpg", side_effect=fake_killpg) as killpg:
             terminate_process_group(proc, 1.0)
-        killpg.assert_called_once_with(12345, signal.SIGTERM)
+        self.assertEqual(
+            killpg.call_args_list,
+            [mock.call(12345, signal.SIGTERM), mock.call(12345, 0)],
+        )
         proc.wait.assert_called_once_with(timeout=1.0)
 
     def test_escalates_from_sigterm_to_sigkill_and_reaps(self):
@@ -134,6 +173,119 @@ class TerminateProcessGroupTest(unittest.TestCase):
                 proc.wait()
             proc.communicate()
 
+    def test_stops_signaling_after_process_lookup_error_prevents_pgid_reuse(self):
+        proc = mock.Mock(pid=54321)
+        proc.poll.return_value = None
+        track_process_group(proc)
+        with mock.patch("os.killpg", side_effect=ProcessLookupError) as killpg:
+            self.assertFalse(is_process_group_alive(proc))
+            self.assertFalse(is_process_group_alive(proc))
+            signal_process_group(proc, signal.SIGKILL)
+        killpg.assert_called_once_with(54321, 0)
+
+    def test_terminate_process_group_kills_sigterm_ignoring_child_after_leader_exits(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _LEADER_EXITS_CHILD_IGNORES_SIGTERM],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        child_pid = None
+        try:
+            child_pid = int(proc.stdout.readline().strip())
+            started = time.monotonic()
+            with mock.patch("os.killpg", wraps=os.killpg) as killpg:
+                terminate_process_group(proc, 0.2)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(proc.poll(), 0)
+            self.assertTrue(_wait_pid_dead(child_pid), f"child {child_pid} survived terminate_process_group")
+            signals_sent = [c.args[1] for c in killpg.call_args_list]
+            self.assertIn(signal.SIGTERM, signals_sent)
+            self.assertIn(0, signals_sent)
+            self.assertIn(signal.SIGKILL, signals_sent)
+        finally:
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            proc.communicate()
+
+    def test_escalate_kill_kills_sigterm_ignoring_child_after_leader_exits(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _LEADER_EXITS_CHILD_IGNORES_SIGTERM],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        child_pid = None
+        try:
+            child_pid = int(proc.stdout.readline().strip())
+            signal_process_group(proc, signal.SIGTERM)
+            started = time.monotonic()
+            with mock.patch("os.killpg", wraps=os.killpg) as killpg:
+                escalate_kill(proc, 0.2, wait_after_kill=True)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(proc.poll(), 0)
+            self.assertTrue(_wait_pid_dead(child_pid), f"child {child_pid} survived escalate_kill")
+            signals_sent = [c.args[1] for c in killpg.call_args_list]
+            self.assertIn(0, signals_sent)
+            self.assertIn(signal.SIGKILL, signals_sent)
+        finally:
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            proc.communicate()
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseProcessGroupTest(unittest.TestCase):
+    def test_a_released_group_is_never_signalled_again(self):
+        # The leader's pid can be reused once it is reaped; a later cancel must not signal it.
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        track_process_group(proc)
+        proc.wait()
+        release_process_group(proc)
+        with mock.patch("os.killpg") as killpg:
+            signal_process_group(proc, signal.SIGTERM)
+            self.assertFalse(is_process_group_alive(proc))
+        killpg.assert_not_called()
+
+    def test_release_kills_what_is_left_of_the_group(self):
+        script = (
+            "import subprocess, sys\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(c.pid, flush=True)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdout=subprocess.PIPE, text=True)
+        track_process_group(proc)
+        child_pid = int(proc.stdout.readline())
+        proc.wait()
+        proc.stdout.close()
+        release_process_group(proc)
+        self.assertTrue(_wait_pid_dead(child_pid, 3.0))

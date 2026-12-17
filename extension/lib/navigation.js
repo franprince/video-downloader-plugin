@@ -112,20 +112,31 @@ export function createNavigationController({
     }
   }
 
-  function onCommitted(d) {
-    const { tabId, frameId = 0, url } = d;
-    if (frameId === 0) {
-      resetTabUrls(tabId, url);
-      thumbnailCache?.clear(tabId);
-      matchScheduler?.cancelTab(tabId);
+  function clearTabState(tabId, { cancelProbes = false } = {}) {
+    thumbnailCache?.clear(tabId);
+    matchScheduler?.cancelTab(tabId);
+    if (cancelProbes) {
       probeController?.cancelTab(tabId);
-      tabs?.reset(tabId);
-      return checkSite?.(tabId, frameId, url);
     }
+  }
+
+  function teardownSubframeRoute(d) {
+    const { tabId, frameId = 0, url } = d;
     setLastUrl(tabId, frameId, url);
     matchScheduler?.cancelFrame?.(tabId, frameId);
     // Through the probe controller, so streams waiting on this frame's old site are released.
     return probeController.onRouteTransition(d);
+  }
+
+  function onCommitted(d) {
+    const { tabId, frameId = 0, url } = d;
+    if (frameId === 0) {
+      resetTabUrls(tabId, url);
+      clearTabState(tabId, { cancelProbes: true });
+      tabs?.reset(tabId);
+      return checkSite?.(tabId, frameId, url);
+    }
+    return teardownSubframeRoute(d);
   }
 
   function handleSameDocument(d) {
@@ -151,37 +162,25 @@ export function createNavigationController({
     // kind === "route"
     if (frameId === 0) {
       resetTabUrls(tabId, url);
-      thumbnailCache?.clear(tabId);
-      matchScheduler?.cancelTab(tabId);
+      clearTabState(tabId);
       return probeController.onRouteTransition(d);
     }
 
-    setLastUrl(tabId, frameId, url);
-    matchScheduler?.cancelFrame?.(tabId, frameId);
-    return probeController.onRouteTransition(d);
-  }
-
-  function onHistoryStateUpdated(d) {
-    return handleSameDocument(d);
-  }
-
-  function onReferenceFragmentUpdated(d) {
-    return handleSameDocument(d);
+    return teardownSubframeRoute(d);
   }
 
   function onTabRemoved(tabId) {
     lastUrls.delete(tabId);
-    thumbnailCache?.clear(tabId);
-    matchScheduler?.cancelTab(tabId);
-    probeController?.cancelTab(tabId);
+    clearTabState(tabId, { cancelProbes: true });
+    probeController?.forgetTab?.(tabId);
     tabs?.removeTab(tabId);
   }
 
   return {
     getLastUrl,
     onCommitted,
-    onHistoryStateUpdated,
-    onReferenceFragmentUpdated,
+    onHistoryStateUpdated: handleSameDocument,
+    onReferenceFragmentUpdated: handleSameDocument,
     onTabRemoved,
   };
 }

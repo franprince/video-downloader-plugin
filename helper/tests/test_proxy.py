@@ -1,5 +1,6 @@
 import base64
 import concurrent.futures
+import contextlib
 import errno
 import http.client
 import http.server
@@ -246,28 +247,30 @@ class SSRFGuardProxyTest(unittest.TestCase):
             return real_create_connection(address, *args, **kwargs)
 
         auth = _auth_header(self.proxy.url)
-        with patch_dns({"tunnel.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=dns_calls), \
-             mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
-            with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
-                sock.sendall(
-                    f"CONNECT tunnel.example:{echo_port} HTTP/1.1\r\n"
-                    f"Host: tunnel.example:{echo_port}\r\n"
-                    f"Proxy-Authorization: {auth}\r\n\r\n".encode("ascii")
-                )
-                header_buf = b""
-                while b"\r\n\r\n" not in header_buf:
-                    chunk = sock.recv(4096)
-                    self.assertTrue(chunk)
-                    header_buf += chunk
-                self.assertTrue(header_buf.startswith(b"HTTP/1.1 200 "))
-                sock.sendall(b"hello-tls")
-                sock.shutdown(socket.SHUT_WR)
-                reply = b""
-                while True:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    reply += chunk
+        with (
+            patch_dns({"tunnel.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=dns_calls),
+            mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection),
+            socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock,
+        ):
+            sock.sendall(
+                f"CONNECT tunnel.example:{echo_port} HTTP/1.1\r\n"
+                f"Host: tunnel.example:{echo_port}\r\n"
+                f"Proxy-Authorization: {auth}\r\n\r\n".encode("ascii")
+            )
+            header_buf = b""
+            while b"\r\n\r\n" not in header_buf:
+                chunk = sock.recv(4096)
+                self.assertTrue(chunk)
+                header_buf += chunk
+            self.assertTrue(header_buf.startswith(b"HTTP/1.1 200 "))
+            sock.sendall(b"hello-tls")
+            sock.shutdown(socket.SHUT_WR)
+            reply = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                reply += chunk
 
         self.assertEqual(reply, b"ECHO:hello-tls")
         self.assertEqual(dns_calls, ["tunnel.example"])
@@ -377,9 +380,11 @@ class SSRFGuardProxyTest(unittest.TestCase):
             finally:
                 conn.close()
 
-        with mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                results = list(pool.map(fetch, range(4)))
+        with (
+            mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection),
+            concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            results = list(pool.map(fetch, range(4)))
 
         self.assertEqual(results, [(200, f"/frag-{i}.ts".encode()) for i in range(4)])
 
@@ -428,10 +433,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
             self.assertTrue(resp.startswith(b"HTTP/1.1 503 "), resp[:120])
         finally:
             for sock in sockets:
-                try:
+                with contextlib.suppress(OSError):
                     sock.close()
-                except OSError:
-                    pass
 
         # Wait for the closed idle handlers to release their semaphore slots.
         deadline = time.monotonic() + 3.0
@@ -466,10 +469,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
                  mock.patch.object(proxy._server, "handle_error") as mock_handle_error:
                 with socket.create_connection((proxy.host, proxy.port), timeout=5) as sock:
                     sock.settimeout(2.0)
-                    try:
+                    with contextlib.suppress(ConnectionError):
                         self.assertEqual(sock.recv(1024), b"")
-                    except ConnectionError:
-                        pass
                 mock_handle_error.assert_called_once()
 
             # The single semaphore slot must have been released so the next request succeeds.
@@ -678,10 +679,8 @@ class PlainHttpRelayTest(unittest.TestCase):
         self.addCleanup(idle.close)
         threading.Event().wait(0.2)  # let the handler thread pick the connection up
         proxy.close()
-        try:
+        with contextlib.suppress(ConnectionError):  # a reset is an equally clear close
             self.assertEqual(idle.recv(1), b"")
-        except ConnectionError:
-            pass  # a reset is an equally clear close
 
     def test_rejects_oversized_content_length_with_413_before_reading_body(self):
         upstream = self.upstream(
@@ -1137,16 +1136,18 @@ class UpstreamResponseFramingTest(unittest.TestCase):
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
 
-        with mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)):
-            with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
-                sock.settimeout(5)
-                sock.sendall(req1 + req2)
-                raw = b""
-                while True:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    raw += chunk
+        with (
+            mock.patch("bvd.proxy.netguard.validate_public_url", return_value=("127.0.0.1",)),
+            socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock,
+        ):
+            sock.settimeout(5)
+            sock.sendall(req1 + req2)
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
 
         head, _, _body = raw.partition(b"\r\n\r\n")
         self.assertTrue(head.startswith(b"HTTP/1.1 502 "), head[:120])
@@ -1411,20 +1412,22 @@ class NetguardDnsCacheTest(unittest.TestCase):
         calls = []
         calls_lock = threading.Lock()
 
-        def slow_getaddrinfo(host, port, *args, **kwargs):
+        def slow_getaddrinfo(host, port, *_args, **_kwargs):
             with calls_lock:
                 calls.append(host)
             entered.set()
             release.wait(timeout=5.0)
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=slow_getaddrinfo):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                futures = [pool.submit(netguard.validate_public_url, f"https://coalesce.example/frag-{i}.ts") for i in range(8)]
-                self.assertTrue(entered.wait(timeout=2.0))
-                time.sleep(0.05)
-                release.set()
-                results = [f.result(timeout=5.0) for f in futures]
+        with (
+            mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=slow_getaddrinfo),
+            concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool,
+        ):
+            futures = [pool.submit(netguard.validate_public_url, f"https://coalesce.example/frag-{i}.ts") for i in range(8)]
+            self.assertTrue(entered.wait(timeout=2.0))
+            time.sleep(0.05)
+            release.set()
+            results = [f.result(timeout=5.0) for f in futures]
 
         self.assertEqual(results, [("93.184.216.34",)] * 8)
         self.assertEqual(calls, ["coalesce.example"])
@@ -1451,7 +1454,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
 
         error_calls = []
 
-        def failing_getaddrinfo(h, p, *args, **kwargs):
+        def failing_getaddrinfo(h, *_args, **_kwargs):
             error_calls.append(h)
             raise socket.gaierror("temporary failure")
 
@@ -1538,10 +1541,8 @@ class ConnectPinnedRacingTest(unittest.TestCase):
 
     def _close_cleanup_sockets(self):
         for s in self._cleanup_sockets:
-            try:
+            with contextlib.suppress(OSError):
                 s.close()
-            except OSError:
-                pass
         self._cleanup_sockets.clear()
 
     def _start_loopback_listener(self) -> tuple[socket.socket, int]:
@@ -1634,7 +1635,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         closed_port = self._closed_loopback_port()
         real_create = netguard._create_nonblocking_socket
 
-        def refuse_first(addr, port, source_address=None):
+        def refuse_first(addr, _port, source_address=None):
             if addr == "198.51.100.20":
                 return real_create("127.0.0.1", closed_port, source_address)
             return real_create("127.0.0.1", ok_port, source_address)
@@ -1652,10 +1653,12 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def refuse_all(_addr, _port, source_address=None):
             return real_create("127.0.0.1", closed_port, source_address)
 
-        with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.05), \
-             mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=refuse_all):
-            with self.assertRaises(ConnectionRefusedError):
-                netguard.connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
+        with (
+            mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.05),
+            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=refuse_all),
+            self.assertRaises(ConnectionRefusedError),
+        ):
+            netguard.connect_pinned(("198.51.100.30", "198.51.100.31"), 443, timeout=1.0)
 
     def test_concurrent_fallback_and_cancelled_connects_leave_no_threads_or_fds(self):
         _srv, ok_port = self._start_loopback_listener()
@@ -1697,9 +1700,11 @@ class ConnectPinnedRacingTest(unittest.TestCase):
             self.assertEqual(winning_addr, f"198.51.100.{i + 1}")
             sock.close()
 
-        with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_fallback_create):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                list(pool.map(run_fallback, range(16)))
+        with (
+            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_fallback_create),
+            concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool,
+        ):
+            list(pool.map(run_fallback, range(16)))
 
         self.assertEqual(observed_connect_threads, [])
         self.assertEqual(connect_threads(), [])
@@ -1719,7 +1724,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         cancel_event = threading.Event()
         num_cancel = 12
 
-        def fake_stalled_create(addr, port, source_address=None):
+        def fake_stalled_create(addr, port, _source_address=None):
             nonlocal entered_count
             local_peers: list[socket.socket] = []
             stalled = StalledConnectSocket(local_peers)
@@ -1745,13 +1750,15 @@ class ConnectPinnedRacingTest(unittest.TestCase):
             return "unexpected"
 
         fd_before_cancel = count_fds()
-        with mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_stalled_create):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=num_cancel) as pool:
-                futures = [pool.submit(run_cancelled, i) for i in range(num_cancel)]
-                self.assertTrue(all_entered.wait(timeout=2.0))
-                self.assertEqual(connect_threads(), [])
-                cancel_event.set()
-                outcomes = [f.result(timeout=2.0) for f in futures]
+        with (
+            mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_stalled_create),
+            concurrent.futures.ThreadPoolExecutor(max_workers=num_cancel) as pool,
+        ):
+            futures = [pool.submit(run_cancelled, i) for i in range(num_cancel)]
+            self.assertTrue(all_entered.wait(timeout=2.0))
+            self.assertEqual(connect_threads(), [])
+            cancel_event.set()
+            outcomes = [f.result(timeout=2.0) for f in futures]
 
         self.assertEqual(outcomes, ["cancelled"] * num_cancel)
         self.assertEqual(connect_threads(), [])
@@ -1768,7 +1775,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         entered = threading.Event()
         stalled_socks: list[StalledConnectSocket] = []
 
-        def fake_create(addr, port, source_address=None):
+        def fake_create(addr, port, _source_address=None):
             stalled = StalledConnectSocket(self._cleanup_sockets)
             stalled_socks.append(stalled)
             entered.set()
@@ -1837,7 +1844,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
                 return first_sock, (addr, port)
             return real_create("127.0.0.1", ok_port, source_address)
 
-        def fake_select(rlist, wlist, xlist, timeout):
+        def fake_select(_rlist, wlist, xlist, _timeout):
             if first_sock in xlist:
                 return ([], [], [first_sock])
             return ([], list(wlist), [])
