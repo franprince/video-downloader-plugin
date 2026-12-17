@@ -16,7 +16,7 @@ from .commands import build_probe_cmd, decode_json_value, parse_json_values, val
 from .cookiefile import build_cookie_jar, write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary, probe_hls
 from .netguard import is_local_or_private_host, validate_public_url
-from .procgroup import terminate_process_group, track_process_group
+from .procgroup import release_process_group, terminate_process_group, track_process_group
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 from .psl_data import PSL_RULES
 
@@ -274,6 +274,7 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
                     with contextlib.suppress(OSError):
                         stream.close()
         raise
+    release_process_group(proc)
     if cancel_event and cancel_event.is_set():
         raise _Cancelled
     if proc.returncode != 0:

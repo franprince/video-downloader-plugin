@@ -9,6 +9,7 @@ from unittest import mock
 from bvd.procgroup import (
     escalate_kill,
     is_process_group_alive,
+    release_process_group,
     signal_process_group,
     terminate_process_group,
     track_process_group,
@@ -261,3 +262,30 @@ class TerminateProcessGroupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseProcessGroupTest(unittest.TestCase):
+    def test_a_released_group_is_never_signalled_again(self):
+        # The leader's pid can be reused once it is reaped; a later cancel must not signal it.
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        track_process_group(proc)
+        proc.wait()
+        release_process_group(proc)
+        with mock.patch("os.killpg") as killpg:
+            signal_process_group(proc, signal.SIGTERM)
+            self.assertFalse(is_process_group_alive(proc))
+        killpg.assert_not_called()
+
+    def test_release_kills_what_is_left_of_the_group(self):
+        script = (
+            "import subprocess, sys\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(c.pid, flush=True)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdout=subprocess.PIPE, text=True)
+        track_process_group(proc)
+        child_pid = int(proc.stdout.readline())
+        proc.wait()
+        proc.stdout.close()
+        release_process_group(proc)
+        self.assertTrue(_wait_pid_dead(child_pid, 3.0))

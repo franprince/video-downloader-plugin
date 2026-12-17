@@ -700,3 +700,15 @@ class SweepTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PipeLinesTest(unittest.TestCase):
+    def test_bare_carriage_returns_end_lines_even_split_across_reads(self):
+        from bvd.downloads import _iter_pipe_lines
+
+        r, w = os.pipe()
+        with os.fdopen(r, "rb", buffering=0) as stream:
+            os.write(w, b"a\rb\nc\r")
+            os.write(w, b"\nd")
+            os.close(w)
+            self.assertEqual(list(_iter_pipe_lines(stream)), ["a\n", "b\n", "c\n", "d"])

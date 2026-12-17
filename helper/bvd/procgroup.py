@@ -80,6 +80,15 @@ def escalate_kill(process: subprocess.Popen, grace_seconds: float, *, wait_after
         time.sleep(min(_GROUP_POLL_INTERVAL, remaining))
 
 
+def release_process_group(process: subprocess.Popen) -> None:
+    """Call once the group's leader has been reaped: kill anything left in its group, then never
+    signal it again. The leader's pid (the group id) can be reused by an unrelated process, and
+    a later cancel or shutdown (e.g. during file placement) must not signal that."""
+    if is_process_group_alive(process):
+        signal_process_group(process, signal.SIGKILL)
+    _mark_group_dead(process)
+
+
 def terminate_process_group(process: subprocess.Popen, grace_seconds: float) -> None:
     signal_process_group(process, signal.SIGTERM)
     escalate_kill(process, grace_seconds, wait_after_kill=True)

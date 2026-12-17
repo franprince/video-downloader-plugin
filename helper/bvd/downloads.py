@@ -3,6 +3,7 @@
 import codecs
 import contextlib
 import errno
+import io
 import logging
 import os
 import re
@@ -28,6 +29,7 @@ from .procgroup import (
     is_process_group_alive,
     signal_process_group,
     track_process_group,
+    release_process_group,
 )
 from .progress import ProgressTracker
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
@@ -267,8 +269,11 @@ class DownloadManager:
                     signal_process_group(download.process, signal.SIGKILL)
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         download.process.wait(timeout=_PIPE_DRAIN_TIMEOUT_SECONDS)
+                if download.process.poll() is not None:
+                    release_process_group(download.process)
                 return False, ""
             code = download.process.wait()
+            release_process_group(download.process)
             if code == 0 and done_path:
                 return True, done_path
             if code == 0:
@@ -314,7 +319,9 @@ def _iter_pipe_lines(
 ) -> Iterator[str]:
     """Yield UTF-8 lines from a pipe stream without blocking past a cancel deadline or stop event."""
     fd = stream.fileno()
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    # yt-dlp may end a progress line with a bare "\r"; translate it (and "\r\n", even split
+    # across reads) to "\n".
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
     buf = ""
     with selectors.DefaultSelector() as sel:
         sel.register(fd, selectors.EVENT_READ)
@@ -336,12 +343,11 @@ def _iter_pipe_lines(
             except OSError:
                 break
             if not chunk:
-                tail = decoder.decode(b"", final=True)
-                buf += tail.replace("\r\n", "\n")
+                buf += decoder.decode(b"", final=True)
                 if buf:
                     yield buf
                 break
-            buf += decoder.decode(chunk).replace("\r\n", "\n")
+            buf += decoder.decode(chunk)
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
                 yield line + "\n"
