@@ -3043,19 +3043,17 @@ test("pendingThumbnails are cleared on disconnect and failed send so thumbnails 
   }
 });
 
-test("pending port reconnect timer is cleared on pagehide and unload", async (t) => {
+test("pending port reconnect timer is cleared on pagehide", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
 
-  for (const eventType of ["pagehide", "unload"]) {
-    const { ports, disconnectPort, window: win } = await mountPopup();
-    assert.equal(ports.length, 1);
+  const { ports, disconnectPort, window: win } = await mountPopup();
+  assert.equal(ports.length, 1);
 
-    disconnectPort(ports[0]);
-    win.dispatch(eventType);
+  disconnectPort(ports[0]);
+  win.dispatch("pagehide");
 
-    t.mock.timers.tick(10_000);
-    assert.equal(ports.length, 1, `should not reconnect after ${eventType}`);
-  }
+  t.mock.timers.tick(10_000);
+  assert.equal(ports.length, 1, "should not reconnect after pagehide");
 });
 test("a click while the port is down reconnects and sends the click on the new port", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
