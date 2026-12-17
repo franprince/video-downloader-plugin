@@ -12,6 +12,7 @@ import {
   formatBannerMessage,
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
+import { validateTabId } from "../lib/tab-id.js";
 import { safeThumbnailDataUrl } from "../lib/thumbnail.js";
 import { isLocalOrPrivateUrl, parseHttpUrl } from "../lib/url.js";
 import { buildSections } from "../lib/rows.js";
@@ -1415,23 +1416,11 @@ async function resolveInitialTabId() {
   if (rawTab !== null) {
     if (!rawTab.trim()) return -1;
     const override = Number(rawTab);
-    if (!Number.isInteger(override) || override < 0) return -1;
-    try {
-      const tab = await chrome.tabs.get(override);
-      const inIncognitoContext = chrome.extension?.inIncognitoContext;
-      if (
-        !tab ||
-        tab.id !== override ||
-        (typeof inIncognitoContext === "boolean" &&
-          typeof tab.incognito === "boolean" &&
-          tab.incognito !== inIncognitoContext)
-      ) {
-        return -1;
-      }
-      return tab.id;
-    } catch {
-      return -1;
-    }
+    const valid = await validateTabId(override, {
+      getTab: (id) => chrome.tabs.get(id),
+      inIncognitoContext: chrome.extension?.inIncognitoContext,
+    });
+    return valid ? override : -1;
   }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   return tab?.id ?? -1;
