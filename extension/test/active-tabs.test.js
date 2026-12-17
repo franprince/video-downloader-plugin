@@ -4,15 +4,7 @@ import { createActiveTabTracker } from "../lib/active-tabs.js";
 import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
 import { createProbeController } from "../lib/probe.js";
 import { TabStore } from "../lib/tabs.js";
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred, tick } from "./helpers/async.js";
 
 test("createActiveTabTracker tracks multi-window activation and demotes only when inactive in all windows", () => {
   const events = [];
@@ -256,12 +248,12 @@ test("shared active tab tracker synchronizes siteMatcher and probeController wit
 
   // checkOpenTabs refreshes the shared tracker for both controllers.
   const openTabsPromise = siteMatcher.checkOpenTabs();
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.equal(activeTabs.isActiveTab(2), true);
   assert.equal(activeTabs.isActiveTab(1), false);
 
   matchPending.get("https://active.example/v").resolve(null);
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   matchPending.get("https://bg.example/v").resolve(null);
   await openTabsPromise;
 
@@ -272,7 +264,7 @@ test("shared active tab tracker synchronizes siteMatcher and probeController wit
   probeController.probe(1, item1); // claims the single global slot
   probeController.probe(2, item2); // queued
   probeController.probe(3, item3); // queued
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(probeStarted, ["https://cdn.example/1.m3u8"]);
 
   activeTabs.onTabActivated({ tabId: 3, windowId: 10 });
@@ -283,7 +275,7 @@ test("shared active tab tracker synchronizes siteMatcher and probeController wit
   activeTabs.onTabRemoved(1);
   matchScheduler.cancelTab(1);
   probeController.cancelTab(1);
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(cancelledIds, [1]);
   assert.deepEqual(probeStarted, ["https://cdn.example/1.m3u8", "https://cdn.example/3.m3u8"]);
 
