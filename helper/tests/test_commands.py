@@ -51,7 +51,8 @@ class ProbeCmdTest(unittest.TestCase):
         req = site(kind="stream", streamKind="hls", url="https://cdn/master.m3u8", headers={
             "Referer": "https://bitfan.net/live/1", "Origin": "https://bitfan.net", "User-Agent": "UA"})
         cmd = build_probe_cmd(req, None)
-        self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/"))
+        # The browser's own Referer for this request is replayed as sent.
+        self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/live/1"))
         self.assertTrue(adjacent(cmd, "--add-headers", "Origin:https://bitfan.net"))
         self.assertTrue(adjacent(cmd, "--add-headers", "User-Agent:UA"))
         self.assertIn("--force-generic-extractor", cmd)
@@ -226,7 +227,7 @@ class ValidationTest(unittest.TestCase):
             "user-agent": "CustomUA/1.0",
         })
         for cmd in (build_probe_cmd(req, None), build_download_cmd(req, None, Path("/tmp/x"), False)):
-            self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/"))
+            self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/live/1"))
             self.assertTrue(adjacent(cmd, "--add-headers", "Origin:https://bitfan.net"))
             self.assertTrue(adjacent(cmd, "--add-headers", "User-Agent:CustomUA/1.0"))
 
@@ -352,15 +353,23 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(extra, {"Origin": "https://blog.example.com"})
         self.assertEqual(ref, "https://blog.example.com/")
 
-        # Local or HTTPS->HTTP downgraded Referer is omitted from yt-dlp args.
+        # A local or HTTPS->HTTP downgraded embed Referer is omitted from yt-dlp args.
         for bad_req in (
             site(referer="http://127.0.0.1:8080/private"),
             site(url="http://cdn.example.net/stream.m3u8", referer="https://example.com/private"),
-            site(headers={"Referer": "http://localhost/admin"}),
         ):
             with self.subTest(req=bad_req):
                 for cmd in (build_probe_cmd(bad_req, None), build_download_cmd(bad_req, None, Path("/tmp/x"), False)):
                     self.assertNotIn("--referer", cmd)
+
+
+    def test_captured_referer_header_is_replayed_unchanged(self):
+        extra, ref = validate_headers(
+            {"Referer": "https://blog.example.com/watch/1?t=x"},
+            "https://blog.example.com/other",
+            target_url="https://cdn.example.net/master.m3u8",
+        )
+        self.assertEqual(ref, "https://blog.example.com/watch/1?t=x")
 
 
 class FfmpegGuardPluginTest(unittest.TestCase):

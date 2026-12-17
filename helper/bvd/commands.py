@@ -169,6 +169,7 @@ def validate_headers(
     or None.
     """
     raw_referer = _validate_header_string(referer, "referer") if referer is not None else None
+    header_referer: str | None = None
     extra: dict[str, str] = {}
     if headers is not None:
         if not isinstance(headers, Mapping):
@@ -180,9 +181,13 @@ def validate_headers(
                 raise ValueError(f"disallowed header: {name}")
             value = _validate_header_string(raw_value, f"header {canonical!r} value")
             if canonical == "Referer":
-                raw_referer = value
+                header_referer = value
             else:
                 extra[canonical] = value
+    # A Referer captured from the browser's own request is replayed as sent; only the one the
+    # extension builds (the embedding page for an iframe player) is reduced like a browser would.
+    if header_referer is not None:
+        return extra, header_referer
     validated_referer = sanitize_referer(raw_referer, target_url) if raw_referer is not None else None
     return extra, validated_referer
 

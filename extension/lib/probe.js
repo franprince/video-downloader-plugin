@@ -45,8 +45,13 @@ export function createProbeController({
       helper.request("cancel_probe", { requestIds }).catch(() => {});
     },
     onResult: async (tabId, key, result) => {
+      const isSite = tabs.get(tabId, key)?.source === "site";
       tabs.setProbe(tabId, key, result);
-      if (result.ok && result.info?.isPlaylist) {
+      if (
+        isSite &&
+        ((result.ok && result.info?.isPlaylist) || (!result.ok && !result.drm)) &&
+        !tabs.hasSite(tabId)
+      ) {
         await flushDeferredStreams(tabId);
       }
     },
@@ -60,6 +65,11 @@ export function createProbeController({
   function clear() {
     navGenerations.clear();
     scheduler.clear();
+  }
+
+  function onHelperDisconnected(reason) {
+    clear();
+    tabs.failProbing(reason);
   }
 
   async function probeStream(tabId, item) {
@@ -127,7 +137,7 @@ export function createProbeController({
   async function reprobeAll() {
     const candidates = [];
     const tabIds = new Set();
-    for (const [tabId, item] of tabs.visibleAllItems()) {
+    for (const [tabId, item] of tabs.reprobeCandidates()) {
       if (item.status === "ready") continue;
       candidates.push([tabId, item]);
       tabIds.add(tabId);
@@ -149,6 +159,12 @@ export function createProbeController({
         if (!loadedTabs.has(tabId)) continue;
         const current = tabs.get(tabId, item.key);
         if (!current || current.status === "ready") continue;
+        // Candidates list a tab's sites first, so a site being retried already hides its streams:
+        // those wait for the site, as in probeStream, instead of being probed alongside it.
+        if (current.source === "stream" && tabs.hasSite(tabId)) {
+          tabs.setDeferred(tabId, current.key, true);
+          continue;
+        }
         tabs.setProbing(tabId, current.key);
         if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, current]);
         else backgroundItems.push([tabId, current]);
@@ -166,5 +182,6 @@ export function createProbeController({
     reprobeAll,
     cancelTab,
     clear,
+    onHelperDisconnected,
   };
 }

@@ -21,18 +21,13 @@ export function sanitizeReferer(refererUrl, targetUrl) {
   return `${ref.origin}/`;
 }
 
-export function pickReplayHeaders(requestHeaders, targetUrl) {
+// Headers the browser itself sent with a media request are replayed exactly as sent: that host
+// already received them, and a page's looser Referrer-Policy may be what its CDN expects.
+export function pickReplayHeaders(requestHeaders) {
   const picked = {};
   for (const { name, value } of requestHeaders || []) {
     const canonical = REPLAY_HEADERS[name.toLowerCase()];
-    if (!canonical || value === undefined) continue;
-    if (canonical === "Referer") {
-      const safe = sanitizeReferer(value, targetUrl);
-      if (safe) picked.Referer = safe;
-      else delete picked.Referer;
-    } else {
-      picked[canonical] = value;
-    }
+    if (canonical && value !== undefined) picked[canonical] = value;
   }
   return picked;
 }

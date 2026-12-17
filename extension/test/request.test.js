@@ -380,35 +380,14 @@ test("sanitizeReferer enforces strict-origin-when-cross-origin and strips creden
   assert.equal(sanitizeReferer("http://127.0.0.1/live/1"), null);
 });
 
-test("pickReplayHeaders sanitizes Referer against targetUrl and drops unsafe Referer values", () => {
+test("pickReplayHeaders replays the Referer the browser sent unchanged (only the embed Referer is reduced)", () => {
+  const sent = "https://blog.example.com/watch/1?t=x";
   assert.deepEqual(
-    pickReplayHeaders(
-      [
-        { name: "referer", value: "https://user:pass@blog.example.com/private/path?token=1#frag" },
-        { name: "Origin", value: "https://blog.example.com" },
-        { name: "User-Agent", value: "UA" },
-      ],
-      "https://cdn.example.net/master.m3u8",
-    ),
-    { Referer: "https://blog.example.com/", Origin: "https://blog.example.com", "User-Agent": "UA" },
-  );
-
-  assert.deepEqual(
-    pickReplayHeaders(
-      [
-        { name: "Referer", value: "https://blog.example.com/private" },
-        { name: "User-Agent", value: "UA" },
-      ],
-      "http://cdn.example.net/master.m3u8",
-    ),
-    { "User-Agent": "UA" },
-  );
-
-  assert.deepEqual(
-    pickReplayHeaders(
-      [{ name: "Referer", value: "http://127.0.0.1:8080/admin" }],
-      "https://cdn.example.net/master.m3u8",
-    ),
-    {},
+    pickReplayHeaders([
+      { name: "referer", value: sent },
+      { name: "Origin", value: "https://blog.example.com" },
+      { name: "User-Agent", value: "UA" },
+    ]),
+    { Referer: sent, Origin: "https://blog.example.com", "User-Agent": "UA" },
   );
 });
