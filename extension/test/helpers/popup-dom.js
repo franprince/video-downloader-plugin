@@ -75,6 +75,7 @@ export function createFakeDom() {
       this.listeners = new Map();
       this.srcSetAfterErrorListener = false;
       this.writeCounts = { setAttribute: 0, textContent: 0 };
+      this.focusCalls = [];
     }
 
     get children() {
@@ -206,11 +207,12 @@ export function createFakeDom() {
       return this.dispatch("click");
     }
 
-    focus() {
+    focus(...args) {
       for (let cur = this; cur; cur = cur.parentNode) {
         if (cur.hidden) return;
       }
       this.doc.activeElement = this;
+      this.focusCalls.push(args.length > 0 ? args[0] : undefined);
     }
 
     contains(target) {
@@ -257,8 +259,17 @@ export function createFakeDom() {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
     },
-    dispatch(type, event = {}) {
+    dispatch(type, props = {}) {
+      const event = {
+        target: null,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...props,
+      };
       for (const fn of docListeners.get(type) || []) fn(event);
+      return event;
     },
   };
 
