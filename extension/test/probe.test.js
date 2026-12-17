@@ -1487,3 +1487,31 @@ test("removing deferred streams on a site-matched tab via chunk-series confirmat
   assert.equal(tabs.get(1, STREAM_1).deferred, true);
 });
 
+
+test("the probe slot freed by evicting a stream goes to the manifest that evicted it, not to a queued file", async () => {
+  const { controller, startedProbes, cancelledIds } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
+    addThumbnail: async () => {},
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+    maxStreams: 4,
+  });
+
+  // Four plain files fill the tab: two probing, two queued.
+  for (const name of ["alpha", "bravo", "charlie", "delta"]) {
+    controller.onStreamFound(1, { kind: "file", url: `https://cdn.example.com/${name}.mp4`, size: 2_000_000 }, {});
+  }
+  await tick();
+  assert.deepEqual(startedProbes.map((s) => s.url), [
+    "https://cdn.example.com/alpha.mp4",
+    "https://cdn.example.com/bravo.mp4",
+  ]);
+
+  // The manifest evicts a probing file; its slot must not be taken by the queued charlie first.
+  controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await tick();
+  assert.equal(cancelledIds.length, 1);
+  assert.equal(startedProbes.at(-1).url, STREAM_1);
+  assert.equal(startedProbes.length, 3);
+});

@@ -164,7 +164,10 @@ export class ProbeScheduler {
     if (requestIds.length > 0) {
       this._cancelRequests(requestIds);
     }
-    this._drain();
+    // Streams are removed while TabStore admits the one that displaced them, whose probe is queued
+    // right after, in the same task. Refill a beat later so it gets the freed slot, instead of the
+    // next queued (often chunk or file) probe that it was meant to make room for.
+    queueMicrotask(() => this._drain());
   }
 
   clear() {
