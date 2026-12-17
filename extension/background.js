@@ -52,8 +52,8 @@ function startHelper() {
 helper.onEvent((event) => downloads.apply(event));
 helper.onStatus((status) => {
   if (status.status === "ok") {
-    reprobeAll();
-    checkOpenTabs();
+    probeController.reprobeAll();
+    siteMatcher.checkOpenTabs();
   } else {
     siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED_CHECK);
     probeController.onHelperDisconnected(HELPER_STOPPED_CHECK);
@@ -140,14 +140,6 @@ const siteMatcher = createSiteMatcher({
 });
 globalThis.bvd.matchScheduler = matchScheduler;
 
-function checkSite(tabId, frameId, url) {
-  return siteMatcher.checkSite(tabId, frameId, url);
-}
-
-function checkOpenTabs() {
-  return siteMatcher.checkOpenTabs();
-}
-
 chrome.tabs.onActivated.addListener((activeInfo) => {
   activeTabs.onTabActivated(activeInfo);
 });
@@ -178,13 +170,9 @@ const cookieStoreCache = createCookieStoreCache({
   getAllCookieStores: () => chrome.cookies.getAllCookieStores(),
 });
 
-async function cookieStoreId(tabId) {
-  return cookieStoreCache.get(tabId);
-}
-
 async function resolveTabContext(tabId) {
   const [storeId, tab] = await Promise.all([
-    cookieStoreId(tabId),
+    cookieStoreCache.get(tabId),
     chrome.tabs.get(tabId).catch(() => null),
   ]);
   return {
@@ -206,7 +194,7 @@ const probeController = createProbeController({
   addThumbnail,
   collectCookies,
   helper,
-  checkSite,
+  checkSite: siteMatcher.checkSite,
 });
 
 const navigationController = createNavigationController({
@@ -214,16 +202,12 @@ const navigationController = createNavigationController({
   thumbnailCache,
   matchScheduler,
   probeController,
-  checkSite,
+  checkSite: siteMatcher.checkSite,
 });
 globalThis.bvd.navigationController = navigationController;
 
 function probe(tabId, item, options) {
   return probeController.probe(tabId, item, options);
-}
-
-function reprobeAll() {
-  return probeController.reprobeAll();
 }
 
 // ---------------------------------------------------------------- badge
