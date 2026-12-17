@@ -4,27 +4,26 @@
 import { createActiveTabTracker } from "./lib/active-tabs.js";
 import { createCookieStoreCache } from "./lib/cookie-store.js";
 import { createDownloadController } from "./lib/download-controller.js";
-import { DownloadStore } from "./lib/downloads.js";
+import { DownloadStore, selectDownloadStorage } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
+import { createNavigationController } from "./lib/navigation.js";
 import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
   broadcastState,
   buildPopupState,
   createBadgeUpdater,
-  handleCancelRequest,
-  handleFetchThumbnailRequest,
-  handleRevealRequest,
-  postToPopup,
+  createPopupMessageHandler,
 } from "./lib/popup-state.js";
 import { createProbeController } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
-const BADGE_COLOR = "#c23314";
+const HELPER_STOPPED_CHECK = "The helper stopped before this video could be checked.";
+const BADGE_COLOR = "#c93722";
 const MAX_TRACKED_REQUESTS = 2000;
 const STREAM_REQUEST_FILTER = {
   urls: ["http://*/*", "https://*/*"],
@@ -32,8 +31,11 @@ const STREAM_REQUEST_FILTER = {
 };
 const TRACKED_REQUEST_HEADERS = new Set(["referer", "origin", "user-agent", "range"]);
 
+const inIncognitoContext = Boolean(chrome.extension?.inIncognitoContext);
 const tabs = new TabStore();
-const downloads = new DownloadStore({ storage: chrome.storage.local });
+const downloads = new DownloadStore({
+  storage: selectDownloadStorage({ inIncognitoContext, storage: chrome.storage }),
+});
 const helper = new HelperClient({
   connect: () => chrome.runtime.connectNative(HOST_NAME),
   lastError: () => chrome.runtime.lastError?.message,
@@ -52,8 +54,8 @@ helper.onStatus((status) => {
     reprobeAll();
     checkOpenTabs();
   } else {
-    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
-    probeController.clear();
+    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED_CHECK);
+    probeController.onHelperDisconnected(HELPER_STOPPED_CHECK);
     downloadController.clear();
     downloads.failActive(HELPER_STOPPED);
   }
@@ -91,8 +93,9 @@ chrome.webRequest.onHeadersReceived.addListener(
     const sent = requestHeaders.get(d.requestId);
     const media = classifyRequest({
       url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
+      type: d.type,
     });
-    if (!media || !tabs.canAddStream(d.tabId, media.url)) return;
+    if (!media || !tabs.canAddStream(d.tabId, media.url, media.kind, media.mediaElement)) return;
     probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
   },
   STREAM_REQUEST_FILTER,
@@ -149,33 +152,23 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 });
 
 chrome.webNavigation.onCommitted.addListener((d) => {
-  if (d.frameId === 0) {
-    thumbnailCache.clear(d.tabId);
-    matchScheduler.cancelTab(d.tabId);
-    probeController.cancelTab(d.tabId);
-    tabs.reset(d.tabId);
-  }
-  checkSite(d.tabId, d.frameId, d.url);
+  navigationController.onCommitted(d);
 });
 
-// Same-document navigations (YouTube moving between videos without a page load).
+// Same-document navigations (SPA history updates and hash-route transitions).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) {
-    thumbnailCache.clear(d.tabId);
-    matchScheduler.cancelTab(d.tabId);
-    probeController.cancelTab(d.tabId, { source: "site" });
-  }
-  probeController.onHistoryStateUpdated(d);
+  navigationController.onHistoryStateUpdated(d);
+});
+
+chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => {
+  navigationController.onReferenceFragmentUpdated(d);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
-  thumbnailCache.clear(tabId);
   cookieStoreCache.clear(tabId);
   activeTabs.onTabRemoved(tabId);
-  matchScheduler.cancelTab(tabId);
-  probeController.cancelTab(tabId);
-  tabs.removeTab(tabId);
+  navigationController.onTabRemoved(tabId);
 });
 
 // ---------------------------------------------------------------- probing
@@ -207,6 +200,15 @@ const probeController = createProbeController({
   helper,
   checkSite,
 });
+
+const navigationController = createNavigationController({
+  tabs,
+  thumbnailCache,
+  matchScheduler,
+  probeController,
+  checkSite,
+});
+globalThis.bvd.navigationController = navigationController;
 
 function probe(tabId, item, options) {
   return probeController.probe(tabId, item, options);
@@ -268,57 +270,27 @@ function broadcast(targetTabId = null, items = undefined) {
   broadcastState(popups, getState, targetTabId);
 }
 
-function handlePopup(port, msg) {
-  switch (msg.type) {
-    case "subscribe":
-      popups.set(port, msg.tabId);
-      postToPopup(popups, port, stateFor(msg.tabId));
-      break;
-    case "download":
-      // A dropped request (already downloading, no longer probed) still gets a state reply, so the
-      // popup's double-click guard is released.
-      downloadController.startDownload(msg.tabId, msg.key, msg.height).then((download) => {
-        if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
-      });
-      break;
-    case "cancel":
-      handleCancelRequest({ downloadController, popups, port, msg });
-      break;
-    case "retry":
-      if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
-        postToPopup(popups, port, stateFor(popups.get(port)));
-      }
-      break;
-    case "reprobe": {
-      const item = tabs.get(msg.tabId, msg.key);
-      if (!item) break;
-      tabs.setProbing(msg.tabId, msg.key);
-      probe(msg.tabId, item, { priority: true });
-      break;
-    }
-    case "reveal":
-      handleRevealRequest({ helper, downloads, popups, port, msg });
-      break;
-    case "fetch_thumbnail":
-      handleFetchThumbnailRequest({ helper, popups, port, msg, cache: fetchedThumbnails });
-      break;
-    case "dismiss":
-      downloads.dismiss(msg.downloadId);
-      break;
-    case "clearFinished":
-      downloads.clearFinished();
-      break;
-    case "reconnect":
-      startHelper();
-      break;
-  }
-}
+const handlePopup = createPopupMessageHandler({
+  popups,
+  tabs,
+  downloads,
+  downloadController,
+  helper,
+  fetchedThumbnails,
+  stateFor,
+  probe,
+  startHelper,
+  getTab: (tabId) => chrome.tabs.get(tabId),
+  inIncognitoContext,
+});
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "popup") return;
   popups.set(port, null);
   port.onDisconnect.addListener(() => popups.delete(port));
-  port.onMessage.addListener((msg) => handlePopup(port, msg));
+  port.onMessage.addListener((msg) => {
+    Promise.resolve(handlePopup(port, msg)).catch((e) => console.error("popup message failed", e));
+  });
 });
 
 // ---------------------------------------------------------------- start

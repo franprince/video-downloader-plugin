@@ -1048,7 +1048,7 @@ function selectBannerFixCommand() {
 
 function renderBanner(helper) {
   const status = helper?.status;
-  const isError = status === "missing" || status === "deps";
+  const isError = status === "missing" || status === "deps" || status === "stopped";
   const isConnecting = status === "connecting";
   const show = isError || isConnecting;
   banner.hidden = !show;
@@ -1064,6 +1064,7 @@ function renderBanner(helper) {
     banner.className = "banner connecting";
     banner.querySelector(".banner-message").textContent = CONNECTING_MESSAGE;
     if (fixEl) fixEl.hidden = true;
+    if (copyCommandBtn) copyCommandBtn.hidden = true;
     if (actionsEl) actionsEl.hidden = true;
     const codeEl = banner.querySelector("code");
     if (codeEl) codeEl.textContent = "";
@@ -1073,10 +1074,11 @@ function renderBanner(helper) {
   }
   banner.className = "banner";
   banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
-  const nextFix = helper.fix || "";
+  const nextFix = (helper.fix || "").trim();
   const codeEl = banner.querySelector("code");
   if (codeEl) codeEl.textContent = nextFix;
   if (fixEl) fixEl.hidden = !nextFix;
+  if (copyCommandBtn) copyCommandBtn.hidden = !nextFix;
   if (actionsEl) actionsEl.hidden = false;
   if (nextFix !== currentFix) {
     currentFix = nextFix;
@@ -1296,15 +1298,36 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   window.addEventListener("unload", handlePopupClose);
 }
 
-async function init() {
+async function resolveInitialTabId() {
   // ?tab=<id> lets the popup be opened as a normal page for debugging.
-  const override = Number(new URLSearchParams(location.search).get("tab"));
-  if (override) {
-    tabId = override;
-  } else {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    tabId = tab?.id ?? -1;
+  const rawTab = new URLSearchParams(location.search).get("tab");
+  if (rawTab !== null) {
+    if (!rawTab.trim()) return -1;
+    const override = Number(rawTab);
+    if (!Number.isInteger(override) || override < 0) return -1;
+    try {
+      const tab = await chrome.tabs.get(override);
+      const inIncognitoContext = chrome.extension?.inIncognitoContext;
+      if (
+        !tab ||
+        tab.id !== override ||
+        (typeof inIncognitoContext === "boolean" &&
+          typeof tab.incognito === "boolean" &&
+          tab.incognito !== inIncognitoContext)
+      ) {
+        return -1;
+      }
+      return tab.id;
+    } catch {
+      return -1;
+    }
   }
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab?.id ?? -1;
+}
+
+async function init() {
+  tabId = await resolveInitialTabId();
   connectPort();
 }
 

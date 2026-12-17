@@ -865,6 +865,110 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
 });
 
+test("onRouteTransition keeps prior streams and their probes, and guards rapid transitions with navGenerations", async () => {
+  const tabs = new TabStore();
+  const pendingChecks = new Map();
+  const pendingProbes = new Map();
+  const cancelledIds = [];
+  const startedProbes = [];
+  let nextId = 1;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      if (method === "cancel_probe") {
+        cancelledIds.push(...payload.requestIds);
+        return Promise.resolve({});
+      }
+      assert.equal(method, "probe");
+      const id = nextId++;
+      if (onId) onId(id);
+      startedProbes.push({ id, url: payload.url, kind: payload.kind });
+      const d = deferred();
+      pendingProbes.set(payload.url, d);
+      return d.promise;
+    },
+  };
+
+  let controller;
+  controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async (tabId, frameId, url) => {
+      const d = deferred();
+      pendingChecks.set(url, d);
+      const matched = await d.promise;
+      if (matched) {
+        const item = tabs.addSite(tabId, { url, pageUrl: url, referer: null, extractor: "Youtube", frameId });
+        if (item) await controller.probe(tabId, item);
+      }
+    },
+  });
+
+  // Start an active stream probe on the prior route.
+  const priorStream = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await tick();
+  assert.deepEqual(startedProbes, [{ id: 1, url: STREAM_1, kind: "stream" }]);
+
+  // Rapid route transition 1 -> 2.
+  const nav1 = controller.onRouteTransition({ tabId: 1, frameId: 0, url: SITE_B });
+  // Only site probes are cancelled; the stream fetched before the route change stays.
+  assert.deepEqual(cancelledIds, []);
+  assert.ok(tabs.get(1, STREAM_1));
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Prior" }) });
+  await priorStream;
+
+  const nav2 = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+
+  // A new-route stream arrives and is deferred behind a temporary site item while nav1/nav2 are in-flight.
+  const newStream = tabs.addStream(1, { kind: "hls", url: STREAM_2, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "New" });
+  tabs.setDeferred(1, newStream.key, true);
+
+  // Superseded nav1 resolves with no match: monotonic navGenerations must prevent premature flush.
+  pendingChecks.get(SITE_B).resolve(false);
+  await nav1;
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+  assert.equal(startedProbes.length, 1);
+
+  // Latest nav2 resolves with no match: flushes deferred new-route stream once.
+  pendingChecks.get(OTHER_PAGE).resolve(false);
+  await tick();
+  assert.equal(startedProbes.length, 2);
+  assert.equal(startedProbes[1].url, STREAM_2);
+  pendingProbes.get(STREAM_2).resolve({ info: okInfo({ title: "New" }) });
+  await nav2;
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+});
+
+test("onRouteTransition on a subframe clears only that subframe's site items and preserves main-frame and sibling items", async () => {
+  const checked = [];
+  const { tabs, controller } = makeHarness({
+    checkSiteImpl: async ({ tabs: store, tabId, frameId, url }) => {
+      checked.push({ tabId, frameId, url });
+      store.addSite(tabId, { url, pageUrl: SITE_A, referer: SITE_A, extractor: "Vimeo", frameId });
+    },
+  });
+
+  const embedA = "https://player.vimeo.com/video/1";
+  const embedB = "https://player.vimeo.com/video/2";
+  const embedSibling = "https://player.vimeo.com/video/3";
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube", frameId: 0 });
+  tabs.addSite(1, { url: embedA, pageUrl: SITE_A, referer: SITE_A, extractor: "Vimeo", frameId: 5 });
+  tabs.addSite(1, { url: embedSibling, pageUrl: SITE_A, referer: SITE_A, extractor: "Vimeo", frameId: 9 });
+
+  await controller.onRouteTransition({ tabId: 1, frameId: 5, url: embedB });
+
+  assert.deepEqual(checked, [{ tabId: 1, frameId: 5, url: embedB }]);
+  assert.equal(tabs.get(1, embedA), undefined);
+  assert.ok(tabs.get(1, embedB));
+  assert.equal(tabs.get(1, embedB).frameId, 5);
+  assert.ok(tabs.get(1, SITE_A));
+  assert.ok(tabs.get(1, embedSibling));
+});
+
 test("non-DRM site probe failure flushes and probes deferred streams once", async () => {
   const { tabs, controller, thumbnails, probeCalls } = makeHarness({
     probeImpl: async (payload) => {
@@ -1041,4 +1145,184 @@ test("reprobeAll retries a failed site that a stream hides, so it comes back aft
   assert.deepEqual(probeCalls.slice(before).map((p) => p.url), [SITE_A]);
   assert.equal(tabs.get(1, SITE_A).status, "ready");
   assert.deepEqual(tabs.items(1).map((i) => i.url), [SITE_A]);
+});
+
+test("onHelperDisconnected clears active and queued probes, fails probing items in one batch per tab, and reprobes on reconnect", async () => {
+  const tabs = new TabStore();
+  const pending = new Map();
+  const started = [];
+  let nextId = 1;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      assert.equal(method, "probe");
+      if (onId) onId(nextId++);
+      started.push(payload.url);
+      const d = deferred();
+      pending.set(payload.url, d);
+      return d.promise;
+    },
+  };
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async () => {},
+    maxConcurrentPerTab: 1,
+    maxConcurrentGlobal: 2,
+  });
+
+  // Tab 1: 1 active stream probe + 1 queued stream probe + 1 ready stream.
+  const t1a = tabs.addStream(1, { kind: "hls", url: "https://cdn.example.com/t1-a.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "A" });
+  const t1b = tabs.addStream(1, { kind: "hls", url: "https://cdn.example.com/t1-b.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "B" });
+  tabs.addStream(1, { kind: "hls", url: "https://cdn.example.com/t1-ready.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "R" });
+  tabs.setProbe(1, "https://cdn.example.com/t1-ready.m3u8", { ok: true, info: okInfo() });
+
+  // Tab 2: 1 active site probe + 1 hidden deferred stream.
+  const t2Site = tabs.addSite(2, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(2, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  const p1 = controller.probe(1, t1a);
+  const p2 = controller.probe(1, t1b);
+  const p3 = controller.probe(2, t2Site);
+  await tick();
+  assert.deepEqual(started, ["https://cdn.example.com/t1-a.m3u8", SITE_A]);
+
+  const changes = [];
+  tabs.onChange((tabId) => changes.push(tabId));
+
+  // Helper disconnects: clears scheduler and transitions probing items in one batch per affected tab.
+  const HELPER_STOPPED = "The helper stopped, so this download stopped.";
+  controller.onHelperDisconnected(HELPER_STOPPED);
+
+  // Reject in-flight helper requests as HelperClient._onDisconnect does.
+  pending.get("https://cdn.example.com/t1-a.m3u8").reject(new Error("Helper stopped: Native host has exited."));
+  pending.get(SITE_A).reject(new Error("Helper stopped: Native host has exited."));
+  await Promise.all([p1, p2, p3]);
+  await tick();
+
+  // Exactly one batched onChange per affected tab, and no item remains in "probing".
+  assert.deepEqual(changes, [1, 2]);
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-a.m3u8").status, "failed");
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-a.m3u8").error, HELPER_STOPPED);
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-b.m3u8").status, "failed");
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-b.m3u8").error, HELPER_STOPPED);
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-ready.m3u8").status, "ready");
+  assert.equal(tabs.get(2, SITE_A).status, "failed");
+  assert.equal(tabs.get(2, SITE_A).error, HELPER_STOPPED);
+  // Deferred hidden stream stays deferred.
+  assert.equal(tabs.get(2, STREAM_1).deferred, true);
+
+  // When helper returns to ok, reprobeAll() re-probes all failed visible items.
+  pending.clear();
+  started.length = 0;
+  const reprobe = controller.reprobeAll();
+  await tick();
+  assert.deepEqual(started, ["https://cdn.example.com/t1-a.m3u8", SITE_A]);
+
+  pending.get("https://cdn.example.com/t1-a.m3u8").resolve({ info: okInfo({ title: "A" }) });
+  pending.get(SITE_A).resolve({ info: okInfo({ title: "Site A" }) });
+  await tick();
+  assert.deepEqual(started, ["https://cdn.example.com/t1-a.m3u8", SITE_A, "https://cdn.example.com/t1-b.m3u8"]);
+  pending.get("https://cdn.example.com/t1-b.m3u8").resolve({ info: okInfo({ title: "B" }) });
+  await reprobe;
+
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-a.m3u8").status, "ready");
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-b.m3u8").status, "ready");
+  assert.equal(tabs.get(2, SITE_A).status, "ready");
+});
+
+test("reprobeAll queries each unique tab once and skips missing, discarded, and unloaded tabs before setProbing", async () => {
+  const tabs = new TabStore();
+  const getTabCalls = [];
+  const probeCalls = [];
+  const changedTabs = [];
+
+  const tabStates = new Map([
+    [1, { id: 1, url: OTHER_PAGE, title: "Loaded", discarded: false, status: "complete" }],
+    [2, { id: 2, url: OTHER_PAGE, title: "Discarded", discarded: true, status: "complete" }],
+    [3, { id: 3, url: OTHER_PAGE, title: "Unloaded", discarded: false, status: "unloaded" }],
+    // Tab 4 missing -> getTab returns null
+    // Tab 5 throws -> getTab rejects
+  ]);
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async (tabId) => {
+      getTabCalls.push(tabId);
+      if (tabId === 5) throw new Error("No tab with id: 5");
+      return tabStates.get(tabId) ?? null;
+    },
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probeCalls.push(payload.url);
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  // Tab 1 (loaded) has 2 failed streams -> getTab(1) called only once.
+  for (const url of [STREAM_1, STREAM_2]) {
+    tabs.addStream(1, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "Loaded" });
+    tabs.setProbe(1, url, { ok: false, error: "Helper disconnected", drm: false });
+  }
+  // Tabs 2, 3, 4, 5 each have a failed stream -> must be skipped without setProbing or probe.
+  for (const tabId of [2, 3, 4, 5]) {
+    const url = `https://cdn.example.com/tab-${tabId}.m3u8`;
+    tabs.addStream(tabId, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: `T${tabId}` });
+    tabs.setProbe(tabId, url, { ok: false, error: "Helper disconnected", drm: false });
+  }
+
+  tabs.onChange((tabId) => changedTabs.push(tabId));
+
+  await controller.reprobeAll();
+
+  assert.deepEqual(getTabCalls.sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+  assert.deepEqual(probeCalls, [STREAM_1, STREAM_2]);
+  // Skipped tabs never transitioned to probing or emitted onChange.
+  assert.equal(changedTabs.includes(2), false);
+  assert.equal(changedTabs.includes(3), false);
+  assert.equal(changedTabs.includes(4), false);
+  assert.equal(changedTabs.includes(5), false);
+  for (const tabId of [2, 3, 4, 5]) {
+    assert.equal(tabs.get(tabId, `https://cdn.example.com/tab-${tabId}.m3u8`).status, "failed");
+  }
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+});
+
+test("a flood of LL-HLS reloads and numbered fMP4 chunks doesn't fill the tab, and the master playlist is listed", async () => {
+  const { tabs, controller, probeCalls } = makeHarness({
+    probeImpl: async (payload) => ({ info: okInfo({ title: payload.title }) }),
+  });
+  const seen = (url, ct, len) =>
+    classifyRequest({
+      url,
+      method: "GET",
+      statusCode: 200,
+      requestHeaders: [],
+      responseHeaders: [{ name: "Content-Type", value: ct }, ...(len ? [{ name: "Content-Length", value: String(len) }] : [])],
+    });
+  for (let n = 0; n < 12; n++) {
+    for (const media of [
+      seen(`https://live.example/720p.m3u8?_HLS_msn=${n}&_HLS_part=0`, "application/vnd.apple.mpegurl"),
+      seen(`https://live.example/720p/${n}.m4v`, "video/mp4", 2_000_000),
+    ]) {
+      if (media && tabs.canAddStream(1, media.url, media.kind)) await controller.onStreamFound(1, media, {});
+    }
+  }
+  const master = seen("https://live.example/master.m3u8", "application/vnd.apple.mpegurl");
+  assert.equal(tabs.canAddStream(1, master.url, master.kind), true);
+  await controller.onStreamFound(1, master, {});
+
+  assert.deepEqual(tabs.items(1).map((i) => i.url), ["https://live.example/master.m3u8"]);
+  // Only the first two chunks were probed before the series was recognised.
+  assert.equal(probeCalls.length, 3);
 });

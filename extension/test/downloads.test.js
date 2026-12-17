@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DownloadStore, resolveDownloadHeight } from "../lib/downloads.js";
+import { createMemoryStorage, DownloadStore, resolveDownloadHeight, selectDownloadStorage } from "../lib/downloads.js";
 import { tick } from "./helpers/async.js";
 
 class FakeStorage {
@@ -505,6 +505,103 @@ test("failActive transitions cancelling downloads to error", () => {
   assert.equal(store.get("d2").state, "done");
 });
 
+test("selectDownloadStorage uses storage.local in normal contexts and storage.session in Private contexts", async () => {
+  const local = new FakeStorage();
+  const session = new FakeStorage();
+
+  const normalStorage = selectDownloadStorage({ inIncognitoContext: false, storage: { local, session } });
+  assert.equal(normalStorage, local);
+
+  const privateStorage = selectDownloadStorage({
+    inIncognitoContext: true,
+    storage: {
+      get local() {
+        throw new Error("Private context must never access chrome.storage.local");
+      },
+      session,
+    },
+  });
+  assert.equal(privateStorage, session);
+});
+
+test("selectDownloadStorage falls back to in-memory storage in Private contexts when storage.session is unavailable", async () => {
+  const privateStorage = selectDownloadStorage({
+    inIncognitoContext: true,
+    storage: {
+      get local() {
+        throw new Error("Private context must never access chrome.storage.local");
+      },
+      session: undefined,
+    },
+  });
+
+  await privateStorage.set({ downloads: [{ downloadId: "p1" }] });
+  assert.deepEqual(await privateStorage.get("downloads"), { downloads: [{ downloadId: "p1" }] });
+  assert.deepEqual(await privateStorage.get("missing"), {});
+});
+
+test("Private DownloadStore persists only to ephemeral storage and never reads or writes chrome.storage.local", async () => {
+  let localGets = 0;
+  let localSets = 0;
+  const local = {
+    async get() {
+      localGets += 1;
+      return { downloads: [{ downloadId: "normal-dl", state: "done", path: "/normal.mp4" }] };
+    },
+    async set() {
+      localSets += 1;
+    },
+  };
+  const session = new FakeStorage();
+
+  const privateStore = new DownloadStore({
+    storage: selectDownloadStorage({ inIncognitoContext: true, storage: { local, session } }),
+    now: () => 2000,
+  });
+
+  await privateStore.load();
+  assert.deepEqual(privateStore.list(), []);
+
+  privateStore.create({
+    item: ITEM,
+    tabId: 9,
+    height: 1080,
+    request: { downloadId: "priv-1", url: ITEM.url, kind: "site" },
+  });
+  privateStore.apply({ event: "done", downloadId: "priv-1", path: "/tmp/private.mp4" });
+  await tick();
+
+  assert.equal(localGets, 0);
+  assert.equal(localSets, 0);
+  assert.deepEqual(session.data.downloads.map((d) => d.downloadId), ["priv-1"]);
+
+  // Reloading in the same Private session restores from session storage, still without touching local.
+  const reloadedPrivate = new DownloadStore({
+    storage: selectDownloadStorage({ inIncognitoContext: true, storage: { local, session } }),
+    now: () => 2001,
+  });
+  await reloadedPrivate.load();
+  assert.deepEqual(reloadedPrivate.list().map((d) => d.downloadId), ["priv-1"]);
+  assert.equal(localGets, 0);
+  assert.equal(localSets, 0);
+
+  // In-memory fallback also isolates Private downloads from local storage.
+  const memoryStore = new DownloadStore({
+    storage: createMemoryStorage(),
+    now: () => 3000,
+  });
+  memoryStore.create({
+    item: ITEM,
+    tabId: 10,
+    height: 720,
+    request: { downloadId: "mem-1", url: ITEM.url, kind: "site" },
+  });
+  memoryStore.apply({ event: "done", downloadId: "mem-1", path: "/tmp/mem.mp4" });
+  await tick();
+  assert.equal(localGets, 0);
+  assert.equal(localSets, 0);
+});
+
 test("hasActiveItem tracks downloading, merging, and cancelling states only", () => {
   const { store, create } = setup();
   assert.equal(store.hasActiveItem(ITEM.key), false);
@@ -849,4 +946,57 @@ test("persist is deferred while load is in flight and in-memory active downloads
     persisted.map((d) => [d.downloadId, d.state]),
     [["d-new-active", "downloading"], ["d-old-active", "error"], ["d-old-done", "done"]],
   );
+});
+
+test("late error events do not overwrite already-finished error or done downloads", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1 -> failed by helper disconnect
+  create(); // d2 -> completed done
+  store.failActive("The helper stopped, so this download stopped.");
+  store.apply({ event: "done", downloadId: "d2", path: "/x2.mp4" });
+  // Note: d2 was failed by failActive above; test with a fresh d3 for done state.
+  create(); // d3 -> done
+  store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
+  await tick();
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  // Late transport rejection from launch() must not overwrite HELPER_STOPPED or done.
+  store.apply({ event: "error", downloadId: "d1", message: "Helper stopped: Native host has exited." });
+  store.apply({ event: "error", downloadId: "d3", message: "Helper stopped: Native host has exited." });
+  await tick();
+
+  assert.equal(changes.length, 0);
+  assert.equal(store.get("d1").state, "error");
+  assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
+  assert.equal(store.get("d3").state, "done");
+  assert.equal(store.get("d3").error, null);
+  assert.equal(store.get("d3").path, "/x3.mp4");
+  const savedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
+  assert.equal(savedD1.error, "The helper stopped, so this download stopped.");
+});
+
+test("in the private worker, rows go to neither storage.local nor storage.session", async () => {
+  const writes = { local: [], session: [] };
+  const area = (name) => ({
+    get: async () => ({}),
+    set: async (items) => {
+      writes[name].push(items);
+    },
+  });
+  const storage = selectDownloadStorage({ inIncognitoContext: true, storage: { local: area("local"), session: area("session") } });
+  const store = new DownloadStore({ storage, now: () => 1000 });
+  await store.load();
+  store.create({
+    item: ITEM,
+    tabId: 9,
+    height: 720,
+    incognito: true,
+    request: { downloadId: "p1", url: ITEM.url, kind: "site" },
+  });
+  store.apply({ event: "done", downloadId: "p1", path: "/private.mp4" });
+  assert.equal(store.get("p1").state, "done"); // shown in this session's popup
+  assert.deepEqual(writes.local, []);
+  assert.ok(writes.session.every((items) => items.downloads.length === 0));
 });

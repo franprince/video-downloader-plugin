@@ -158,6 +158,67 @@ def start_route_server(
     return port, hits
 
 
+def start_stalled_tcp_server(
+    test_case: unittest.TestCase,
+    *,
+    read_request: bool = True,
+    partial_response: bytes | None = None,
+    canned_responses: Mapping[bytes, bytes] | None = None,
+    max_connections: int = 1,
+    stall_timeout: float = 5.0,
+) -> tuple[int, threading.Event, threading.Event]:
+    """Start a loopback TCP listener that stalls connections until released."""
+    accepted = threading.Event()
+    release = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(max(4, max_connections))
+    port = srv.getsockname()[1]
+
+    canned = tuple(canned_responses.items()) if canned_responses else ()
+
+    def serve() -> None:
+        for _ in range(max_connections):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                data = b""
+                if read_request or canned:
+                    conn.settimeout(2.0)
+                    try:
+                        data = conn.recv(4096)
+                    except OSError:
+                        if canned:
+                            return
+                if canned:
+                    matched_response = None
+                    for pattern, response in canned:
+                        if pattern in data:
+                            matched_response = response
+                            break
+                    if matched_response is not None:
+                        try:
+                            conn.sendall(matched_response)
+                        except OSError:
+                            return
+                        continue
+                if partial_response is not None:
+                    try:
+                        conn.sendall(partial_response)
+                    except OSError:
+                        pass
+                accepted.set()
+                release.wait(timeout=stall_timeout)
+
+    threading.Thread(target=serve, daemon=True).start()
+    test_case.addCleanup(release.set)
+    test_case.addCleanup(srv.close)
+    return port, accepted, release
+
+
 @contextlib.contextmanager
 def patch_loopback_connect(
     port: int,

@@ -1,94 +1,100 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <!-- Primary Brave Ember to Berry Crimson shield gradient -->
-    <linearGradient id="shield-bg" x1="20" y1="10" x2="108" y2="118" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF7828"/>
-      <stop offset="48%" stop-color="#E83A22"/>
-      <stop offset="100%" stop-color="#AE1748"/>
+    <!-- Primary Torii Vermilion (Shu-iro) lacquer gradient -->
+    <linearGradient id="seal-bg" x1="16" y1="10" x2="112" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E84D2C"/>
+      <stop offset="52%" stop-color="#C93722"/>
+      <stop offset="100%" stop-color="#9A1D26"/>
     </linearGradient>
 
-    <!-- Faceted left-plane specular highlight -->
-    <linearGradient id="facet-left" x1="16" y1="12" x2="64" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFD07A" stop-opacity="0.34"/>
-      <stop offset="55%" stop-color="#FF8C42" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#FF6B2B" stop-opacity="0"/>
+    <!-- Subtle top-left lacquer sheen -->
+    <linearGradient id="seal-sheen" x1="14" y1="10" x2="86" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE0A6" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#FF8C5A" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#C93722" stop-opacity="0"/>
     </linearGradient>
 
-    <!-- Lower-right deep facet shadow for sculpted geometry -->
-    <linearGradient id="facet-right" x1="64" y1="36" x2="112" y2="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3A061C" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#280415" stop-opacity="0.28"/>
+    <!-- Warm gold (Kin) inner hanko frame stroke -->
+    <linearGradient id="frame-rim" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF0C9" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#F6CE82" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#FFD894" stop-opacity="0.72"/>
     </linearGradient>
 
-    <!-- Subtle top-edge crown rim light -->
-    <linearGradient id="rim-light" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFF2D6" stop-opacity="0.55"/>
-      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
-    </linearGradient>
-
-    <!-- Crisp luminous mark gradient -->
-    <linearGradient id="mark-white" x1="64" y1="28" x2="64" y2="104" gradientUnits="userSpaceOnUse">
+    <!-- Crisp Washi white gradient for the play triangle -->
+    <linearGradient id="mark-washi" x1="64" y1="28" x2="64" y2="76" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#FFF1E6"/>
+      <stop offset="100%" stop-color="#F7EFE4"/>
     </linearGradient>
 
-    <!-- Warm amber-gold accent for the download chevron -->
-    <linearGradient id="chevron-glow" x1="36" y1="74" x2="92" y2="104" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFE49E"/>
-      <stop offset="50%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#FFD480"/>
+    <!-- Kintsugi warm gold gradient for the download chevron -->
+    <linearGradient id="chevron-gold" x1="36" y1="76" x2="92" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE29E"/>
+      <stop offset="50%" stop-color="#FFF8E8"/>
+      <stop offset="100%" stop-color="#F7C972"/>
     </linearGradient>
 
-    <!-- Soft recessed shadow behind foreground mark -->
-    <filter id="mark-shadow" x="24" y="24" width="80" height="88" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#4A071C" flood-opacity="0.42"/>
+    <!-- Recessed shadow for crisp figure-ground separation -->
+    <filter id="mark-shadow" x="24" y="24" width="80" height="86" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2.2" flood-color="#3E080F" flood-opacity="0.45"/>
     </filter>
   </defs>
 
-  <!-- Outer heraldic shield silhouette -->
-  <path
-    d="M64 6.5 L108.5 18.5 C112.2 19.5 114.7 22.9 114.5 26.8 L111.5 68.5 C110.5 84.5 101.2 98.8 87.3 107.1 L67.6 119.0 C65.4 120.3 62.6 120.3 60.4 119.0 L40.7 107.1 C26.8 98.8 17.5 84.5 16.5 68.5 L13.5 26.8 C13.3 22.9 15.8 19.5 19.5 18.5 Z"
-    fill="url(#shield-bg)"
-    stroke="#2A0B18"
-    stroke-opacity="0.32"
+  <!-- Outer hanko / koma rounded-square seal -->
+  <rect
+    x="10"
+    y="10"
+    width="108"
+    height="108"
+    rx="26"
+    fill="url(#seal-bg)"
+    stroke="#240A0E"
+    stroke-opacity="0.36"
     stroke-width="2"
-    stroke-linejoin="round"
   />
 
-  <!-- Left faceted plane (creates crisp Brave-style geometric ridge down center) -->
-  <path
-    d="M64 7.5 L20 19.4 C16.8 20.3 14.6 23.2 14.8 26.6 L17.7 68.3 C18.7 83.8 27.7 97.6 41.2 105.7 L64 119.4 Z"
-    fill="url(#facet-left)"
+  <!-- Soft upper lacquer sheen -->
+  <rect
+    x="11"
+    y="11"
+    width="106"
+    height="106"
+    rx="25"
+    fill="url(#seal-sheen)"
   />
 
-  <!-- Right lower shadow facet -->
-  <path
-    d="M64 7.5 L108 19.4 C111.2 20.3 113.4 23.2 113.2 26.6 L110.3 68.3 C109.3 83.8 100.3 97.6 86.8 105.7 L64 119.4 Z"
-    fill="url(#facet-right)"
+  <!-- Inner koma (film frame) hanko border -->
+  <rect
+    x="19"
+    y="19"
+    width="90"
+    height="90"
+    rx="18"
+    stroke="url(#frame-rim)"
+    stroke-width="2.4"
   />
 
-  <!-- Subtle inner bevel highlight for crisp definition on both light & dark toolbars -->
-  <path
-    d="M64 10.5 L105.8 21.8 C108.4 22.5 110.1 24.9 109.9 27.6 L107.1 67.8 C106.2 82.2 97.9 95.1 85.3 102.6 L65.8 114.3 C64.7 115.0 63.3 115.0 62.2 114.3 L42.7 102.6 C30.1 95.1 21.8 82.2 20.9 67.8 L18.1 27.6 C17.9 24.9 19.6 22.5 22.2 21.8 Z"
-    stroke="url(#rim-light)"
-    stroke-width="1.8"
-    stroke-linejoin="round"
-  />
+  <!-- Subtle film-frame registration ticks on left & right inner edges -->
+  <g stroke="#FFE8B8" stroke-opacity="0.45" stroke-width="2.4" stroke-linecap="round">
+    <line x1="19" y1="42" x2="24" y2="42"/>
+    <line x1="19" y1="86" x2="24" y2="86"/>
+    <line x1="104" y1="42" x2="109" y2="42"/>
+    <line x1="104" y1="86" x2="109" y2="86"/>
+  </g>
 
-  <!-- Foreground emblem: Video Play Triangle + Kinetic Download Chevron -->
+  <!-- Foreground emblem: Play Triangle + Download Chevron -->
   <g filter="url(#mark-shadow)">
     <!-- Sculpted Play Triangle (optically centered slightly right) -->
     <path
-      d="M50.5 34.8 C50.5 31.6 54.0 29.7 56.7 31.3 L85.5 48.2 C88.2 49.8 88.2 53.7 85.5 55.3 L56.7 72.2 C54.0 73.8 50.5 71.9 50.5 68.7 Z"
-      fill="url(#mark-white)"
+      d="M50.5 34.5 C50.5 31.3 54.0 29.4 56.7 31.0 L85.5 47.9 C88.2 49.5 88.2 53.4 85.5 55.0 L56.7 71.9 C54.0 73.5 50.5 71.6 50.5 68.4 Z"
+      fill="url(#mark-washi)"
     />
 
-    <!-- Bold Kinetic Download Chevron echoing the shield's lower taper -->
+    <!-- Kinetic Download Chevron anchored in the lower frame -->
     <path
-      d="M36.5 76.5 L64 94.5 L91.5 76.5"
-      stroke="url(#chevron-glow)"
-      stroke-width="10.5"
+      d="M38.5 77.5 L64 95.0 L89.5 77.5"
+      stroke="url(#chevron-gold)"
+      stroke-width="9.5"
       stroke-linecap="round"
       stroke-linejoin="round"
     />
