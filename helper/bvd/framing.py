@@ -18,7 +18,8 @@ class MessageTooLarge(FramingError):
     pass
 
 
-def _read_exact(stream: BinaryIO, size: int) -> bytes:
+def read_exact(stream: BinaryIO, size: int) -> bytes:
+    """Read up to size bytes from stream, looping until size bytes are read or EOF is reached."""
     chunks: list[bytes] = []
     remaining = size
     while remaining > 0:
@@ -32,7 +33,7 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
 
 def read_message(stream: BinaryIO) -> dict | None:
     """Read one message. Returns None on a clean EOF."""
-    header = _read_exact(stream, _HEADER.size)
+    header = read_exact(stream, _HEADER.size)
     if not header:
         return None
     if len(header) < _HEADER.size:
@@ -42,7 +43,7 @@ def read_message(stream: BinaryIO) -> dict | None:
         raise FramingError("empty message")
     if length > MAX_INCOMING:
         raise MessageTooLarge(f"incoming message is {length} bytes, limit is {MAX_INCOMING}")
-    body = _read_exact(stream, length)
+    body = read_exact(stream, length)
     if len(body) < length:
         raise FramingError(f"truncated body: expected {length} bytes, got {len(body)}")
     return json.loads(body.decode("utf-8"))
