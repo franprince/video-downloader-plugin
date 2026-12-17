@@ -842,7 +842,7 @@ test("addSite records frameId and resetFrame clears only matching subframe site 
   assert.equal(store._tabs.has(2), false);
 });
 
-test("resetRoute clears the site items but keeps streams, while updatePageUrl and getFrameUrl track page metadata", () => {
+test("resetSite clears the site items but keeps streams, while updatePageUrl and getFrameUrl track page metadata", () => {
   const store = new TabStore();
   const changed = [];
   store.onChange((tabId) => changed.push(tabId));
@@ -868,9 +868,9 @@ test("resetRoute clears the site items but keeps streams, while updatePageUrl an
   assert.equal(store.get(1, embedUrl).pageUrl, cosmeticUrl);
   assert.equal(store.get(1, MASTER).pageUrl, cosmeticUrl);
 
-  // resetRoute clears the site items (main frame and iframes, as develop did) and emits onChange
+  // resetSite clears the site items (main frame and iframes, as develop did) and emits onChange
   // once; the stream stays.
-  store.resetRoute(1);
+  store.resetSite(1);
   assert.deepEqual(changed, [1]);
   assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
   assert.equal(store.canAddStream(1, MASTER), false);
