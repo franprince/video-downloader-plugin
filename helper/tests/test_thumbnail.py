@@ -25,6 +25,7 @@ from tests._http_harness import (
     patch_dns,
     patch_loopback_connect,
     start_http_server,
+    start_stalled_tcp_server,
     start_tracking_server,
 )
 
@@ -279,24 +280,7 @@ class FetchThumbnailTest(unittest.TestCase):
                 fetch_thumbnail(f"http://public.example:{port}/{MAX_REDIRECTS + 1}")
 
     def test_enforces_short_timeout(self):
-        release = threading.Event()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def stall():
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            with conn:
-                release.wait(timeout=5.0)
-
-        threading.Thread(target=stall, daemon=True).start()
-        self.addCleanup(release.set)
-        self.addCleanup(srv.close)
+        port, _accepted, _release = start_stalled_tcp_server(self, read_request=False)
 
         with patch_loopback_connect(port):
             with self.assertRaises(OSError):
