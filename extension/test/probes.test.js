@@ -525,3 +525,156 @@ test("cancelTab with source and frameId filters cancels only matching frame prob
   assert.equal(scheduler.activeCount(1), 0);
   assert.equal(scheduler.queuedCount(1), 0);
 });
+
+test("cancelKeys cancels matching active probes in one batch, drops matching queued probes, ignores late replies, and drains freed slots", async () => {
+  const cancelBatches = [];
+  const started = [];
+  const pending = new Map();
+  const results = [];
+  let nextId = 10;
+
+  const scheduler = new ProbeScheduler({
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 3,
+    runProbe: (tabId, it, { onRequestId }) => {
+      const id = nextId++;
+      onRequestId(id);
+      started.push({ id, tabId, url: it.url });
+      const d = deferred();
+      pending.set(it.url, d);
+      return d.promise;
+    },
+    cancelRequests: (ids) => cancelBatches.push([...ids]),
+    onResult: (tabId, key, result) => results.push({ tabId, key, result }),
+  });
+
+  // Tab 1 fills its 2 per-tab slots and queues 2 more; Tab 2 takes the 3rd global slot and queues 1.
+  const p1 = scheduler.enqueue(1, item("https://a/1.m4v")); // active id 10
+  const p2 = scheduler.enqueue(1, item("https://a/2.m4v")); // active id 11
+  const p3 = scheduler.enqueue(1, item("https://a/3.m4v")); // queued (dropped)
+  const p4 = scheduler.enqueue(1, item("https://a/4.m3u8")); // queued (kept -> drains)
+  const p5 = scheduler.enqueue(2, item("https://b/1.m3u8")); // active id 12
+  const p6 = scheduler.enqueue(2, item("https://b/2.m3u8")); // queued (drains into freed global slot)
+
+  assert.equal(scheduler.activeCount(1), 2);
+  assert.equal(scheduler.queuedCount(1), 2);
+  assert.equal(scheduler.activeCount(), 3);
+
+  // Cancel both active probes and one queued probe on tab 1 via an iterable (Set).
+  scheduler.cancelKeys(1, new Set(["https://a/1.m4v", "https://a/2.m4v", "https://a/3.m4v"]));
+
+  // Single batched cancelRequests call for both active request IDs.
+  assert.deepEqual(cancelBatches, [[10, 11]]);
+  // Dropped queued probe resolves without hanging.
+  await p3;
+  assert.equal(pending.has("https://a/3.m4v"), false);
+
+  // Freed slots immediately drain tab 1's remaining queued item and tab 2's queued item.
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
+    [1, "https://a/1.m4v"],
+    [1, "https://a/2.m4v"],
+    [2, "https://b/1.m3u8"],
+    [1, "https://a/4.m3u8"],
+    [2, "https://b/2.m3u8"],
+  ]);
+  assert.equal(scheduler.activeCount(1), 1);
+  assert.equal(scheduler.queuedCount(1), 0);
+  assert.equal(scheduler.activeCount(), 3);
+
+  // Late replies (resolve and reject) from cancelled probes are suppressed.
+  pending.get("https://a/1.m4v").resolve({ info: { title: "late" } });
+  pending.get("https://a/2.m4v").reject(new Error("Probe cancelled"));
+  await Promise.all([p1, p2]);
+  assert.equal(results.length, 0);
+
+  // Remaining active probes complete normally.
+  pending.get("https://a/4.m3u8").resolve({ info: { title: "4" } });
+  pending.get("https://b/1.m3u8").resolve({ info: { title: "b1" } });
+  pending.get("https://b/2.m3u8").resolve({ info: { title: "b2" } });
+  await Promise.all([p4, p5, p6]);
+
+  assert.deepEqual(results.map((r) => r.key), ["https://a/4.m3u8", "https://b/1.m3u8", "https://b/2.m3u8"]);
+  assert.equal(scheduler.activeCount(), 0);
+  assert.equal(scheduler.queuedCount(), 0);
+});
+
+test("cancelKeys during async cookie collection prevents dispatch and cancels racing requestId without double-decrementing activeCount", async () => {
+  const cookieStep1 = deferred();
+  const cookieStep2 = deferred();
+  const racingProbe = deferred();
+  let dispatched = 0;
+  const cancelled = [];
+
+  const scheduler = new ProbeScheduler({
+    maxConcurrentPerTab: 2,
+    runProbe: async (_tabId, it, { isCancelled, onRequestId }) => {
+      if (it.url === "https://a/cookie.m4v") {
+        await cookieStep1.promise;
+        if (isCancelled()) return null;
+        dispatched++;
+        onRequestId(1);
+        return { info: { title: "should not run" } };
+      }
+      await cookieStep2.promise;
+      // Simulate onRequestId firing after cancelKeys already marked entry cancelled.
+      onRequestId(2);
+      return racingProbe.promise;
+    },
+    cancelRequests: (ids) => cancelled.push(...ids),
+    onResult: () => {
+      assert.fail("onResult must not run for cancelled probes");
+    },
+  });
+
+  const p1 = scheduler.enqueue(4, item("https://a/cookie.m4v"));
+  const p2 = scheduler.enqueue(4, item("https://a/race.m4v"));
+  assert.equal(scheduler.activeCount(4), 2);
+  assert.equal(scheduler.activeCount(), 2);
+
+  // Cancel both before either has received a requestId.
+  scheduler.cancelKeys(4, ["https://a/cookie.m4v", "https://a/race.m4v"]);
+  assert.deepEqual(cancelled, []);
+  assert.equal(scheduler.activeCount(4), 0);
+  assert.equal(scheduler.activeCount(), 0);
+
+  cookieStep1.resolve();
+  cookieStep2.resolve();
+  await tick();
+
+  // First probe saw isCancelled() and never dispatched; second's racing requestId was cancelled.
+  assert.equal(dispatched, 0);
+  assert.deepEqual(cancelled, [2]);
+
+  racingProbe.reject(new Error("Probe cancelled"));
+  await Promise.all([p1, p2]);
+
+  // activeCount must remain 0 (never double-decremented to negative).
+  assert.equal(scheduler.activeCount(4), 0);
+  assert.equal(scheduler.activeCount(), 0);
+});
+
+test("cancelKeys is a safe no-op for unknown tabs, empty key sets, and non-matching or completed keys", async () => {
+  const { scheduler, pending, cancelled, results } = makeProbeScheduler({ maxConcurrentPerTab: 2 });
+
+  // Unknown tab and empty keys.
+  scheduler.cancelKeys(99, ["https://a/missing.m3u8"]);
+  scheduler.cancelKeys(1, []);
+  scheduler.cancelKeys(1, null);
+  assert.deepEqual(cancelled, []);
+
+  // Complete a probe, then call cancelKeys for it and for a non-matching key.
+  const p1 = scheduler.enqueue(1, item("https://a/done.m3u8"));
+  const p2 = scheduler.enqueue(1, item("https://a/live.m3u8"));
+  pending.get("https://a/done.m3u8").resolve({ info: { title: "done" } });
+  await p1;
+
+  scheduler.cancelKeys(1, ["https://a/done.m3u8", "https://a/unknown.m3u8"]);
+  assert.deepEqual(cancelled, []);
+  assert.equal(scheduler.activeCount(1), 1);
+
+  pending.get("https://a/live.m3u8").resolve({ info: { title: "live" } });
+  await p2;
+  assert.deepEqual(results.map((r) => r.key), ["https://a/done.m3u8", "https://a/live.m3u8"]);
+  assert.equal(scheduler.activeCount(), 0);
+});
+

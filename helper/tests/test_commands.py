@@ -13,6 +13,7 @@ from bvd.commands import (
     build_probe_cmd,
     decode_json_value,
     parse_json_values,
+    sanitize_headers_for_target,
     sanitize_referer,
     validate_headers,
 )
@@ -370,6 +371,78 @@ class ValidationTest(unittest.TestCase):
             target_url="https://cdn.example.net/master.m3u8",
         )
         self.assertEqual(ref, "https://blog.example.com/watch/1?t=x")
+
+    def test_sanitize_headers_for_target_handles_same_origin_cross_origin_and_downgrade(self):
+        marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
+        marker_origin = "https://origin-a.test"
+        base = {"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"}
+
+        # Same-origin preserves Referer and Origin verbatim.
+        same = sanitize_headers_for_target(
+            base, "https://origin-a.test/master.m3u8", "https://origin-a.test:443/child.m3u8",
+        )
+        self.assertEqual(same, base)
+
+        # HTTPS -> HTTPS cross-origin reduces Referer to origin+slash and drops Origin.
+        cross_https = sanitize_headers_for_target(
+            base, "https://origin-a.test/master.m3u8", "https://origin-b.test/child.m3u8",
+        )
+        self.assertEqual(cross_https, {"Referer": "https://origin-a.test/", "User-Agent": "UA/1"})
+
+        # HTTPS -> HTTP downgrade drops both Referer and Origin (even on same host).
+        for to_url in ("http://origin-b.test/child.m3u8", "http://origin-a.test/child.m3u8"):
+            with self.subTest(to_url=to_url):
+                downgraded = sanitize_headers_for_target(
+                    base, "https://origin-a.test/master.m3u8", to_url,
+                )
+                self.assertEqual(downgraded, {"User-Agent": "UA/1"})
+
+        # Case-insensitive header keys and non-public/malformed Referer values are handled.
+        lower_cross = sanitize_headers_for_target(
+            {"referer": marker_referer, "origin": marker_origin, "User-Agent": "UA/1"},
+            "https://origin-a.test/a",
+            "https://origin-b.test/b",
+        )
+        self.assertEqual(lower_cross, {"referer": "https://origin-a.test/", "User-Agent": "UA/1"})
+
+        local_ref = sanitize_headers_for_target(
+            {"referer": "http://127.0.0.1:8080/secret", "origin": "http://127.0.0.1:8080"},
+            "http://origin-a.test/a",
+            "http://origin-b.test/b",
+        )
+        self.assertEqual(local_ref, {})
+
+    def test_validate_headers_with_source_url_enforces_cross_origin_sanitization(self):
+        marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
+        marker_origin = "https://origin-a.test"
+        captured = {"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"}
+
+        # Same origin preserves captured Referer and Origin verbatim.
+        extra, ref = validate_headers(
+            captured,
+            target_url="https://origin-a.test/child.m3u8",
+            source_url="https://origin-a.test/master.m3u8",
+        )
+        self.assertEqual(extra, {"Origin": marker_origin, "User-Agent": "UA/1"})
+        self.assertEqual(ref, marker_referer)
+
+        # Cross-origin HTTPS reduces Referer to origin-only and drops Origin.
+        extra, ref = validate_headers(
+            captured,
+            target_url="https://origin-b.test/child.m3u8",
+            source_url="https://origin-a.test/master.m3u8",
+        )
+        self.assertEqual(extra, {"User-Agent": "UA/1"})
+        self.assertEqual(ref, "https://origin-a.test/")
+
+        # Cross-origin HTTPS->HTTP downgrade drops both Referer and Origin.
+        extra, ref = validate_headers(
+            captured,
+            target_url="http://origin-b.test/child.m3u8",
+            source_url="https://origin-a.test/master.m3u8",
+        )
+        self.assertEqual(extra, {"User-Agent": "UA/1"})
+        self.assertIsNone(ref)
 
 
 class FfmpegGuardPluginTest(unittest.TestCase):

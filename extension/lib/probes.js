@@ -134,6 +134,49 @@ export class ProbeScheduler {
     this._drain();
   }
 
+  cancelKeys(tabId, keys) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return;
+    const keySet = keys instanceof Set ? keys : new Set(keys ?? []);
+    if (keySet.size === 0) return;
+
+    if (tab.queued.size > 0) {
+      const kept = [];
+      const dropped = [];
+      for (const entry of this._queue) {
+        if (entry.tabId === tabId && keySet.has(entry.item.key)) {
+          dropped.push(entry);
+        } else {
+          kept.push(entry);
+        }
+      }
+      if (dropped.length > 0) {
+        this._queue = kept;
+        for (const queued of dropped) tab.queued.delete(queued.item.key);
+        for (const queued of dropped) queued.resolve();
+      }
+    }
+
+    const requestIds = [];
+    for (const key of keySet) {
+      const entry = tab.active.get(key);
+      if (!entry) continue;
+      entry.cancelled = true;
+      if (entry.requestId !== null) requestIds.push(entry.requestId);
+      tab.active.delete(key);
+      this._activeTotal--;
+    }
+    this._cleanupTab(tabId);
+
+    if (requestIds.length > 0) {
+      this._cancelRequests(requestIds);
+    }
+    // Streams are removed while TabStore admits the one that displaced them, whose probe is queued
+    // right after, in the same task. Refill a beat later so it gets the freed slot, instead of the
+    // next queued (often chunk or file) probe that it was meant to make room for.
+    queueMicrotask(() => this._drain());
+  }
+
   clear() {
     const dropped = this._queue.splice(0, this._queue.length);
     for (const tab of this._tabs.values()) {

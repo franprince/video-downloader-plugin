@@ -491,18 +491,120 @@ test("late progress and merging events are ignored while cancelling, while termi
   }
 });
 
-test("failActive transitions cancelling downloads to error", () => {
-  const { store, create } = setup();
+test("failActive deletes cancelling downloads from memory and storage while failing other active downloads", async () => {
+  const { store, storage, create } = setup();
   create(); // d1: cancelling
-  create(); // d2: done
+  create(); // d2: downloading
+  create(); // d3: merging
+  create(); // d4: done
   store.markCancelling("d1");
-  store.apply({ event: "done", downloadId: "d2", path: "/x2.mp4" });
+  store.apply({ event: "merging", downloadId: "d3" });
+  store.apply({ event: "done", downloadId: "d4", path: "/x4.mp4" });
+  await tick();
 
   store.failActive("The helper stopped, so this download stopped.");
-  assert.equal(store.get("d1").state, "error");
-  assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
-  assert.equal("cancellingFrom" in store.get("d1"), false);
-  assert.equal(store.get("d2").state, "done");
+  await tick();
+
+  assert.equal(store.get("d1"), undefined);
+  assert.equal(store.revertCancelling("d1"), false);
+  assert.equal(store.get("d2").state, "error");
+  assert.equal(store.get("d2").error, "The helper stopped, so this download stopped.");
+  assert.equal(store.get("d3").state, "error");
+  assert.equal(store.get("d3").error, "The helper stopped, so this download stopped.");
+  assert.equal(store.get("d4").state, "done");
+  assert.deepEqual(
+    storage.data.downloads.map((d) => [d.downloadId, d.state]),
+    [["d3", "error"], ["d2", "error"], ["d4", "done"]],
+  );
+});
+
+test("markCancelling and revertCancelling persist state transitions to storage", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1: downloading
+  create(); // d2: merging
+  store.apply({ event: "merging", downloadId: "d2" });
+  await tick();
+
+  assert.equal(store.markCancelling("d1"), true);
+  assert.equal(store.markCancelling("d2"), true);
+  await tick();
+
+  const savedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
+  const savedD2 = storage.data.downloads.find((d) => d.downloadId === "d2");
+  assert.equal(savedD1.state, "cancelling");
+  assert.equal("cancellingFrom" in savedD1, false);
+  assert.equal(savedD2.state, "cancelling");
+  assert.equal("cancellingFrom" in savedD2, false);
+
+  assert.equal(store.revertCancelling("d1"), true);
+  assert.equal(store.revertCancelling("d2"), true);
+  await tick();
+
+  const revertedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
+  const revertedD2 = storage.data.downloads.find((d) => d.downloadId === "d2");
+  assert.equal(revertedD1.state, "downloading");
+  assert.equal("cancellingFrom" in revertedD1, false);
+  assert.equal(revertedD2.state, "merging");
+  assert.equal("cancellingFrom" in revertedD2, false);
+});
+
+test("load drops a download marked cancelling before restart and restores a reverted one as interrupted", async () => {
+  const first = setup();
+  first.create(); // d1: cancelled before restart
+  first.create(); // d2: cancel reverted before restart
+  first.store.markCancelling("d1");
+  first.store.markCancelling("d2");
+  first.store.revertCancelling("d2");
+  await tick();
+
+  const restarted = new DownloadStore({ storage: first.storage, now: () => 5000 });
+  await restarted.load();
+  await tick();
+
+  assert.equal(restarted.get("d1"), undefined);
+  assert.equal(first.storage.data.downloads.some((d) => d.downloadId === "d1"), false);
+  assert.equal(restarted.get("d2").state, "error");
+  assert.equal(restarted.get("d2").error, "This download was interrupted before it finished.");
+  const persistedD2 = first.storage.data.downloads.find((d) => d.downloadId === "d2");
+  assert.equal(persistedD2.state, "error");
+});
+
+test("markCancelling while load is in flight defers persist and flushes cancelling state after load", async () => {
+  let resolveGet;
+  let setCalls = 0;
+  let persisted = [];
+  const storage = {
+    get() {
+      return new Promise((resolve) => {
+        resolveGet = () => resolve({ downloads: [] });
+      });
+    },
+    async set(obj) {
+      setCalls += 1;
+      persisted = structuredClone(obj.downloads);
+    },
+  };
+  let clock = 1000;
+  const store = new DownloadStore({ storage, now: () => ++clock });
+
+  const loadPromise = store.load();
+  store.create({
+    item: ITEM,
+    tabId: 5,
+    height: 1080,
+    request: { downloadId: "d-inflight", url: ITEM.url, kind: "site" },
+  });
+  assert.equal(store.markCancelling("d-inflight"), true);
+  await tick();
+  assert.equal(setCalls, 0);
+
+  resolveGet();
+  await loadPromise;
+  await tick();
+
+  assert.equal(setCalls, 1);
+  assert.deepEqual(persisted.map((d) => [d.downloadId, d.state]), [["d-inflight", "cancelling"]]);
+  assert.equal("cancellingFrom" in persisted[0], false);
 });
 
 test("selectDownloadStorage uses storage.local in normal contexts and storage.session in Private contexts", async () => {

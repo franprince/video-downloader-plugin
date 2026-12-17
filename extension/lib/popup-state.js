@@ -307,3 +307,31 @@ export function createPopupMessageHandler({
     }
   };
 }
+
+const POPUP_ONLY_MESSAGES = new Set(["subscribe", "fetch_thumbnail"]);
+
+export function createPopupPortConnector({
+  popups,
+  handlePopup,
+  ready = Promise.resolve(),
+  onError = (e) => console.error("popup message failed", e),
+}) {
+  const readyBarrier = Promise.resolve(ready).catch(() => {});
+
+  return function onConnect(port) {
+    if (port.name !== "popup") return;
+    popups.set(port, null);
+    let queue = readyBarrier;
+    port.onDisconnect.addListener(() => {
+      popups.delete(port);
+    });
+    port.onMessage.addListener((msg) => {
+      queue = queue.then(() => {
+        // A popup closed while storage loaded: drop what only mattered to it (re-subscribing would
+        // re-register a dead port), but still act on its clicks (a Download must still start).
+        if (!popups.has(port) && POPUP_ONLY_MESSAGES.has(msg?.type)) return;
+        return Promise.resolve(handlePopup(port, msg)).catch(onError);
+      });
+    });
+  };
+}

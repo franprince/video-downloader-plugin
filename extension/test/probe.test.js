@@ -35,10 +35,11 @@ function makeHarness({
   activeTabs,
   maxConcurrentPerTab,
   maxConcurrentGlobal,
+  maxStreams,
   deferredProbes = false,
   onProbe,
 } = {}) {
-  const tabs = new TabStore();
+  const tabs = new TabStore(maxStreams !== undefined ? { maxStreams } : undefined);
   const thumbnails = [];
   const cookieCalls = [];
   const probeCalls = [];
@@ -1502,4 +1503,158 @@ test("full-tab cancelTab and clear reset pending main-frame route state", async 
   assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1, STREAM_2]);
   mainGate2.resolve();
   await nav2;
+});
+
+test("chunk-series confirmation cancels active chunk probes and immediately probes an incoming HLS manifest", async () => {
+  const {
+    tabs,
+    controller,
+    pendingProbes,
+    startedProbes,
+    cancelledIds,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
+    addThumbnail: async () => {},
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+  });
+
+  const chunk1 = "https://cdn.example.com/seg/720p/0001.m4v";
+  const chunk2 = "https://cdn.example.com/seg/720p/0002.m4v";
+  const chunk3 = "https://cdn.example.com/seg/720p/0003.m4v";
+
+  // First two chunks fill both per-tab probe slots.
+  const p1 = controller.onStreamFound(1, { kind: "file", url: chunk1, size: 2_000_000 }, {});
+  const p2 = controller.onStreamFound(1, { kind: "file", url: chunk2, size: 2_000_000 }, {});
+  await tick();
+  assert.deepEqual(startedProbes.map((s) => ({ id: s.id, url: s.url })), [
+    { id: 1, url: chunk1 },
+    { id: 2, url: chunk2 },
+  ]);
+
+  // Third chunk confirms the series: both orphaned chunk probes are cancelled immediately.
+  await controller.onStreamFound(1, { kind: "file", url: chunk3, size: 2_000_000 }, {});
+  assert.deepEqual(cancelledIds, [1, 2]);
+  assert.deepEqual(tabs.items(1), []);
+
+  // Incoming HLS manifest probes immediately without waiting for the cancelled chunks to settle.
+  const pMaster = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await tick();
+  assert.deepEqual(startedProbes.map((s) => s.url), [chunk1, chunk2, STREAM_1]);
+
+  // Late replies from cancelled chunks are ignored; HLS manifest completes cleanly.
+  pendingProbes.get(chunk1).resolve({ info: okInfo({ title: "stale chunk 1" }) });
+  pendingProbes.get(chunk2).reject(new Error("Probe cancelled"));
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Master" }) });
+  await Promise.all([p1, p2, pMaster]);
+
+  assert.deepEqual(tabs.items(1).map((i) => [i.url, i.status]), [[STREAM_1, "ready"]]);
+});
+
+test("per-tab cap eviction cancels the evicted stream probe and frees a slot before probing the admitted HLS manifest", async () => {
+  const {
+    tabs,
+    controller,
+    pendingProbes,
+    startedProbes,
+    cancelledIds,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
+    addThumbnail: async () => {},
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+    maxStreams: 2,
+  });
+
+  const f1 = "https://cdn.example.com/alpha.mp4";
+  const f2 = "https://cdn.example.com/bravo.mp4";
+
+  // Fill both per-tab stream cap and per-tab probe concurrency slots.
+  const p1 = controller.onStreamFound(1, { kind: "file", url: f1, size: 2_000_000 }, {});
+  const p2 = controller.onStreamFound(1, { kind: "file", url: f2, size: 2_000_000 }, {});
+  await tick();
+  assert.deepEqual(startedProbes.map((s) => ({ id: s.id, url: s.url })), [
+    { id: 1, url: f1 },
+    { id: 2, url: f2 },
+  ]);
+
+  // Admitting an HLS manifest evicts f1, cancels probe id 1, and immediately starts probing STREAM_1.
+  const pMaster = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await tick();
+  assert.deepEqual(cancelledIds, [1]);
+  assert.equal(tabs.get(1, f1), undefined);
+  assert.deepEqual(startedProbes.map((s) => s.url), [f1, f2, STREAM_1]);
+
+  pendingProbes.get(f1).reject(new Error("Probe cancelled"));
+  pendingProbes.get(f2).resolve({ info: okInfo({ title: "Bravo" }) });
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Master" }) });
+  await Promise.all([p1, p2, pMaster]);
+
+  assert.deepEqual(tabs.items(1).map((i) => [i.url, i.status]), [
+    [f2, "ready"],
+    [STREAM_1, "ready"],
+  ]);
+});
+
+test("removing deferred streams on a site-matched tab via chunk-series confirmation or cap eviction is a safe no-op", async () => {
+  const {
+    tabs,
+    controller,
+    startedProbes,
+    cancelledIds,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: SITE_A,
+    addThumbnail: async () => {},
+    maxConcurrentPerTab: 2,
+    maxStreams: 2,
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+
+  // Deferred chunk series confirmation on a site-matched tab.
+  await controller.onStreamFound(1, { kind: "file", url: "https://cdn.example.com/seg/1.m4v", size: 2_000_000 }, {});
+  await controller.onStreamFound(1, { kind: "file", url: "https://cdn.example.com/seg/2.m4v", size: 2_000_000 }, {});
+  await controller.onStreamFound(1, { kind: "file", url: "https://cdn.example.com/seg/3.m4v", size: 2_000_000 }, {});
+
+  // Deferred cap eviction on a site-matched tab.
+  await controller.onStreamFound(1, { kind: "file", url: "https://cdn.example.com/alpha.mp4", size: 2_000_000 }, {});
+  await controller.onStreamFound(1, { kind: "file", url: "https://cdn.example.com/bravo.mp4", size: 2_000_000 }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  assert.deepEqual(startedProbes, []);
+  assert.deepEqual(cancelledIds, []);
+  assert.equal(tabs.get(1, "https://cdn.example.com/alpha.mp4"), undefined);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+});
+
+
+test("the probe slot freed by evicting a stream goes to the manifest that evicted it, not to a queued file", async () => {
+  const { controller, startedProbes, cancelledIds } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
+    addThumbnail: async () => {},
+    maxConcurrentPerTab: 2,
+    maxConcurrentGlobal: 4,
+    maxStreams: 4,
+  });
+
+  // Four plain files fill the tab: two probing, two queued.
+  for (const name of ["alpha", "bravo", "charlie", "delta"]) {
+    controller.onStreamFound(1, { kind: "file", url: `https://cdn.example.com/${name}.mp4`, size: 2_000_000 }, {});
+  }
+  await tick();
+  assert.deepEqual(startedProbes.map((s) => s.url), [
+    "https://cdn.example.com/alpha.mp4",
+    "https://cdn.example.com/bravo.mp4",
+  ]);
+
+  // The manifest evicts a probing file; its slot must not be taken by the queued charlie first.
+  controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await tick();
+  assert.equal(cancelledIds.length, 1);
+  assert.equal(startedProbes.at(-1).url, STREAM_1);
+  assert.equal(startedProbes.length, 3);
 });

@@ -16,6 +16,7 @@ import {
   buildPopupState,
   createBadgeUpdater,
   createPopupMessageHandler,
+  createPopupPortConnector,
 } from "./lib/popup-state.js";
 import { createProbeController } from "./lib/probe.js";
 import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "./lib/request.js";
@@ -283,23 +284,22 @@ const handlePopup = createPopupMessageHandler({
   inIncognitoContext,
 });
 
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== "popup") return;
-  popups.set(port, null);
-  port.onDisconnect.addListener(() => popups.delete(port));
-  port.onMessage.addListener((msg) => {
-    Promise.resolve(handlePopup(port, msg)).catch((e) => console.error("popup message failed", e));
-  });
+const downloadsReady = downloads.load().catch((e) => {
+  console.error("loading downloads failed", e);
 });
+
+const onPopupConnect = createPopupPortConnector({
+  popups,
+  handlePopup,
+  ready: downloadsReady,
+});
+
+chrome.runtime.onConnect.addListener(onPopupConnect);
 
 // ---------------------------------------------------------------- start
 
 async function start() {
-  try {
-    await downloads.load();
-  } catch (e) {
-    console.error("loading downloads failed", e);
-  }
+  await downloadsReady;
   activeTabs.syncActiveTabs().catch(() => {});
   startHelper();
 }

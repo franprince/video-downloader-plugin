@@ -954,6 +954,75 @@ class ProbeHlsTest(unittest.TestCase):
             any("in-process HLS variant host unresolvable for https://93.184.216.35/720.m3u8" in m for m in logs.output)
         )
 
+    def test_variant_fetch_sends_captured_headers_unchanged(self):
+        # Variants are requested by the page's player, not reached by a redirect: the captured headers
+        # go out as sent even on another host or after the master redirected.
+        marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
+        marker_origin = "https://origin-a.test"
+        captured_headers = {"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"}
+        media = "#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+        cases = (
+            (
+                "https_to_http_cross_origin",
+                "http://origin-a.test/master.m3u8",
+                "http://origin-a.test/master.m3u8",
+                "http://origin-b.test/variant.m3u8",
+                captured_headers,
+            ),
+            (
+                "https_to_https_cross_origin",
+                "https://origin-a.test/master.m3u8",
+                "https://origin-a.test/master.m3u8",
+                "https://origin-b.test/variant.m3u8",
+                captured_headers,
+            ),
+            (
+                "same_origin_preserved",
+                "https://origin-a.test/master.m3u8",
+                "https://origin-a.test/master.m3u8",
+                "https://origin-a.test/variant.m3u8",
+                captured_headers,
+            ),
+            (
+                "master_redirect_to_cross_origin_relative_variant",
+                "https://origin-a.test/master.m3u8",
+                "https://origin-b.test/master.m3u8",
+                "variant.m3u8",
+                captured_headers,
+            ),
+        )
+
+        for name, master_url, final_master_url, variant_uri, expected_variant_headers in cases:
+            with self.subTest(case=name):
+                seen_calls = []
+                master = (
+                    "#EXTM3U\n"
+                    "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+                    f"{variant_uri}\n"
+                )
+
+                def fake_fetch(url, headers, cookie_jar, timeout=15, *, pinned_addrs=None, cancel_event=None):
+                    seen_calls.append((url, dict(headers)))
+                    if url == master_url:
+                        return master, final_master_url
+                    return media, url
+
+                with (
+                    mock.patch("bvd.hls.fetch_text_with_url", side_effect=fake_fetch),
+                    mock.patch("bvd.hls.validate_public_url", return_value=("93.184.216.34",)),
+                ):
+                    res = probe_hls(
+                        master_url,
+                        captured_headers,
+                        None,
+                        pinned_addrs=("93.184.216.34",),
+                    )
+                self.assertIsNotNone(res)
+                self.assertEqual(len(seen_calls), 2)
+                self.assertEqual(seen_calls[0][1], captured_headers)
+                self.assertEqual(seen_calls[1][1], expected_variant_headers)
+
 
 class HlsKeepAlivePoolTest(unittest.TestCase):
     def setUp(self):
