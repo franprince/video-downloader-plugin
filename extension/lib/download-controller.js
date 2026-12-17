@@ -9,7 +9,6 @@ export function createDownloadController({
   helper,
   collectCookies,
   resolveTabContext = null,
-  isIncognitoTab = async () => false,
   randomUUID = () => crypto.randomUUID(),
 }) {
   const launches = new Map(); // downloadId -> { phase: "preparing" | "dispatched", cancelled: boolean }
@@ -49,9 +48,7 @@ export function createDownloadController({
     const context = resolveTabContext
       ? await Promise.resolve().then(() => resolveTabContext(tabId)).catch(() => null)
       : null;
-    const incognito = typeof context?.incognito === "boolean"
-      ? context.incognito
-      : Boolean(await isIncognitoTab(tabId));
+    const incognito = context?.incognito === true;
     // From here to create() there is no await, so two quick clicks can't both pass the check.
     const item = tabs.get(tabId, key);
     if (!item?.info) return null;
