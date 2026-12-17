@@ -928,3 +928,44 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
   assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
 });
+
+test("createProbeController passes resolved cookieStoreId and incognito on every probe request", async () => {
+  const tabs = new TabStore();
+  const probePayloads = [];
+  const contexts = new Map([
+    [1, { cookieStoreId: "0", incognito: false }],
+    [2, { cookieStoreId: "1", incognito: true }],
+  ]);
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async (tabId) => ({ url: OTHER_PAGE, title: `Tab ${tabId}`, incognito: tabId === 2 }),
+    getTabContext: async (tabId) => contexts.get(tabId),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probePayloads.push(payload);
+        return { info: okInfo({ title: payload.title || "Video" }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  const normalItem = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  const privateItem = tabs.addSite(2, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+
+  await Promise.all([
+    controller.probe(1, normalItem),
+    controller.probe(2, privateItem),
+  ]);
+
+  assert.equal(probePayloads.length, 2);
+  const normalPayload = probePayloads.find((p) => p.cookieStoreId === "0");
+  const privatePayload = probePayloads.find((p) => p.cookieStoreId === "1");
+  assert.ok(normalPayload);
+  assert.equal(normalPayload.incognito, false);
+  assert.ok(privatePayload);
+  assert.equal(privatePayload.incognito, true);
+});

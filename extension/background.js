@@ -2,8 +2,8 @@
 // keeps the badge up to date, and relays between the popup and the native helper.
 
 import { createActiveTabTracker } from "./lib/active-tabs.js";
-import { createCookieStoreCache } from "./lib/cookie-store.js";
-import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
+import { createCookieCollector, createCookieStoreCache } from "./lib/cookie-store.js";
+import { DownloadStore, createDownloadController } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
@@ -17,8 +17,8 @@ import {
   handleFetchThumbnailRequest,
   handleRevealRequest,
 } from "./lib/popup-state.js";
-import { createProbeController, requestFields } from "./lib/probe.js";
-import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
+import { createProbeController } from "./lib/probe.js";
+import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
@@ -185,19 +185,26 @@ async function cookieStoreId(tabId) {
   return cookieStoreCache.get(tabId);
 }
 
-async function collectCookies({ targetUrl, pageUrl, tabId }) {
-  const urls = cookieUrlsForRequest({ targetUrl, pageUrl });
-  if (!urls.length) return [];
-  const storeId = await cookieStoreId(tabId);
-  const lists = await Promise.all(
-    urls.map((url) => chrome.cookies.getAll(storeId != null ? { url, storeId } : { url }).catch(() => [])),
-  );
-  return wireCookies(lists.flat(), { targetUrl, pageUrl });
+async function resolveTabContext(tabId) {
+  const [storeId, tab] = await Promise.all([
+    cookieStoreId(tabId),
+    chrome.tabs.get(tabId).catch(() => null),
+  ]);
+  return {
+    cookieStoreId: storeId ?? null,
+    incognito: typeof tab?.incognito === "boolean" ? tab.incognito : null,
+  };
 }
+
+const collectCookies = createCookieCollector({
+  cookieStoreCache,
+  getAllCookies: (details) => chrome.cookies.getAll(details),
+});
 
 const probeController = createProbeController({
   tabs,
   getTab: (tabId) => chrome.tabs.get(tabId),
+  getTabContext: resolveTabContext,
   activeTabs,
   addThumbnail,
   collectCookies,
@@ -228,45 +235,20 @@ tabs.onChange((tabId) => {
 
 // ---------------------------------------------------------------- downloads
 
-function startDownload(tabId, key, height) {
-  const item = tabs.get(tabId, key);
-  if (!item?.info) return;
-  const request = {
-    downloadId: crypto.randomUUID(),
-    ...requestFields(item),
-    // The probe may have switched URL (e.g. vimeo.com page -> embed player); download what worked.
-    url: item.info.url || item.url,
-    referer: item.info.referer ?? item.referer,
-    title: item.info.title || item.title,
-    height: height ?? null,
-    useCookies: !!item.info.useCookies,
-  };
-  const displayHeight = resolveDownloadHeight(item, height);
-  downloads.create({ item, tabId, height: displayHeight, request });
-  launch(request, tabId);
-}
+const downloadController = createDownloadController({
+  tabs,
+  downloads,
+  helper,
+  collectCookies,
+  resolveTabContext,
+});
 
-async function launch(request, tabId) {
-  try {
-    const cookies = request.useCookies
-      ? await collectCookies({ targetUrl: request.url, pageUrl: request.pageUrl, tabId })
-      : [];
-    await helper.request("download", { ...request, cookies });
-  } catch (err) {
-    downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
-  }
+function startDownload(tabId, key, height) {
+  return downloadController.startDownload(tabId, key, height);
 }
 
 function retry(downloadId) {
-  const old = downloads.get(downloadId);
-  if (!old) return;
-  const request = { ...old.request, downloadId: crypto.randomUUID() };
-  const item = {
-    key: old.itemKey, title: old.title, thumbnail: old.thumbnail,
-    info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
-  };
-  downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
-  launch(request, old.tabId);
+  return downloadController.retry(downloadId);
 }
 
 downloads.onChange((change) => {

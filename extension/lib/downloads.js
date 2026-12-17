@@ -1,6 +1,8 @@
 // Download rows (Download shape: see the plan's Shared contracts). The helper owns the
 // running downloads; this mirrors their state for the popup and remembers finished ones.
 
+import { requestFields } from "./probe.js";
+
 const STORAGE_KEY = "downloads";
 const KEEP_FINISHED = 20;
 const FINISHED = new Set(["done", "error"]);
@@ -172,4 +174,71 @@ export class DownloadStore {
   _changed(change) {
     this._listeners.forEach((fn) => fn(change));
   }
+}
+
+export function createDownloadController({
+  tabs,
+  downloads,
+  helper,
+  collectCookies,
+  resolveTabContext,
+  randomUUID = () => crypto.randomUUID(),
+}) {
+  async function startDownload(tabId, key, height) {
+    const item = tabs.get(tabId, key);
+    if (!item?.info) return;
+    const context = resolveTabContext
+      ? await Promise.resolve().then(() => resolveTabContext(tabId)).catch(() => null)
+      : null;
+    const request = {
+      downloadId: randomUUID(),
+      ...requestFields(item),
+      // The probe may have switched URL (e.g. vimeo.com page -> embed player); download what worked.
+      url: item.info.url || item.url,
+      referer: item.info.referer ?? item.referer,
+      title: item.info.title || item.title,
+      height: height ?? null,
+      useCookies: !!item.info.useCookies,
+      cookieStoreId: context?.cookieStoreId ?? null,
+    };
+    if (typeof context?.incognito === "boolean") {
+      request.incognito = context.incognito;
+    }
+    const displayHeight = resolveDownloadHeight(item, height);
+    downloads.create({ item, tabId, height: displayHeight, request });
+    await launch(request, tabId);
+  }
+
+  async function launch(request, tabId, { verifyStore = false } = {}) {
+    try {
+      const cookies = request.useCookies
+        ? await collectCookies({
+          targetUrl: request.url,
+          pageUrl: request.pageUrl,
+          tabId,
+          cookieStoreId: request.cookieStoreId,
+          verifyStore,
+        })
+        : [];
+      await helper.request("download", { ...request, cookies });
+    } catch (err) {
+      downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
+    }
+  }
+
+  function retry(downloadId) {
+    const old = downloads.get(downloadId);
+    if (!old) return;
+    const request = { ...old.request, downloadId: randomUUID() };
+    const item = {
+      key: old.itemKey,
+      title: old.title,
+      thumbnail: old.thumbnail,
+      info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
+    };
+    downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
+    return launch(request, old.tabId, { verifyStore: true });
+  }
+
+  return { startDownload, launch, retry };
 }
