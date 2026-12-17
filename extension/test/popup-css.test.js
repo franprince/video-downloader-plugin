@@ -403,3 +403,20 @@ test("main and quality menus declare bottom scroll offsets so card edges and foc
   const menuButtonBlock = extractBlock(css, /(?:^|\n)\s*\.menu\s+button\s*\{/);
   assert.ok(parsePx(menuButtonBlock, "scroll-margin-bottom") >= 9);
 });
+
+test(".sr-only hides content with clip-path: inset(50%) without deprecated clip", () => {
+  const block = extractBlock(css, /(?:^|\n)\s*\.sr-only\s*\{/);
+  assert.match(block, /\bclip-path\s*:\s*inset\(50%\)/i);
+  assert.doesNotMatch(block, /(?:^|[;\s])clip\s*:/i);
+});
+
+test(".title and .error wrap long tokens with overflow-wrap: break-word without deprecated word-break: break-word", () => {
+  for (const selector of [
+    /(?:^|\n)\s*\.title\s*\{/,
+    /(?:^|\n)\s*\.error\s*\{/,
+  ]) {
+    const block = extractBlock(css, selector);
+    assert.match(block, /\boverflow-wrap\s*:\s*break-word\b/i);
+    assert.doesNotMatch(block, /\bword-break\s*:\s*break-word\b/i);
+  }
+});
