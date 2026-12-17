@@ -156,10 +156,49 @@ def sanitize_referer(referer: object, target_url: str | None = None) -> str | No
     return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
 
 
+def _url_origin(url: object) -> tuple[str, str, int] | None:
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    return _normalized_origin(parsed)
+
+
+def sanitize_headers_for_target(
+    headers: Mapping[str, str],
+    from_url: str,
+    to_url: str,
+) -> dict[str, str]:
+    """Sanitize Referer and strip Origin when transitioning across origins or downgrading HTTPS->HTTP.
+
+    Preserves headers verbatim when from_url and to_url share the same normalized origin.
+    """
+    from_origin = _url_origin(from_url)
+    to_origin = _url_origin(to_url)
+    if from_origin is not None and to_origin is not None and from_origin == to_origin:
+        return dict(headers)
+
+    sanitized: dict[str, str] = {}
+    for name, value in headers.items():
+        lower = name.lower()
+        if lower == "origin":
+            continue
+        if lower == "referer":
+            cleaned = sanitize_referer(value, to_url)
+            if cleaned is not None:
+                sanitized[name] = cleaned
+            continue
+        sanitized[name] = value
+    return sanitized
+
+
 def validate_headers(
     headers: object,
     referer: object = None,
     target_url: str | None = None,
+    source_url: str | None = None,
 ) -> tuple[dict[str, str], str | None]:
     """Validate and canonicalize request headers and referer against the allowlist.
 
@@ -167,6 +206,10 @@ def validate_headers(
     allowlisted header names (Origin, User-Agent) to validated values, and referer is
     the sanitized Referer value (from headers if present, else the referer argument)
     or None.
+
+    When source_url is provided and differs in origin from target_url (including
+    HTTPS-to-HTTP downgrades), captured Referer headers are re-sanitized for
+    target_url and Origin is stripped.
     """
     raw_referer = _validate_header_string(referer, "referer") if referer is not None else None
     header_referer: str | None = None
@@ -184,6 +227,16 @@ def validate_headers(
                 header_referer = value
             else:
                 extra[canonical] = value
+    same_origin = True
+    if source_url is not None:
+        src_origin = _url_origin(source_url)
+        dst_origin = _url_origin(target_url)
+        same_origin = src_origin is not None and dst_origin is not None and src_origin == dst_origin
+    if not same_origin:
+        extra.pop("Origin", None)
+        effective_referer = header_referer if header_referer is not None else raw_referer
+        validated_referer = sanitize_referer(effective_referer, target_url) if effective_referer is not None else None
+        return extra, validated_referer
     # A Referer captured from the browser's own request is replayed as sent; only the one the
     # extension builds (the embedding page for an iframe player) is reduced like a browser would.
     if header_referer is not None:

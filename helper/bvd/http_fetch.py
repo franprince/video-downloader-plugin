@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .commands import sanitize_headers_for_target
 from .http_pool import (
     _KeepAliveConnectionPool,
     _close_connection,
@@ -441,6 +442,7 @@ def fetch_pooled_get(
                                 raise FetchCancelled("HTTP fetch cancelled") from e
 
                     req_headers = {k: v for k, v in req_headers.items() if k.lower() != "host"}
+                    req_headers = sanitize_headers_for_target(req_headers, current_url, next_url)
                     current_url = next_url
                     addrs = next_addrs
                     hops += 1

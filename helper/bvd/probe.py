@@ -409,9 +409,13 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
             # but public videos still work through the embed player.
             player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
-            _, player_referer = validate_headers(
-                player_req.get("headers"), player_req.get("referer"), target_url=player_url,
+            player_headers, player_referer = validate_headers(
+                player_req.get("headers"),
+                player_req.get("referer"),
+                target_url=player_url,
+                source_url=req["url"],
             )
+            player_req["headers"] = player_headers
             player_req["referer"] = player_referer
             player_info, _ = _ytdlp_json(
                 build_probe_cmd(player_req, get_cookie_file() if use_cookies else None, ytdlp_cmd),
@@ -472,7 +476,9 @@ def _add_hls_details(
     url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
     hls_cookies = cookie_jar if is_same_site(req["url"], url) else None
     try:
-        headers, referer = validate_headers(req.get("headers"), req.get("referer"), target_url=url)
+        headers, referer = validate_headers(
+            req.get("headers"), req.get("referer"), target_url=url, source_url=req["url"],
+        )
         if referer:
             headers["Referer"] = referer
         addrs = validated_addrs if (validated_addrs and url == req["url"]) else validate_public_url(url)
