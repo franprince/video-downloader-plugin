@@ -371,9 +371,7 @@ def connect_pinned_with_addr(
     def _is_cancelled() -> bool:
         if cancel_event is not None and cancel_event.is_set():
             return True
-        if resolved_cancel_fd is not None and _is_cancel_fd_signaled(resolved_cancel_fd):
-            return True
-        return False
+        return resolved_cancel_fd is not None and _is_cancel_fd_signaled(resolved_cancel_fd)
 
     if _is_cancelled():
         raise ConnectCancelled("connect cancelled")
