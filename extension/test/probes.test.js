@@ -1,15 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MAX_CONCURRENT_PROBES_GLOBAL, ProbeScheduler } from "../lib/probes.js";
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred, tick } from "./helpers/async.js";
 
 function item(url) {
   return { key: url, url, source: "stream", kind: "hls", pageUrl: "https://example.com" };
@@ -45,7 +37,7 @@ test("caps concurrent probes per tab and drains queued items", async () => {
   assert.equal(scheduler.queuedCount(1), 2);
 
   pending.get("https://a/1.m3u8").resolve({ info: { title: "1" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.deepEqual(started, ["https://a/1.m3u8", "https://a/2.m3u8", "https://a/3.m3u8"]);
   assert.equal(scheduler.activeCount(1), 2);
@@ -53,9 +45,9 @@ test("caps concurrent probes per tab and drains queued items", async () => {
 
   pending.get("https://a/2.m3u8").resolve({ info: { title: "2" } });
   pending.get("https://a/3.m3u8").resolve({ info: { title: "3" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   pending.get("https://a/4.m3u8").resolve({ info: { title: "4" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.equal(scheduler.activeCount(1), 0);
   assert.equal(scheduler.queuedCount(1), 0);
@@ -117,7 +109,7 @@ test("cancelTab drops queued probes, cancels active request IDs, and ignores lat
   // Late replies from cancelled probes must not update results or start queued item 3.
   pending.get("https://a/1.m3u8").resolve({ info: { title: "late" } });
   pending.get("https://a/2.m3u8").reject(new Error("Probe cancelled"));
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.equal(results.length, 0);
   assert.equal(pending.has("https://a/3.m3u8"), false);
@@ -143,7 +135,7 @@ test("cancelTab during async cookie collection prevents helper dispatch", async 
   scheduler.enqueue(3, item("https://a/1.m3u8"));
   scheduler.cancelTab(3);
   cookieStep.resolve();
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.equal(dispatched, 0);
 });
@@ -312,7 +304,7 @@ test("enforces global concurrency cap of 4 across tabs and drains all queued pro
     const batch = [...pending.entries()];
     pending.clear();
     for (const [, d] of batch) d.resolve({ info: { title: "ok" } });
-    await new Promise((r) => setTimeout(r, 0));
+    await tick();
   }
   await Promise.all(promises);
 
@@ -361,7 +353,7 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
   // Complete both tab 1 probes: active tab 5's two probes must drain first in FIFO order.
   pending.get("https://t1/1.m3u8").resolve({ info: { title: "1" } });
   pending.get("https://t1/2.m3u8").resolve({ info: { title: "2" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.deepEqual(started, [
     [1, "https://t1/1.m3u8"],
@@ -373,7 +365,7 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
   // Complete tab 5 probes: background tabs drain in FIFO order (2, 3, then 4).
   pending.get("https://t5/1.m3u8").resolve({ info: { title: "5-1" } });
   pending.get("https://t5/2.m3u8").resolve({ info: { title: "5-2" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.deepEqual(started, [
     [1, "https://t1/1.m3u8"],
@@ -385,7 +377,7 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
   ]);
 
   pending.get("https://t2/1.m3u8").resolve({ info: { title: "2-1" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(started[6], [4, "https://t4/1.m3u8"]);
 });
 
@@ -418,7 +410,7 @@ test("promoteTab and demoteTab dynamically reprioritize queued probes on tab foc
   scheduler.promoteTab(4);
 
   pending.get("https://t1/busy.m3u8").resolve({ info: { title: "ok" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   // Tab 4 was promoted ahead of demoted tab 2 and tab 3.
   assert.deepEqual(started, [
@@ -428,7 +420,7 @@ test("promoteTab and demoteTab dynamically reprioritize queued probes on tab foc
 
   // Next, demoted tab 2 runs ahead of tab 3 by FIFO sequence order.
   pending.get("https://t4/1.m3u8").resolve({ info: { title: "ok" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(started[2], [2, "https://t2/1.m3u8"]);
 });
 
@@ -506,7 +498,7 @@ test("skips queued probes from a tab at its per-tab cap to fill an idle global s
 
   // Tab 2 finishes: tab 1 is still at its per-tab cap (1), so tab 3 fills the freed global slot.
   pending.get("https://t2/1.m3u8").resolve({ info: { title: "2" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(started, [
     [1, "https://t1/1.m3u8"],
     [2, "https://t2/1.m3u8"],
@@ -515,7 +507,7 @@ test("skips queued probes from a tab at its per-tab cap to fill an idle global s
 
   // Tab 1 finishes: tab 1's second item now becomes eligible and drains immediately.
   pending.get("https://t1/1.m3u8").resolve({ info: { title: "1" } });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(started[3], [1, "https://t1/2.m3u8"]);
 });
 

@@ -8,19 +8,7 @@ import {
   matchPriority,
 } from "../lib/matches.js";
 import { TabStore } from "../lib/tabs.js";
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function tick() {
-  return new Promise((r) => setTimeout(r, 0));
-}
+import { deferred, tick } from "./helpers/async.js";
 
 test("matchPriority maps active/background and main/subframe to 4 lanes", () => {
   assert.equal(matchPriority({ active: true, frameId: 0 }), MATCH_PRIORITY.ACTIVE_MAIN);
