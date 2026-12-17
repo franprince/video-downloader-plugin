@@ -2779,77 +2779,48 @@ test("completing cancel restores focus to the item row in On this tab instead of
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
 
-test("stopped banner renders crash message without install copy, hides copy-command, and keeps Try again visible", async () => {
-  const { doc, banner, bannerFix, bannerActions, copyCommand, reconnect, empty, livePolite, liveAssertive, sent, emitState } =
-    await mountPopup();
+test("rapid clicks on Download, quality menu, and Retry are deduplicated until the next state update", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const itemA = makeItem("dup-a", { title: "Video A" });
+  const itemB = makeItem("dup-b", { title: "Video B" });
+  const failedDl = makeDownload("dl-fail", { itemKey: "failed-item", state: "error", error: "HTTP 500" });
 
-  // Transition from connecting -> stopped (fix: null)
-  emitState({ helper: { status: "connecting", message: null, fix: null } });
-  assert.equal(banner.hidden, false);
-  assert.equal(copyCommand.hidden, true);
+  emitState({ items: [itemA, itemB], downloads: [failedDl] });
+  sent.length = 0;
 
-  emitState({
-    helper: {
-      status: "stopped",
-      message: "The helper stopped unexpectedly (Native host has exited).",
-      fix: null,
-    },
-  });
+  const cards = getCards(list);
+  const cardA = cards[0];
+  const cardB = cards[1];
+  const cardFail = cards[2];
 
-  assert.equal(banner.hidden, false);
-  assert.equal(banner.className, "banner");
-  assert.equal(
-    banner.querySelector(".banner-message").textContent,
-    "The helper stopped unexpectedly (Native host has exited).",
-  );
-  assert.equal(bannerFix.hidden, true);
-  assert.equal(banner.querySelector("code").textContent, "");
-  assert.equal(bannerActions.hidden, false);
-  assert.equal(copyCommand.hidden, true);
-  assert.equal(reconnect.hidden, false);
-  assert.equal(empty.hidden, true);
-  assert.equal(liveAssertive.textContent, "The helper stopped unexpectedly (Native host has exited).");
+  // Double-clicking Download on itemA sends only one download message.
+  const downloadBtnA = cardA.querySelector("button.primary");
+  downloadBtnA.click();
+  downloadBtnA.click();
+  assert.deepEqual(sent, [{ type: "download", tabId: 7, key: "dup-a", height: null }]);
 
-  // Clicking Try again triggers reconnect
-  reconnect.click();
-  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+  // Clicking a quality menu item for itemA before state update is also ignored.
+  cardA.querySelector("button.caret").click();
+  cardA.querySelectorAll('[role="menuitem"]')[1].click();
+  assert.equal(sent.length, 1);
 
-  // Focus restoration when banner controls change lands on #reconnect (since #copy-command is hidden)
-  banner.focus();
-  emitState({
-    helper: {
-      status: "stopped",
-      message: "The helper stopped unexpectedly (Native host has exited).",
-      fix: null,
-    },
-  });
-  assert.equal(doc.activeElement, banner);
+  // Clicking Download on a different item (itemB) still works immediately.
+  cardB.querySelector("button.primary").click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "dup-b", height: null });
+  assert.equal(sent.length, 2);
 
-  // Switching to missing with fix restores .banner-fix and #copy-command
-  emitState({
-    helper: {
-      status: "missing",
-      message: "The helper isn't installed or didn't start (not found).",
-      fix: "./install.sh",
-    },
-  });
-  assert.equal(bannerFix.hidden, false);
-  assert.equal(copyCommand.hidden, false);
-  assert.equal(banner.querySelector("code").textContent, "./install.sh");
+  // Double-clicking Retry on a failed download sends only one retry message.
+  const retryBtn = Array.from(cardFail.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.click();
+  retryBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "retry", downloadId: "dl-fail" });
+  assert.equal(sent.length, 3);
 
-  // Recovery from stopped -> ok hides banner and announces recovery politely
-  livePolite.textContent = "";
-  emitState({
-    helper: {
-      status: "stopped",
-      message: "The helper stopped unexpectedly (Native host has exited).",
-      fix: null,
-    },
-  });
-  emitState({ helper: { status: "ok", message: null, fix: null } });
-  assert.equal(banner.hidden, true);
-  assert.equal(empty.hidden, false);
-  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+  // Next state update clears pending click guards so clicking again is allowed.
+  emitState({ items: [itemA, itemB], downloads: [failedDl] });
+  getCards(list)[0].querySelector("button.primary").click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "dup-a", height: null });
+  assert.equal(sent.length, 4);
 });
 
 test("port onDisconnect reconnects with bounded exponential backoff, re-subscribes, and resets backoff after state", async (t) => {
@@ -2956,10 +2927,11 @@ test("send catches disconnected-port errors, reconnects immediately, and ignores
     });
     assert.equal(banner.hidden, true);
 
-    // Active port still accepts messages cleanly.
-    downloadBtn.click();
-    assert.equal(ports[1].sent.length, 3);
-    assert.deepEqual(ports[1].sent[2], {
+    // Active port still accepts messages cleanly (after the state update that follows a download).
+    emitState({ items: [makeItem("v1")] });
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports[1].sent.filter((m) => m.type === "download").length, 2);
+    assert.deepEqual(ports[1].sent.at(-1), {
       type: "download",
       tabId: 7,
       key: "v1",
@@ -3070,7 +3042,8 @@ test("a click while the port is down reconnects and sends the click on the new p
     t.mock.timers.tick(5000);
     assert.equal(ports.length, 2); // the pending timer was cancelled, no extra port
 
-    // 2. Clicked after every automatic retry has failed.
+    // 2. Clicked after every automatic retry has failed (the background answered the first click).
+    emitState({ items: [makeItem("v1")] });
     setConnectBehavior(() => {
       throw new Error("Service worker unavailable");
     });
@@ -3086,4 +3059,99 @@ test("a click while the port is down reconnects and sends the click on the new p
   } finally {
     win.dispatch("pagehide");
   }
+});
+
+test("the second click of a double-click on Download does not cancel the download it just started", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const { doc, list, sent, emitState } = await mountPopup();
+  emitState({ items: [makeItem("a")] });
+  const downloadBtn = getCards(list)[0].querySelector("button.primary");
+  downloadBtn.focus();
+  downloadBtn.click();
+
+  // The background answers at once: the row turns into a download and focus lands on Cancel.
+  emitState({ items: [makeItem("a")], downloads: [makeDownload("d-a", { itemKey: "a" })] });
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+
+  t.mock.timers.tick(200);
+  cancelBtn.click(); // second click of the double-click, or a repeated Enter
+  assert.equal(sent.filter((m) => m.type === "cancel").length, 0);
+
+  t.mock.timers.tick(1000);
+  getCards(list)[0].querySelector("button.danger").click(); // a deliberate cancel later
+  assert.deepEqual(sent.filter((m) => m.type === "cancel"), [{ type: "cancel", downloadId: "d-a" }]);
+});
+
+test("stopped banner renders crash message without install copy, hides copy-command, and keeps Try again visible", async () => {
+  const { doc, banner, bannerFix, bannerActions, copyCommand, reconnect, empty, livePolite, liveAssertive, sent, emitState } =
+    await mountPopup();
+
+  // Transition from connecting -> stopped (fix: null)
+  emitState({ helper: { status: "connecting", message: null, fix: null } });
+  assert.equal(banner.hidden, false);
+  assert.equal(copyCommand.hidden, true);
+
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(
+    banner.querySelector(".banner-message").textContent,
+    "The helper stopped unexpectedly (Native host has exited).",
+  );
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(banner.querySelector("code").textContent, "");
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(copyCommand.hidden, true);
+  assert.equal(reconnect.hidden, false);
+  assert.equal(empty.hidden, true);
+  assert.equal(liveAssertive.textContent, "The helper stopped unexpectedly (Native host has exited).");
+
+  // Clicking Try again triggers reconnect
+  reconnect.click();
+  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+
+  // Focus restoration when banner controls change lands on #reconnect (since #copy-command is hidden)
+  banner.focus();
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+  assert.equal(doc.activeElement, banner);
+
+  // Switching to missing with fix restores .banner-fix and #copy-command
+  emitState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (not found).",
+      fix: "./install.sh",
+    },
+  });
+  assert.equal(bannerFix.hidden, false);
+  assert.equal(copyCommand.hidden, false);
+  assert.equal(banner.querySelector("code").textContent, "./install.sh");
+
+  // Recovery from stopped -> ok hides banner and announces recovery politely
+  livePolite.textContent = "";
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+  emitState({ helper: { status: "ok", message: null, fix: null } });
+  assert.equal(banner.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
 });

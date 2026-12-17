@@ -24,7 +24,9 @@ function setup({ reconnectDelays } = {}) {
   const timers = [];
   let nextTimerId = 1;
   let error;
+  let clock = 0;
   const client = new HelperClient({
+    now: () => clock,
     connect: () => { const p = new FakePort(); ports.push(p); return p; },
     lastError: () => error,
     setTimeout: (fn, delay) => {
@@ -43,6 +45,7 @@ function setup({ reconnectDelays } = {}) {
     ports,
     timers,
     setError: (e) => { error = e; },
+    advanceClock: (ms) => { clock += ms; },
     pendingTimers: () => timers.filter((t) => !t.cancelled),
     runNextTimer: () => {
       const idx = timers.findIndex((t) => !t.cancelled);
@@ -171,7 +174,7 @@ test("request invokes onId synchronously with sent id", async () => {
 });
 
 test("transient disconnect after healthy hello auto-reconnects with backoff and resets retry counter", async () => {
-  const { client, ports, setError, pendingTimers, runNextTimer } = await started();
+  const { client, ports, setError, pendingTimers, runNextTimer, advanceClock } = await started();
   const statuses = [];
   client.onStatus((s) => statuses.push(s.status));
 
@@ -198,7 +201,8 @@ test("transient disconnect after healthy hello auto-reconnects with backoff and 
   assert.deepEqual(client.status, { status: "ok", message: null, fix: null });
   assert.equal(statuses.includes("missing"), false);
 
-  // Subsequent crash starts backoff fresh from 1000ms.
+  // A crash after the connection has been up a while starts backoff fresh from 1000ms.
+  advanceClock(60_000);
   ports[2].drop();
   assert.equal(pendingTimers().length, 1);
   assert.equal(pendingTimers()[0].delay, 1000);
@@ -276,4 +280,39 @@ test("stale or overlapping start() ignores status update when port is no longer 
   await second;
   assert.equal(client.status.status, "ok");
   assert.deepEqual(statuses, ["connecting", "connecting", "ok"]);
+});
+
+test("a helper that answers hello and then crashes is retried a bounded number of times, then stopped", async () => {
+  const { client, ports, setError, pendingTimers, runNextTimer, advanceClock } = await started();
+  setError("Native host has exited.");
+  ports[0].drop();
+  for (let i = 0; i < 20 && pendingTimers().length; i++) {
+    runNextTimer();
+    const port = ports.at(-1);
+    port.reply({ id: port.last().id, ...HELLO });
+    await Promise.resolve();
+    advanceClock(5_000); // up for a few seconds only, then crashes again
+    port.drop();
+  }
+  assert.equal(ports.length, 4); // the first connection + 3 retries
+  assert.equal(pendingTimers().length, 0);
+  assert.equal(client.status.status, "stopped");
+
+  // "Try again" gives a fresh set of retries.
+  client.start();
+  assert.equal(ports.length, 5);
+  ports[4].reply({ id: ports[4].last().id, ...HELLO });
+  await Promise.resolve();
+  ports[4].drop();
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 1000);
+});
+
+test("a helper uninstalled after it ran shows the install hint instead of retrying", async () => {
+  const { client, ports, setError, pendingTimers } = await started();
+  setError("Specified native messaging host not found.");
+  ports[0].drop();
+  assert.equal(client.status.status, "missing");
+  assert.equal(client.status.fix, "./install.sh");
+  assert.equal(pendingTimers().length, 0);
 });

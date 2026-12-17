@@ -11,6 +11,10 @@ const TOOLS = [
 ];
 
 const DEFAULT_RECONNECT_DELAYS = [1000, 2000, 4000];
+// A connection must stay up this long before its crash gets a fresh set of retries; otherwise a
+// helper that answers hello and then dies (say, on a probe re-sent after each reconnect) would be
+// restarted every second forever.
+const DEFAULT_STABLE_MS = 60_000;
 
 export class HelperClient {
   constructor({
@@ -19,12 +23,17 @@ export class HelperClient {
     setTimeout: setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeout: clearTimer = (id) => globalThis.clearTimeout(id),
     reconnectDelays = DEFAULT_RECONNECT_DELAYS,
+    stableMs = DEFAULT_STABLE_MS,
+    now = () => Date.now(),
   }) {
     this._connect = connect;
     this._lastError = lastError;
     this._setTimeout = setTimer;
     this._clearTimeout = clearTimer;
     this._reconnectDelays = reconnectDelays;
+    this._stableMs = stableMs;
+    this._now = now;
+    this._connectedAt = null;
     this._port = null;
     this._nextId = 1;
     this._pending = new Map();
@@ -48,8 +57,15 @@ export class HelperClient {
     this._statusListeners.push(fn);
   }
 
-  async start() {
+  // A start from outside (worker startup, the user's "Try again") gets a fresh set of retries.
+  start() {
+    this._reconnectAttempt = 0;
+    return this._open();
+  }
+
+  async _open() {
     this._cancelReconnect();
+    this._connectedAt = null;
     if (this._port) {
       const old = this._port;
       this._port = null; // so its disconnect is ignored
@@ -69,7 +85,7 @@ export class HelperClient {
     const hello = await this.request("hello", {});
     if (port !== this._port) return hello;
     this._hasConnected = true;
-    this._reconnectAttempt = 0;
+    this._connectedAt = this._now();
     const missing = TOOLS.filter(([field, isMissing]) => isMissing(hello[field]));
     if (missing.length) {
       this._setStatus({
@@ -116,7 +132,12 @@ export class HelperClient {
     this._cancelReconnect();
     this._port = null;
     this._rejectAll(`Helper stopped: ${reason}`);
-    if (!this._hasConnected) {
+    if (this._connectedAt !== null && this._now() - this._connectedAt >= this._stableMs) {
+      this._reconnectAttempt = 0;
+    }
+    this._connectedAt = null;
+    // "Specified native messaging host not found.": uninstalled, even if it ran earlier.
+    if (!this._hasConnected || /not found/i.test(reason)) {
       this._setStatus({
         status: "missing",
         message: `The helper isn't installed or didn't start (${reason.replace(/\.$/, "")}).`,
@@ -129,7 +150,7 @@ export class HelperClient {
       this._setStatus({ status: "connecting", message: null, fix: null });
       this._reconnectTimer = this._setTimeout(() => {
         this._reconnectTimer = null;
-        this.start().catch(() => {});
+        this._open().catch(() => {});
       }, delay);
       return;
     }
