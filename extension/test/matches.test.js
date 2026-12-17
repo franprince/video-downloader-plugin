@@ -5,6 +5,7 @@ import {
   MATCH_PRIORITY,
   MatchScheduler,
   createSiteMatcher,
+  isUnloadedTab,
   matchPriority,
 } from "../lib/matches.js";
 import { TabStore } from "../lib/tabs.js";
@@ -423,10 +424,10 @@ test("createSiteMatcher promotes queued matches on tab activation and demotes pr
   await Promise.all([pBusy, pTab1Sub, pTab2Main, pTab3Main]);
 });
 
-test("embedded player.vimeo.com/video/76979871 subframe calls tabs.addSite with parent tab URL as referer", async () => {
+test("embedded player.vimeo.com/video/76979871 subframe calls tabs.addSite with sanitized origin referer", async () => {
   const tabs = new TabStore();
   const probed = [];
-  const parentUrl = "https://blog.example.com/articles/vimeo-demo";
+  const parentUrl = "https://blog.example.com/articles/vimeo-demo?token=secret#section";
   const vimeoUrl = "https://player.vimeo.com/video/76979871";
 
   const scheduler = new MatchScheduler({
@@ -449,7 +450,7 @@ test("embedded player.vimeo.com/video/76979871 subframe calls tabs.addSite with 
   assert.equal(item.source, "site");
   assert.equal(item.url, vimeoUrl);
   assert.equal(item.pageUrl, parentUrl);
-  assert.equal(item.referer, parentUrl);
+  assert.equal(item.referer, "https://blog.example.com/");
   assert.equal(item.extractor, "Vimeo");
   assert.equal(item.title, "Vimeo Demo Post");
   assert.equal(probed.length, 1);
@@ -593,4 +594,129 @@ test("cancelTab leaves in-flight entry active until completion even when zero wa
   d.resolve("Vimeo");
   assert.equal(await pTab2, "Vimeo");
   assert.equal(scheduler.activeCount(), 0);
+});
+
+test("isUnloadedTab identifies missing, discarded, and unloaded tabs", () => {
+  assert.equal(isUnloadedTab(null), true);
+  assert.equal(isUnloadedTab(undefined), true);
+  assert.equal(isUnloadedTab({ id: 1, discarded: true, status: "complete" }), true);
+  assert.equal(isUnloadedTab({ id: 2, discarded: false, status: "unloaded" }), true);
+  assert.equal(isUnloadedTab({ id: 3, status: "complete" }), false);
+  assert.equal(isUnloadedTab({ id: 4, discarded: false, status: "loading" }), false);
+  assert.equal(isUnloadedTab({ id: 5 }), false);
+});
+
+test("checkOpenTabs skips discarded and unloaded tabs while keeping activeTabs tracking intact", async () => {
+  const started = [];
+  const tabs = new TabStore();
+  const probed = [];
+  const activeTabs = createActiveTabTracker();
+
+  const scheduler = new MatchScheduler({
+    maxConcurrent: 1,
+    runMatch: async (url) => {
+      started.push(url);
+      return "Youtube";
+    },
+  });
+
+  const allTabs = [
+    { id: 1, windowId: 1, active: true, discarded: true, status: "complete", url: "https://discarded-active.example/v", title: "DA" },
+    { id: 2, windowId: 2, active: true, discarded: false, status: "complete", url: "https://loaded-active.example/v", title: "LA" },
+    { id: 3, windowId: 1, active: false, discarded: true, status: "complete", url: "https://discarded-bg.example/v", title: "DB" },
+    { id: 4, windowId: 1, active: false, discarded: false, status: "unloaded", url: "https://unloaded-bg.example/v", title: "UB" },
+    { id: 5, windowId: 1, active: false, discarded: false, status: "complete", url: "https://loaded-bg.example/v", title: "LB" },
+  ];
+  const tabMap = new Map(allTabs.map((t) => [t.id, t]));
+
+  const matcher = createSiteMatcher({
+    scheduler,
+    tabs,
+    getTab: async (id) => tabMap.get(id) ?? null,
+    queryTabs: async () => allTabs,
+    probe: (tabId, item) => probed.push({ tabId, url: item.url }),
+    activeTabs,
+  });
+
+  await matcher.checkOpenTabs();
+
+  // Active tab tracking still includes tab 1 even though it was discarded and skipped for matching.
+  assert.equal(activeTabs.isActiveTab(1), true);
+  assert.equal(activeTabs.isActiveTab(2), true);
+  assert.equal(activeTabs.isActiveTab(5), false);
+
+  assert.deepEqual(started, [
+    "https://loaded-active.example/v",
+    "https://loaded-bg.example/v",
+  ]);
+  assert.deepEqual(probed, [
+    { tabId: 2, url: "https://loaded-active.example/v" },
+    { tabId: 5, url: "https://loaded-bg.example/v" },
+  ]);
+});
+
+test("checkSite returns early when getTab reports a discarded or unloaded tab", async () => {
+  const tabs = new TabStore();
+  const probed = [];
+  const scheduler = new MatchScheduler({
+    maxConcurrent: 1,
+    runMatch: async () => "Youtube",
+  });
+
+  const tabMap = new Map([
+    [1, { id: 1, discarded: true, status: "complete", url: "https://a.example/1", title: "D" }],
+    [2, { id: 2, discarded: false, status: "unloaded", url: "https://a.example/2", title: "U" }],
+  ]);
+
+  const matcher = createSiteMatcher({
+    scheduler,
+    tabs,
+    getTab: async (id) => tabMap.get(id) ?? null,
+    queryTabs: async () => [],
+    probe: (tabId, item) => probed.push({ tabId, url: item.url }),
+  });
+
+  await matcher.checkSite(1, 0, "https://a.example/1");
+  await matcher.checkSite(2, 0, "https://a.example/2");
+
+  assert.equal(tabs.items(1).length, 0);
+  assert.equal(tabs.items(2).length, 0);
+  assert.equal(probed.length, 0);
+});
+
+test("checkSite sanitizes subframe referer for same-origin, cross-origin, downgrade, and local parents", async () => {
+  const tabs = new TabStore();
+  const scheduler = new MatchScheduler({
+    maxConcurrent: 1,
+    runMatch: async () => "Vimeo",
+  });
+
+  const parentUrls = new Map([
+    [1, "https://user:pass@media.example.com:443/watch?id=1#secret"],
+    [2, "https://secure.example.com/embed/page"],
+    [3, "http://127.0.0.1:8080/local-page"],
+  ]);
+
+  const matcher = createSiteMatcher({
+    scheduler,
+    tabs,
+    getTab: async (id) => ({ id, url: parentUrls.get(id), title: `Tab ${id}` }),
+    queryTabs: async () => [],
+    probe: () => {},
+  });
+
+  // Same-origin (default port normalized): keeps path + query, strips credentials & fragment.
+  await matcher.checkSite(1, 5, "https://media.example.com/embed/player");
+  assert.equal(
+    tabs.get(1, "https://media.example.com/embed/player").referer,
+    "https://media.example.com/watch?id=1",
+  );
+
+  // HTTPS -> HTTP downgrade: Referer dropped.
+  await matcher.checkSite(2, 5, "http://cdn.example.com/embed/player");
+  assert.equal(tabs.get(2, "http://cdn.example.com/embed/player").referer, null);
+
+  // Local parent origin: Referer dropped.
+  await matcher.checkSite(3, 5, "https://player.vimeo.com/video/123");
+  assert.equal(tabs.get(3, "https://player.vimeo.com/video/123").referer, null);
 });

@@ -1,9 +1,13 @@
 """yt-dlp command lines for probing and downloading."""
 
+import ipaddress
 import json
+import socket
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from .netguard import is_public_ip
 from .ytdlp_plugins import PLUGIN_DIR
 
 # These three produce the lines ProgressTracker parses.
@@ -63,30 +67,123 @@ def _validate_header_string(value: object, label: str) -> str:
     return value
 
 
-def validate_headers(headers: object, referer: object = None) -> tuple[dict[str, str], str | None]:
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
+def _normalized_origin(parsed: urllib.parse.SplitResult) -> tuple[str, str, int] | None:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else _default_port(scheme)
+    host = hostname.lower()
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return None
+    return scheme, host, effective_port
+
+
+def _is_local_or_private_host(host: str) -> bool:
+    host_no_dot = host.rstrip(".")
+    if not host_no_dot or host_no_dot == "localhost" or host_no_dot.endswith(".localhost"):
+        return True
+    bare_host = host_no_dot.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(bare_host)
+    except ValueError:
+        if bare_host.isascii():
+            try:
+                packed = socket.inet_aton(bare_host)
+            except OSError:
+                packed = None
+            if packed is not None and not is_public_ip(str(ipaddress.IPv4Address(packed))):
+                return True
+        return False
+    return not is_public_ip(bare_host)
+
+
+def sanitize_referer(referer: object, target_url: str | None = None) -> str | None:
+    """Enforce strict-origin-when-cross-origin Referer sanitization.
+
+    Rejects non-HTTP(S) schemes, localhost/.localhost, non-public IP literals, and
+    HTTPS-to-HTTP downgrades; strips userinfo and fragments; and reduces cross-origin
+    values to origin plus trailing slash.
+    """
+    if not isinstance(referer, str) or not referer:
+        return None
+    if any(ch in referer for ch in _FORBIDDEN_HEADER_CHARS):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(referer)
+    except ValueError:
+        return None
+    ref_origin = _normalized_origin(parsed)
+    if ref_origin is None:
+        return None
+    scheme, host, effective_port = ref_origin
+    if _is_local_or_private_host(host):
+        return None
+    host_fmt = f"[{host}]" if ":" in host else host
+    netloc = host_fmt if effective_port == _default_port(scheme) else f"{host_fmt}:{effective_port}"
+    origin_str = f"{scheme}://{netloc}"
+
+    if target_url is not None:
+        if not isinstance(target_url, str) or not target_url:
+            return None
+        try:
+            target_parsed = urllib.parse.urlsplit(target_url)
+        except ValueError:
+            return None
+        target_origin = _normalized_origin(target_parsed)
+        if target_origin is None:
+            return None
+        target_scheme = target_origin[0]
+        if scheme == "https" and target_scheme == "http":
+            return None
+        if ref_origin != target_origin:
+            return f"{origin_str}/"
+
+    path = parsed.path or "/"
+    return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
+def validate_headers(
+    headers: object,
+    referer: object = None,
+    target_url: str | None = None,
+) -> tuple[dict[str, str], str | None]:
     """Validate and canonicalize request headers and referer against the allowlist.
 
     Returns (extra_headers, referer) where extra_headers maps canonical non-Referer
     allowlisted header names (Origin, User-Agent) to validated values, and referer is
-    the validated Referer value (from headers if present, else the referer argument)
+    the sanitized Referer value (from headers if present, else the referer argument)
     or None.
     """
-    validated_referer = _validate_header_string(referer, "referer") if referer is not None else None
-    if headers is None:
-        return {}, validated_referer
-    if not isinstance(headers, Mapping):
-        raise ValueError("invalid headers: expected mapping")
+    raw_referer = _validate_header_string(referer, "referer") if referer is not None else None
     extra: dict[str, str] = {}
-    for raw_name, raw_value in headers.items():
-        name = _validate_header_string(raw_name, "header name")
-        canonical = _ALLOWED_HEADERS.get(name.lower())
-        if canonical is None:
-            raise ValueError(f"disallowed header: {name}")
-        value = _validate_header_string(raw_value, f"header {canonical!r} value")
-        if canonical == "Referer":
-            validated_referer = value
-        else:
-            extra[canonical] = value
+    if headers is not None:
+        if not isinstance(headers, Mapping):
+            raise ValueError("invalid headers: expected mapping")
+        for raw_name, raw_value in headers.items():
+            name = _validate_header_string(raw_name, "header name")
+            canonical = _ALLOWED_HEADERS.get(name.lower())
+            if canonical is None:
+                raise ValueError(f"disallowed header: {name}")
+            value = _validate_header_string(raw_value, f"header {canonical!r} value")
+            if canonical == "Referer":
+                raw_referer = value
+            else:
+                extra[canonical] = value
+    validated_referer = sanitize_referer(raw_referer, target_url) if raw_referer is not None else None
     return extra, validated_referer
 
 
@@ -100,7 +197,7 @@ def _validate_height(height: object) -> int | None:
 
 def validate_download_request(req: dict) -> None:
     """Raise ValueError if the request fields that end up on the yt-dlp command line are invalid."""
-    validate_headers(req.get("headers"), req.get("referer"))
+    validate_headers(req.get("headers"), req.get("referer"), target_url=req.get("url"))
     _validate_height(req.get("height"))
 
 
@@ -122,7 +219,7 @@ def _base_args(req: dict, cookie_path: Path | None, ytdlp_cmd: Sequence[str]) ->
     args += ["--downloader-args", FFMPEG_PROTOCOL_WHITELIST]
     if cookie_path:
         args += ["--cookies", str(cookie_path)]
-    extra_headers, referer = validate_headers(req.get("headers"), req.get("referer"))
+    extra_headers, referer = validate_headers(req.get("headers"), req.get("referer"), target_url=req.get("url"))
     for name, value in extra_headers.items():
         args += ["--add-headers", f"{name}:{value}"]
     if referer:

@@ -2,6 +2,7 @@
 // behind a site match until they become visible.
 
 import { createActiveTabTracker } from "./active-tabs.js";
+import { isUnloadedTab } from "./matches.js";
 import {
   MAX_CONCURRENT_PROBES_GLOBAL,
   MAX_CONCURRENT_PROBES_PER_TAB,
@@ -123,15 +124,34 @@ export function createProbeController({
     }
   }
 
-  function reprobeAll() {
+  async function reprobeAll() {
+    const candidates = [];
+    const tabIds = new Set();
+    for (const [tabId, item] of tabs.visibleAllItems()) {
+      if (item.status === "ready") continue;
+      candidates.push([tabId, item]);
+      tabIds.add(tabId);
+    }
+    if (!candidates.length) return [];
+
+    const loadedTabs = new Set();
+    await Promise.all(
+      [...tabIds].map(async (tabId) => {
+        const tab = await getTab(tabId).catch(() => null);
+        if (!isUnloadedTab(tab)) loadedTabs.add(tabId);
+      }),
+    );
+
     const activeItems = [];
     const backgroundItems = [];
     tabs.batch(() => {
-      for (const [tabId, item] of tabs.visibleAllItems()) {
-        if (item.status === "ready") continue;
-        tabs.setProbing(tabId, item.key);
-        if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, item]);
-        else backgroundItems.push([tabId, item]);
+      for (const [tabId, item] of candidates) {
+        if (!loadedTabs.has(tabId)) continue;
+        const current = tabs.get(tabId, item.key);
+        if (!current || current.status === "ready") continue;
+        tabs.setProbing(tabId, current.key);
+        if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, current]);
+        else backgroundItems.push([tabId, current]);
       }
     });
     const ordered = activeItems.concat(backgroundItems);

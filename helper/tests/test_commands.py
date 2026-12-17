@@ -13,6 +13,8 @@ from bvd.commands import (
     build_probe_cmd,
     decode_json_value,
     parse_json_values,
+    sanitize_referer,
+    validate_headers,
 )
 from bvd.probe import _parse_probe_stdout, parse_probe
 from bvd.ytdlp_plugins import PLUGIN_DIR
@@ -49,14 +51,14 @@ class ProbeCmdTest(unittest.TestCase):
         req = site(kind="stream", streamKind="hls", url="https://cdn/master.m3u8", headers={
             "Referer": "https://bitfan.net/live/1", "Origin": "https://bitfan.net", "User-Agent": "UA"})
         cmd = build_probe_cmd(req, None)
-        self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/live/1"))
+        self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/"))
         self.assertTrue(adjacent(cmd, "--add-headers", "Origin:https://bitfan.net"))
         self.assertTrue(adjacent(cmd, "--add-headers", "User-Agent:UA"))
         self.assertIn("--force-generic-extractor", cmd)
 
     def test_embed_referer(self):
         cmd = build_probe_cmd(site(referer="https://blog.example/post"), None)
-        self.assertTrue(adjacent(cmd, "--referer", "https://blog.example/post"))
+        self.assertTrue(adjacent(cmd, "--referer", "https://blog.example/"))
 
     def test_cookies(self):
         cmd = build_probe_cmd(site(), Path("/w/c.txt"))
@@ -224,7 +226,7 @@ class ValidationTest(unittest.TestCase):
             "user-agent": "CustomUA/1.0",
         })
         for cmd in (build_probe_cmd(req, None), build_download_cmd(req, None, Path("/tmp/x"), False)):
-            self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/live/1"))
+            self.assertTrue(adjacent(cmd, "--referer", "https://bitfan.net/"))
             self.assertTrue(adjacent(cmd, "--add-headers", "Origin:https://bitfan.net"))
             self.assertTrue(adjacent(cmd, "--add-headers", "User-Agent:CustomUA/1.0"))
 
@@ -293,6 +295,72 @@ class ValidationTest(unittest.TestCase):
         self.assertTrue(adjacent(cmd_none, "-S", "res,fps,vcodec:h264,acodec:aac"))
         cmd_pos = build_download_cmd(site(height=720), None, Path("/tmp/x"), False)
         self.assertTrue(adjacent(cmd_pos, "-S", "res:720,fps,vcodec:h264,acodec:aac"))
+
+    def test_sanitize_referer_enforces_strict_origin_when_cross_origin(self):
+        # Same-origin keeps path/query, normalizes default ports, strips userinfo and fragment.
+        self.assertEqual(
+            sanitize_referer("https://user:pass@vimeo.com:443/76979871?share=copy#top", "https://vimeo.com/76979871"),
+            "https://vimeo.com/76979871?share=copy",
+        )
+        self.assertEqual(
+            sanitize_referer("http://example.com:80/watch?a=1#frag", "http://example.com/stream.m3u8"),
+            "http://example.com/watch?a=1",
+        )
+        # Cross-origin reduces to origin + trailing slash (preserving non-default port).
+        self.assertEqual(
+            sanitize_referer("https://user:pass@blog.example.com/post?token=secret#hash", "https://player.vimeo.com/video/1"),
+            "https://blog.example.com/",
+        )
+        self.assertEqual(
+            sanitize_referer("https://blog.example.com:8443/post?a=1", "https://blog.example.com/video.mp4"),
+            "https://blog.example.com:8443/",
+        )
+        # HTTP -> HTTPS upgrade is cross-origin, not a downgrade.
+        self.assertEqual(
+            sanitize_referer("http://example.com/page?a=1#frag", "https://example.com/video.mp4"),
+            "http://example.com/",
+        )
+        # HTTPS -> HTTP downgrade is dropped.
+        self.assertIsNone(sanitize_referer("https://example.com/page", "http://example.com/video.mp4"))
+        self.assertIsNone(sanitize_referer("https://example.com/page", "http://cdn.example.net/video.mp4"))
+        # Non-HTTP, localhost/.localhost, and non-public IP literals are dropped.
+        for bad in (
+            "file:///etc/passwd",
+            "chrome://settings",
+            "ftp://example.com/file",
+            "http://localhost/page",
+            "https://sub.localhost:3000/page",
+            "http://localhost./page",
+            "http://127.0.0.1:8080/page",
+            "http://10.0.0.1/page",
+            "http://192.168.1.10/page",
+            "http://[::1]/page",
+            "http://[::ffff:127.0.0.1]/page",
+            "http://2130706433/page",
+            "not-a-url",
+            "",
+        ):
+            with self.subTest(referer=bad):
+                self.assertIsNone(sanitize_referer(bad, "https://vimeo.com/76979871"))
+
+    def test_validate_headers_and_commands_sanitize_or_drop_referer(self):
+        extra, ref = validate_headers(
+            {"Origin": "https://blog.example.com"},
+            "https://user:pass@blog.example.com/post?secret=1#frag",
+            target_url="https://vimeo.com/76979871",
+        )
+        self.assertEqual(extra, {"Origin": "https://blog.example.com"})
+        self.assertEqual(ref, "https://blog.example.com/")
+
+        # Local or HTTPS->HTTP downgraded Referer is omitted from yt-dlp args.
+        for bad_req in (
+            site(referer="http://127.0.0.1:8080/private"),
+            site(url="http://cdn.example.net/stream.m3u8", referer="https://example.com/private"),
+            site(headers={"Referer": "http://localhost/admin"}),
+        ):
+            with self.subTest(req=bad_req):
+                for cmd in (build_probe_cmd(bad_req, None), build_download_cmd(bad_req, None, Path("/tmp/x"), False)):
+                    self.assertNotIn("--referer", cmd)
 
 
 class FfmpegGuardPluginTest(unittest.TestCase):

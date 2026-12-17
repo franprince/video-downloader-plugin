@@ -7,11 +7,32 @@ export { isLocalOrPrivateUrl, parseHttpUrl };
 
 const REPLAY_HEADERS = { referer: "Referer", origin: "Origin", "user-agent": "User-Agent" };
 
-export function pickReplayHeaders(requestHeaders) {
+export function sanitizeReferer(refererUrl, targetUrl) {
+  const ref = parseHttpUrl(refererUrl);
+  if (!ref || isLocalOrPrivateUrl(ref)) return null;
+  ref.username = "";
+  ref.password = "";
+  ref.hash = "";
+  if (targetUrl == null) return ref.href;
+  const target = parseHttpUrl(targetUrl);
+  if (!target) return null;
+  if (ref.protocol === "https:" && target.protocol === "http:") return null;
+  if (ref.origin === target.origin) return ref.href;
+  return `${ref.origin}/`;
+}
+
+export function pickReplayHeaders(requestHeaders, targetUrl) {
   const picked = {};
   for (const { name, value } of requestHeaders || []) {
     const canonical = REPLAY_HEADERS[name.toLowerCase()];
-    if (canonical && value !== undefined) picked[canonical] = value;
+    if (!canonical || value === undefined) continue;
+    if (canonical === "Referer") {
+      const safe = sanitizeReferer(value, targetUrl);
+      if (safe) picked.Referer = safe;
+      else delete picked.Referer;
+    } else {
+      picked[canonical] = value;
+    }
   }
   return picked;
 }

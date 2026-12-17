@@ -8,6 +8,7 @@ import {
   isSameSite,
   parseHttpUrl,
   pickReplayHeaders,
+  sanitizeReferer,
   wireCookies,
 } from "../lib/request.js";
 
@@ -322,4 +323,92 @@ test("parseHttpUrl and isLocalOrPrivateUrl reuse URL instances without extra par
   } finally {
     globalThis.URL = OriginalURL;
   }
+});
+
+test("sanitizeReferer enforces strict-origin-when-cross-origin and strips credentials/fragments", () => {
+  // Same-origin: strips username, password, hash, normalizes default ports, keeps path and query.
+  assert.equal(
+    sanitizeReferer("https://user:pass@example.com:443/watch?v=1#secret", "https://example.com/stream.m3u8"),
+    "https://example.com/watch?v=1",
+  );
+  assert.equal(
+    sanitizeReferer("http://example.com:80/watch?a=1#frag", "http://example.com/video.mp4"),
+    "http://example.com/watch?a=1",
+  );
+
+  // Cross-origin: reduces to origin + trailing slash (preserving non-default port).
+  assert.equal(
+    sanitizeReferer("https://user:pass@blog.example.com/post?token=xyz#top", "https://player.vimeo.com/video/123"),
+    "https://blog.example.com/",
+  );
+  assert.equal(
+    sanitizeReferer("https://blog.example.com:8443/post?a=1", "https://blog.example.com/video.mp4"),
+    "https://blog.example.com:8443/",
+  );
+  // HTTP -> HTTPS upgrade is cross-origin, not a downgrade.
+  assert.equal(
+    sanitizeReferer("http://example.com/page?a=1#hash", "https://example.com/video.mp4"),
+    "http://example.com/",
+  );
+
+  // HTTPS -> HTTP downgrade: rejected.
+  assert.equal(sanitizeReferer("https://example.com/page", "http://example.com/video.mp4"), null);
+  assert.equal(sanitizeReferer("https://example.com/page", "http://cdn.example.net/video.mp4"), null);
+
+  // Non-HTTP, local, and private origins: rejected.
+  for (const bad of [
+    "chrome://settings",
+    "file:///etc/passwd",
+    "about:blank",
+    "http://localhost/page",
+    "https://app.localhost:3000/page",
+    "http://127.0.0.1:8080/page",
+    "http://192.168.1.10/page",
+    "http://[::1]/page",
+    "not-a-url",
+    "",
+    null,
+  ]) {
+    assert.equal(sanitizeReferer(bad, "https://example.com/video.mp4"), null, `expected ${bad} to be rejected`);
+  }
+
+  // Omitted targetUrl still strips credentials/hash and blocks local/non-HTTP.
+  assert.equal(
+    sanitizeReferer("https://user:pass@example.com/live/1?k=v#frag"),
+    "https://example.com/live/1?k=v",
+  );
+  assert.equal(sanitizeReferer("http://127.0.0.1/live/1"), null);
+});
+
+test("pickReplayHeaders sanitizes Referer against targetUrl and drops unsafe Referer values", () => {
+  assert.deepEqual(
+    pickReplayHeaders(
+      [
+        { name: "referer", value: "https://user:pass@blog.example.com/private/path?token=1#frag" },
+        { name: "Origin", value: "https://blog.example.com" },
+        { name: "User-Agent", value: "UA" },
+      ],
+      "https://cdn.example.net/master.m3u8",
+    ),
+    { Referer: "https://blog.example.com/", Origin: "https://blog.example.com", "User-Agent": "UA" },
+  );
+
+  assert.deepEqual(
+    pickReplayHeaders(
+      [
+        { name: "Referer", value: "https://blog.example.com/private" },
+        { name: "User-Agent", value: "UA" },
+      ],
+      "http://cdn.example.net/master.m3u8",
+    ),
+    { "User-Agent": "UA" },
+  );
+
+  assert.deepEqual(
+    pickReplayHeaders(
+      [{ name: "Referer", value: "http://127.0.0.1:8080/admin" }],
+      "https://cdn.example.net/master.m3u8",
+    ),
+    {},
+  );
 });

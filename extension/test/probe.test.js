@@ -928,3 +928,66 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
   assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
 });
+
+test("reprobeAll queries each unique tab once and skips missing, discarded, and unloaded tabs before setProbing", async () => {
+  const tabs = new TabStore();
+  const getTabCalls = [];
+  const probeCalls = [];
+  const changedTabs = [];
+
+  const tabStates = new Map([
+    [1, { id: 1, url: OTHER_PAGE, title: "Loaded", discarded: false, status: "complete" }],
+    [2, { id: 2, url: OTHER_PAGE, title: "Discarded", discarded: true, status: "complete" }],
+    [3, { id: 3, url: OTHER_PAGE, title: "Unloaded", discarded: false, status: "unloaded" }],
+    // Tab 4 missing -> getTab returns null
+    // Tab 5 throws -> getTab rejects
+  ]);
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async (tabId) => {
+      getTabCalls.push(tabId);
+      if (tabId === 5) throw new Error("No tab with id: 5");
+      return tabStates.get(tabId) ?? null;
+    },
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      async request(method, payload) {
+        assert.equal(method, "probe");
+        probeCalls.push(payload.url);
+        return { info: okInfo({ title: payload.title }) };
+      },
+    },
+    checkSite: async () => {},
+  });
+
+  // Tab 1 (loaded) has 2 failed streams -> getTab(1) called only once.
+  for (const url of [STREAM_1, STREAM_2]) {
+    tabs.addStream(1, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "Loaded" });
+    tabs.setProbe(1, url, { ok: false, error: "Helper disconnected", drm: false });
+  }
+  // Tabs 2, 3, 4, 5 each have a failed stream -> must be skipped without setProbing or probe.
+  for (const tabId of [2, 3, 4, 5]) {
+    const url = `https://cdn.example.com/tab-${tabId}.m3u8`;
+    tabs.addStream(tabId, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: `T${tabId}` });
+    tabs.setProbe(tabId, url, { ok: false, error: "Helper disconnected", drm: false });
+  }
+
+  tabs.onChange((tabId) => changedTabs.push(tabId));
+
+  await controller.reprobeAll();
+
+  assert.deepEqual(getTabCalls.sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+  assert.deepEqual(probeCalls, [STREAM_1, STREAM_2]);
+  // Skipped tabs never transitioned to probing or emitted onChange.
+  assert.equal(changedTabs.includes(2), false);
+  assert.equal(changedTabs.includes(3), false);
+  assert.equal(changedTabs.includes(4), false);
+  assert.equal(changedTabs.includes(5), false);
+  for (const tabId of [2, 3, 4, 5]) {
+    assert.equal(tabs.get(tabId, `https://cdn.example.com/tab-${tabId}.m3u8`).status, "failed");
+  }
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+});

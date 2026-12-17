@@ -148,16 +148,16 @@ class RunProbeTest(unittest.TestCase):
 
     def test_reports_the_url_that_worked(self):
         reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1", referer="https://blog/x"))
-        self.assertEqual((reply["info"]["url"], reply["info"]["referer"]), ("https://vimeo.com/1", "https://blog/x"))
+        self.assertEqual((reply["info"]["url"], reply["info"]["referer"]), ("https://vimeo.com/1", "https://blog/"))
 
     def test_vimeo_page_falls_back_to_player_url(self):
         reply = self.run_probe("probe-vimeo", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
         self.assertTrue(reply["ok"])
         self.assertEqual(reply["info"]["url"], "https://player.vimeo.com/video/76979871")
-        self.assertEqual(reply["info"]["referer"], "https://vimeo.com/76979871")
+        self.assertEqual(reply["info"]["referer"], "https://vimeo.com/")
         calls = self.calls()
         self.assertEqual([c[-1] for c in calls], ["https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"])
-        self.assertIn("https://vimeo.com/76979871", calls[1])  # sent as --referer
+        self.assertIn("https://vimeo.com/", calls[1])  # sanitized origin sent as --referer
 
     def test_vimeo_fallback_failure_reports_first_error(self):
         reply = self.run_probe("probe-drm", req(extractor="Vimeo", url="https://vimeo.com/76979871"))
@@ -286,7 +286,7 @@ class RunProbeTest(unittest.TestCase):
             )
         self.assertEqual(
             fetch.call_args.args[1],
-            {"Origin": "https://bitfan.net", "User-Agent": "UA", "Referer": "https://www.bitfan.net/live/1"},
+            {"Origin": "https://bitfan.net", "User-Agent": "UA", "Referer": "https://www.bitfan.net/"},
         )
 
         with mock.patch("bvd.probe.fetch_text") as fetch:
@@ -592,6 +592,70 @@ class RunProbeTest(unittest.TestCase):
         reply = self.run_probe("probe-unreadable", req())
         self.assertEqual(reply, {"ok": False, "error": "yt-dlp returned unreadable output", "drm": False})
 
+    def test_run_probe_sanitizes_referer_in_summary_and_ytdlp_cmd(self):
+        # Same-origin strips credentials and fragment while keeping path/query.
+        reply = self.run_probe(
+            "probe-ok",
+            req(
+                extractor="Vimeo",
+                url="https://vimeo.com/1",
+                referer="https://user:pass@vimeo.com:443/watch?k=v#frag",
+            ),
+        )
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["referer"], "https://vimeo.com/watch?k=v")
+        self.assertIn("https://vimeo.com/watch?k=v", self.calls()[-1])
+
+        # Local or HTTPS->HTTP downgrade drops Referer from command and summary.
+        reply_local = self.run_probe(
+            "probe-ok",
+            req(extractor="Vimeo", url="https://vimeo.com/1", referer="http://127.0.0.1:8080/secret"),
+        )
+        self.assertTrue(reply_local["ok"])
+        self.assertIsNone(reply_local["info"]["referer"])
+        self.assertNotIn("--referer", self.calls()[-1])
+
+        reply_downgrade = self.run_probe(
+            "probe-ok",
+            req(extractor="Vimeo", url="http://example.com/video", referer="https://example.com/private"),
+        )
+        self.assertTrue(reply_downgrade["ok"])
+        self.assertIsNone(reply_downgrade["info"]["referer"])
+        self.assertNotIn("--referer", self.calls()[-1])
+
+    def test_hls_details_drops_downgraded_referer_and_preserves_same_origin_sanitized(self):
+        from bvd.probe import _add_hls_details
+
+        # HTTPS referer targeting HTTP child playlist -> Referer omitted.
+        info_http = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                                  "url": "http://cdn.bitfan.net/720.m3u8"}]}
+        summary_http = {"childUrls": ["http://cdn.bitfan.net/720.m3u8"], "live": False, "duration": None, "drm": False}
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary_http,
+                info_http,
+                {"url": "https://www.bitfan.net/live/1", "kind": "stream", "referer": "https://www.bitfan.net/live/1"},
+                None,
+            )
+        self.assertNotIn("Referer", fetch.call_args.args[1])
+
+        # Same-origin child playlist -> strips userinfo and fragment, keeps path/query.
+        info_same = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
+                                  "url": "https://www.bitfan.net/hls/720.m3u8"}]}
+        summary_same = {"childUrls": ["https://www.bitfan.net/hls/720.m3u8"], "live": False, "duration": None, "drm": False}
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(
+                summary_same,
+                info_same,
+                {
+                    "url": "https://www.bitfan.net/live/1",
+                    "kind": "stream",
+                    "referer": "https://user:pass@www.bitfan.net/live/1?t=9#frag",
+                },
+                None,
+            )
+        self.assertEqual(fetch.call_args.args[1]["Referer"], "https://www.bitfan.net/live/1?t=9")
+
 
 class ParseProbeStdoutTest(unittest.TestCase):
     def test_parses_video_and_filters_non_dict_formats(self):
@@ -734,7 +798,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
                 "childUrls": [url],
                 "useCookies": False,
                 "url": url,
-                "referer": "https://page.example/watch",
+                "referer": None,
             },
         })
 
@@ -758,7 +822,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             extractor=None,
             url=url,
             title=None,
-            referer="https://page.example/watch",
+            referer="http://page.example/watch?secret=1#frag",
             cookies=[],
         )
 
@@ -785,7 +849,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
                 ],
                 "useCookies": False,
                 "url": url,
-                "referer": "https://page.example/watch",
+                "referer": "http://page.example/",
             },
         })
 

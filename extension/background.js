@@ -90,7 +90,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
     if (!media || !tabs.canAddStream(d.tabId, media.url)) return;
-    probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
+    probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent, d.url), { urlValidated: true });
   },
   STREAM_REQUEST_FILTER,
   ["responseHeaders", "extraHeaders"],
