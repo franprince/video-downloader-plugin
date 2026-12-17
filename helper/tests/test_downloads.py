@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import json
 import os
@@ -710,10 +711,8 @@ class DownloadManagerTest(unittest.TestCase):
         finally:
             manager.cancel_all()
             if child_pid is not None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def test_cancel_all_kills_sigterm_ignoring_children_in_parallel(self):
         pid_dir = Path(self._tmp.name) / "children"
@@ -785,10 +784,8 @@ class DownloadManagerTest(unittest.TestCase):
         finally:
             manager.cancel_all()
             for cpid in child_pids:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(cpid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def test_cancel_bounds_pipe_drain_when_detached_child_holds_pipes(self):
         detached_pidfile = Path(self._tmp.name) / "dl-detached.pid"
@@ -830,10 +827,8 @@ class DownloadManagerTest(unittest.TestCase):
         finally:
             manager.cancel_all()
             if detached_pid is not None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(detached_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
 
 
@@ -961,11 +956,15 @@ class PlaceFileTest(unittest.TestCase):
                 src = self.src_dir / f"fail-{failure_stage}.mp4"
                 src.write_bytes(b"keep-source")
                 if failure_stage == "copy":
-                    with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EXDEV, "EXDEV")), \
-                         mock.patch("bvd.downloads.shutil.copyfile",
-                                    side_effect=OSError(errno.ENOSPC, "No space left on device")):
-                        with self.assertRaises(OSError) as ctx:
-                            place_file(src, self.dl, "FailCopy")
+                    with (
+                        mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EXDEV, "EXDEV")),
+                        mock.patch(
+                            "bvd.downloads.shutil.copyfile",
+                            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+                        ),
+                        self.assertRaises(OSError) as ctx,
+                    ):
+                        place_file(src, self.dl, "FailCopy")
                     self.assertEqual(ctx.exception.errno, errno.ENOSPC)
                 else:
                     def fail_staged_link(link_src, link_dst):
@@ -973,9 +972,11 @@ class PlaceFileTest(unittest.TestCase):
                             raise OSError(errno.EXDEV, "EXDEV")
                         raise OSError(errno.EACCES, "Permission denied")
 
-                    with mock.patch("bvd.downloads.os.link", side_effect=fail_staged_link):
-                        with self.assertRaises(OSError) as ctx:
-                            place_file(src, self.dl, "FailLink")
+                    with (
+                        mock.patch("bvd.downloads.os.link", side_effect=fail_staged_link),
+                        self.assertRaises(OSError) as ctx,
+                    ):
+                        place_file(src, self.dl, "FailLink")
                     self.assertEqual(ctx.exception.errno, errno.EACCES)
 
                 self.assertTrue(src.exists())

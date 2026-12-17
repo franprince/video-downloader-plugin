@@ -621,12 +621,12 @@ class ProbeHlsTest(unittest.TestCase):
 
     def test_master_playlist_resolves_after_redirect_and_fetches_highest_variant(self):
         master_body = (
-            "#EXTM3U\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
-            "720.m3u8\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=3000,RESOLUTION=1920x1080\n"
-            "1080.m3u8\n"
-        ).encode()
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"720.m3u8\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=3000,RESOLUTION=1920x1080\n"
+            b"1080.m3u8\n"
+        )
         routes = {}
         port, hits = start_route_server(self, routes)
         routes["/redir.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/v2/master.m3u8"}, b"")
@@ -649,7 +649,7 @@ class ProbeHlsTest(unittest.TestCase):
         self.assertEqual(hits, ["/redir.m3u8", "/v2/master.m3u8", "/v2/1080.m3u8"])
 
     def test_fallback_on_non_m3u8_http_403_and_nested_master(self):
-        nested_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\ninner.m3u8\n".encode()
+        nested_master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\ninner.m3u8\n"
         routes = {
             "/html.m3u8": (200, {}, b"<html>not a playlist</html>"),
             "/forbidden.m3u8": (403, {}, b"forbidden"),
@@ -670,10 +670,10 @@ class ProbeHlsTest(unittest.TestCase):
 
     def test_ssrf_value_error_on_variant_propagates_without_fallback(self):
         evil_master = (
-            "#EXTM3U\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
-            "http://127.0.0.1:8080/internal.m3u8\n"
-        ).encode()
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"http://127.0.0.1:8080/internal.m3u8\n"
+        )
         routes = {"/evil.m3u8": (200, {}, evil_master)}
         port, _hits = start_route_server(self, routes)
         with patch_loopback_connect(port), self.assertRaises(ValueError) as cm:
@@ -689,10 +689,10 @@ class ProbeHlsTest(unittest.TestCase):
         # yt-dlp only needs the master to list the stream, so a variant host that doesn't resolve
         # hands the probe to it (None) instead of failing it, as before in-process probing.
         master = (
-            "#EXTM3U\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
-            "http://unresolvable.invalid/v.m3u8\n"
-        ).encode()
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"http://unresolvable.invalid/v.m3u8\n"
+        )
         routes = {"/m.m3u8": (200, {}, master)}
         port, hits = start_route_server(self, routes)
         with patch_loopback_connect(port), \

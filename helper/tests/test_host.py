@@ -226,9 +226,8 @@ class HostTest(unittest.TestCase):
                 frame = read_message(proc.stdout)
                 self.assertIsNotNone(frame)
                 replies[frame["id"]] = frame
-                if not frame.get("ok") and frame.get("error") == "probe queue full":
-                    if time.monotonic() - t_start < 0.5:
-                        rejected_fast += 1
+                if not frame.get("ok") and frame.get("error") == "probe queue full" and time.monotonic() - t_start < 0.5:
+                    rejected_fast += 1
             proc.stdin.close()
             proc.wait(timeout=5)
             # 8 accepted (4 workers + 4 queued); remaining 5 (4 from burst + legit while full) rejected immediately.

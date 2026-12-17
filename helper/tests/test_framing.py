@@ -108,7 +108,7 @@ class FramingTest(unittest.TestCase):
 
     def test_encode_message_compact_utf8_and_limit(self):
         body = encode_message({"id": 1, "t": "会員限定"})
-        self.assertEqual(body, '{"id":1,"t":"会員限定"}'.encode("utf-8"))
+        self.assertEqual(body, '{"id":1,"t":"会員限定"}'.encode())
 
         prefix = b'{"x":"'
         suffix = b'"}'

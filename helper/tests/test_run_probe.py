@@ -1,3 +1,4 @@
+import contextlib
 import http.server
 import json
 import os
@@ -208,10 +209,8 @@ class RunProbeTest(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
             finally:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, 9)
-                except ProcessLookupError:
-                    pass
 
     def test_probe_timeout_kills_sigterm_ignoring_child_and_unlinks_cookie(self):
         child_pidfile = Path(self._tmp.name) / "child-timeout.pid"
@@ -252,10 +251,8 @@ class RunProbeTest(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
             finally:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, 9)
-                except ProcessLookupError:
-                    pass
 
     def test_probe_cancel_bounds_pipe_drain_when_detached_child_holds_pipes(self):
         detached_pidfile = Path(self._tmp.name) / "detached.pid"
@@ -304,10 +301,8 @@ class RunProbeTest(unittest.TestCase):
                 )
                 self.assertEqual(list(self.work.glob("cookies-*")), [])
             finally:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(detached_pid, 9)
-                except ProcessLookupError:
-                    pass
 
     def test_reports_the_url_that_worked(self):
         reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1", referer="https://blog/x"))
@@ -986,12 +981,12 @@ class HlsFastPathProbeTest(unittest.TestCase):
 
     def test_master_hls_probe_resolves_after_redirect_zero_subprocesses_and_no_proxy(self):
         master = (
-            "#EXTM3U\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
-            "720.m3u8\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=2500,RESOLUTION=1920x1080\n"
-            "1080.m3u8\n"
-        ).encode()
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"720.m3u8\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=2500,RESOLUTION=1920x1080\n"
+            b"1080.m3u8\n"
+        )
         routes = {}
         port, hits = start_route_server(self, routes)
         routes["/entry.m3u8"] = (302, {"Location": f"http://93.184.216.35:{port}/cdn/master.m3u8"}, b"")
@@ -1064,10 +1059,10 @@ class HlsFastPathProbeTest(unittest.TestCase):
 
     def test_ssrf_value_error_in_master_variant_does_not_fall_back_to_ytdlp(self):
         evil_master = (
-            "#EXTM3U\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
-            "http://127.0.0.1:8080/secret.m3u8\n"
-        ).encode()
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"http://127.0.0.1:8080/secret.m3u8\n"
+        )
         port, _hits = start_route_server(self, {"/evil.m3u8": (200, {}, evil_master)})
         stream_req = req(
             kind="stream",
@@ -1118,10 +1113,10 @@ class HlsFastPathProbeTest(unittest.TestCase):
 
     def test_cancel_during_variant_fetch_aborts_without_spawning_ytdlp(self):
         master_body = (
-            "#EXTM3U\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
-            "720.m3u8\n"
-        ).encode()
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"720.m3u8\n"
+        )
         master_resp = (
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Length: " + str(len(master_body)).encode() + b"\r\n\r\n"
