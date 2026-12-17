@@ -32,6 +32,7 @@ from tests._http_harness import (
     patch_loopback_connect,
     start_http_server,
     start_route_server,
+    start_stalled_tcp_server,
     start_tracking_server,
 )
 
@@ -322,37 +323,12 @@ class FetchTextTest(unittest.TestCase):
 
         for mode in ("headers", "body"):
             with self.subTest(mode=mode):
-                accepted = threading.Event()
-                release = threading.Event()
-                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                srv.bind(("127.0.0.1", 0))
-                srv.listen(1)
-                port = srv.getsockname()[1]
-
-                def serve():
-                    try:
-                        conn, _ = srv.accept()
-                    except OSError:
-                        return
-                    with conn:
-                        conn.settimeout(2.0)
-                        try:
-                            conn.recv(4096)
-                        except OSError:
-                            pass
-                        if mode == "body":
-                            try:
-                                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n#EXTM3U\n")
-                            except OSError:
-                                pass
-                        accepted.set()
-                        release.wait(timeout=5.0)
-
-                srv_thread = threading.Thread(target=serve, daemon=True)
-                srv_thread.start()
-                self.addCleanup(release.set)
-                self.addCleanup(srv.close)
+                partial = (
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n#EXTM3U\n"
+                    if mode == "body"
+                    else None
+                )
+                port, accepted, release = start_stalled_tcp_server(self, partial_response=partial)
 
                 cancel = threading.Event()
                 outcome = {}
