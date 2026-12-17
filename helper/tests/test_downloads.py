@@ -510,6 +510,182 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "done")
         self.assertTrue(Path(events[-1]["path"]).exists())
 
+    def test_cancel_kills_sigterm_ignoring_child_unblocks_pipes_and_cleans_temp(self):
+        child_pidfile = Path(self._tmp.name) / "dl-child.pid"
+        child_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(child_pidfile)!r}).write_text(str(os.getpid())); "
+            "time.sleep(30)"
+        )
+        script = (
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+            f"while not pathlib.Path({str(child_pidfile)!r}).exists(): time.sleep(0.01)\n"
+            "print('BVD-PARTS \"1\" []', flush=True)\n"
+            "print('BVD-PROGRESS \"1\" ' + json.dumps({'status': 'downloading', 'downloaded_bytes': 10, 'total_bytes': 100}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        manager = DownloadManager(self.events.put, self.dl, self.work, [sys.executable, "-c", script])
+        child_pid = None
+        try:
+            with mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.2):
+                manager.start({
+                    "downloadId": "d-orphan", "url": "https://vimeo.com/1", "kind": "site",
+                    "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                    "cookies": [], "useCookies": False, "title": "Orphan", "height": None,
+                })
+                wait_for(self.events, "progress")
+                child_pid = int(child_pidfile.read_text())
+                started = time.monotonic()
+                manager.cancel("d-orphan")
+                wait_for(self.events, "cancelled", timeout=5)
+                elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 2.0)
+            wait_dead = time.monotonic() + 1.0
+            while time.monotonic() < wait_dead:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            deadline = time.monotonic() + 2.0
+            while ((self.work / "d-orphan").exists() or "d-orphan" in manager._active) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((self.work / "d-orphan").exists())
+            self.assertNotIn("d-orphan", manager._active)
+        finally:
+            manager.cancel_all()
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_cancel_all_kills_sigterm_ignoring_children_in_parallel(self):
+        pid_dir = Path(self._tmp.name) / "children"
+        pid_dir.mkdir()
+        script = (
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            f"pidfile = pathlib.Path({str(pid_dir)!r}) / f'{{os.getpid()}}.pid'\n"
+            "child_code = (\n"
+            "    'import os, pathlib, signal, time; '\n"
+            "    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+            "    f'pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); '\n"
+            "    'time.sleep(30)'\n"
+            ")\n"
+            "subprocess.Popen([sys.executable, '-c', child_code])\n"
+            "while not pidfile.exists(): time.sleep(0.01)\n"
+            "print('BVD-PARTS \"1\" []', flush=True)\n"
+            "print('BVD-PROGRESS \"1\" ' + json.dumps({'status': 'downloading', 'downloaded_bytes': 10, 'total_bytes': 100}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        manager = DownloadManager(self.events.put, self.dl, self.work, [sys.executable, "-c", script])
+        child_pids: list[int] = []
+        try:
+            with mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.3):
+                for did in ("d1", "d2"):
+                    manager.start({
+                        "downloadId": did, "url": "https://vimeo.com/1", "kind": "site",
+                        "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                        "cookies": [], "useCookies": False, "title": f"Orphan-{did}", "height": None,
+                    })
+                seen_progress = set()
+                deadline = time.monotonic() + 10
+                while len(seen_progress) < 2 and time.monotonic() < deadline:
+                    e = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                    if e["event"] == "progress":
+                        seen_progress.add(e["downloadId"])
+                self.assertEqual(seen_progress, {"d1", "d2"})
+                child_pids = [int(p.read_text()) for p in pid_dir.glob("*.pid")]
+                self.assertEqual(len(child_pids), 2)
+
+                started = time.monotonic()
+                manager.cancel_all()
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+
+            for cpid in child_pids:
+                wait_dead = time.monotonic() + 1.0
+                while time.monotonic() < wait_dead:
+                    try:
+                        os.kill(cpid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(cpid, 0)
+
+            cancelled = set()
+            deadline = time.monotonic() + 5
+            while len(cancelled) < 2 and time.monotonic() < deadline:
+                e = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
+                if e["event"] == "cancelled":
+                    cancelled.add(e["downloadId"])
+            self.assertEqual(cancelled, {"d1", "d2"})
+            deadline = time.monotonic() + 2.0
+            while ((self.work / "d1").exists() or (self.work / "d2").exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((self.work / "d1").exists())
+            self.assertFalse((self.work / "d2").exists())
+        finally:
+            manager.cancel_all()
+            for cpid in child_pids:
+                try:
+                    os.kill(cpid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_cancel_bounds_pipe_drain_when_detached_child_holds_pipes(self):
+        detached_pidfile = Path(self._tmp.name) / "dl-detached.pid"
+        script = (
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "child = subprocess.Popen([\n"
+            "    sys.executable, '-c', 'import time; time.sleep(30)',\n"
+            "], start_new_session=True)\n"
+            f"pathlib.Path({str(detached_pidfile)!r}).write_text(str(child.pid))\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            "print('BVD-PARTS \"1\" []', flush=True)\n"
+            "print('BVD-PROGRESS \"1\" ' + json.dumps({'status': 'downloading', 'downloaded_bytes': 10, 'total_bytes': 100}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        manager = DownloadManager(self.events.put, self.dl, self.work, [sys.executable, "-c", script])
+        detached_pid = None
+        try:
+            with (
+                mock.patch("bvd.downloads._KILL_GRACE_SECONDS", 0.1),
+                mock.patch("bvd.downloads._PIPE_DRAIN_TIMEOUT_SECONDS", 0.2),
+            ):
+                manager.start({
+                    "downloadId": "d-detached", "url": "https://vimeo.com/1", "kind": "site",
+                    "streamKind": None, "extractor": "Vimeo", "referer": None, "headers": {},
+                    "cookies": [], "useCookies": False, "title": "Detached", "height": None,
+                })
+                wait_for(self.events, "progress")
+                detached_pid = int(detached_pidfile.read_text())
+                started = time.monotonic()
+                manager.cancel("d-detached")
+                wait_for(self.events, "cancelled", timeout=5)
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 2.0)
+            deadline = time.monotonic() + 2.0
+            while ((self.work / "d-detached").exists() or "d-detached" in manager._active) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((self.work / "d-detached").exists())
+            self.assertNotIn("d-detached", manager._active)
+        finally:
+            manager.cancel_all()
+            if detached_pid is not None:
+                try:
+                    os.kill(detached_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
 
 
 class PlaceFileTest(unittest.TestCase):
@@ -674,3 +850,15 @@ class SweepTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PipeLinesTest(unittest.TestCase):
+    def test_bare_carriage_returns_end_lines_even_split_across_reads(self):
+        from bvd.downloads import _iter_pipe_lines
+
+        r, w = os.pipe()
+        with os.fdopen(r, "rb", buffering=0) as stream:
+            os.write(w, b"a\rb\nc\r")
+            os.write(w, b"\nd")
+            os.close(w)
+            self.assertEqual(list(_iter_pipe_lines(stream)), ["a\n", "b\n", "c\n", "d"])

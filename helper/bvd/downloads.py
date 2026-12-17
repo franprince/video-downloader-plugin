@@ -1,10 +1,13 @@
 """Run yt-dlp downloads, report progress, and support cancelling."""
 
+import codecs
 import contextlib
 import errno
+import io
 import logging
 import os
 import re
+import selectors
 import shutil
 import signal
 import stat
@@ -13,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from .commands import build_download_cmd, validate_download_request
@@ -21,13 +24,22 @@ from .cookiefile import write_cookie_file
 from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
 from .probe import is_drm_error, short_error
-from .procgroup import escalate_kill, signal_process_group
+from .procgroup import (
+    _GROUP_POLL_INTERVAL,
+    escalate_kill,
+    is_process_group_alive,
+    signal_process_group,
+    track_process_group,
+    release_process_group,
+)
 from .progress import ProgressTracker
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+_PIPE_DRAIN_TIMEOUT_SECONDS = 1.0
+_PIPE_POLL_INTERVAL = 0.05
 _MAX_CANCEL_TOMBSTONES = 256
 _DOWNLOAD_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 DRM_MESSAGE = "DRM-protected — can't be downloaded"
@@ -119,9 +131,15 @@ class DownloadManager:
             if remaining > 0:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=remaining)
-        for process in processes:
-            if process.poll() is None:
-                signal_process_group(process, signal.SIGKILL)
+        alive = [p for p in processes if p.poll() is None or is_process_group_alive(p)]
+        while alive:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_GROUP_POLL_INTERVAL, remaining))
+            alive = [p for p in alive if p.poll() is None or is_process_group_alive(p)]
+        for process in alive:
+            signal_process_group(process, signal.SIGKILL)
         for process in processes:
             process.wait()
 
@@ -200,17 +218,37 @@ class DownloadManager:
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                     encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
                     env={**proxy_env(active_proxy_url), "PYTHONUNBUFFERED": "1"})
+                track_process_group(download.process)
             stderr_lines: deque[str] = deque(maxlen=50)
+            stderr_stop = threading.Event()
             stderr_thread = threading.Thread(
                 target=_drain_stream,
-                args=(download.process.stderr, stderr_lines),
+                args=(download.process.stderr, stderr_lines, stderr_stop),
                 name=f"stderr-{download.req['downloadId']}",
                 daemon=True,
             )
             stderr_thread.start()
+            cancel_deadline: float | None = None
+            group_dead_deadline: float | None = None
+
+            def get_stdout_deadline() -> float | None:
+                nonlocal cancel_deadline, group_dead_deadline
+                if not download.cancelled:
+                    return None
+                now = time.monotonic()
+                if cancel_deadline is None:
+                    cancel_deadline = now + _KILL_GRACE_SECONDS + _PIPE_DRAIN_TIMEOUT_SECONDS
+                if (
+                    group_dead_deadline is None
+                    and download.process.poll() is not None
+                    and not is_process_group_alive(download.process)
+                ):
+                    group_dead_deadline = min(cancel_deadline, now + _PIPE_DRAIN_TIMEOUT_SECONDS)
+                return group_dead_deadline if group_dead_deadline is not None else cancel_deadline
+
             try:
                 with download.process.stdout as stdout:
-                    for line in stdout:
+                    for line in _iter_pipe_lines(stdout, get_deadline=get_stdout_deadline):
                         event = tracker.feed(line)
                         if event is None:
                             other_lines.append(line)
@@ -220,8 +258,23 @@ class DownloadManager:
                         elif not download.cancelled:
                             self._send(download, event)
             finally:
-                stderr_thread.join()
+                if download.cancelled:
+                    stderr_stop.set()
+                    stderr_thread.join(timeout=_PIPE_DRAIN_TIMEOUT_SECONDS)
+                else:
+                    stderr_thread.join()
+            if download.cancelled:
+                try:
+                    download.process.wait(timeout=_PIPE_DRAIN_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    signal_process_group(download.process, signal.SIGKILL)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        download.process.wait(timeout=_PIPE_DRAIN_TIMEOUT_SECONDS)
+                if download.process.poll() is not None:
+                    release_process_group(download.process)
+                return False, ""
             code = download.process.wait()
+            release_process_group(download.process)
             if code == 0 and done_path:
                 return True, done_path
             if code == 0:
@@ -259,9 +312,51 @@ def _is_safe_work_child(path: Path, work_dir: Path) -> bool:
     return resolved.parent == work_root and resolved.is_relative_to(work_root)
 
 
-def _drain_stream(stream, sink: deque[str]) -> None:
+def _iter_pipe_lines(
+    stream,
+    *,
+    get_deadline: Callable[[], float | None] | None = None,
+    stop_event: threading.Event | None = None,
+) -> Iterator[str]:
+    """Yield UTF-8 lines from a pipe stream without blocking past a cancel deadline or stop event."""
+    fd = stream.fileno()
+    # yt-dlp may end a progress line with a bare "\r"; translate it (and "\r\n", even split
+    # across reads) to "\n".
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
+    buf = ""
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            timeout = _PIPE_POLL_INTERVAL
+            if get_deadline is not None:
+                deadline = get_deadline()
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    timeout = min(timeout, remaining)
+            if not sel.select(timeout):
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                buf += decoder.decode(b"", final=True)
+                if buf:
+                    yield buf
+                break
+            buf += decoder.decode(chunk)
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                yield line + "\n"
+
+
+def _drain_stream(stream, sink: deque[str], stop_event: threading.Event | None = None) -> None:
     with stream:
-        for line in stream:
+        for line in _iter_pipe_lines(stream, stop_event=stop_event):
             sink.append(line)
 
 
