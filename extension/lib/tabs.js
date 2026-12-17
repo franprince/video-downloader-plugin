@@ -212,6 +212,18 @@ export class TabStore {
     }
   }
 
+  failProbing(error) {
+    this.batch(() => {
+      for (const [tabId, tab] of this._tabs) {
+        for (const [key, item] of tab.items) {
+          if (item.status === "probing" && !item.deferred) {
+            this.setProbe(tabId, key, { ok: false, error, drm: false });
+          }
+        }
+      }
+    });
+  }
+
   setItemMeta(tabId, key, { thumbnail }) {
     const item = this.get(tabId, key);
     if (!item) return;
@@ -272,7 +284,8 @@ export class TabStore {
       const hiddenFailedSites = [...tab.items.values()].filter(
         (item) => item.source === "site" && !isActiveSite(item) && !visible.includes(item),
       );
-      return [...visible, ...hiddenFailedSites].map((item) => [tabId, item]);
+      // Sites first: once a site is probing again it hides the streams, which then wait for it.
+      return [...hiddenFailedSites, ...visible].map((item) => [tabId, item]);
     });
   }
 

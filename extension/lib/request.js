@@ -7,6 +7,22 @@ export { isLocalOrPrivateUrl, parseHttpUrl };
 
 const REPLAY_HEADERS = { referer: "Referer", origin: "Origin", "user-agent": "User-Agent" };
 
+export function sanitizeReferer(refererUrl, targetUrl) {
+  const ref = parseHttpUrl(refererUrl);
+  if (!ref || isLocalOrPrivateUrl(ref)) return null;
+  ref.username = "";
+  ref.password = "";
+  ref.hash = "";
+  if (targetUrl == null) return ref.href;
+  const target = parseHttpUrl(targetUrl);
+  if (!target) return null;
+  if (ref.protocol === "https:" && target.protocol === "http:") return null;
+  if (ref.origin === target.origin) return ref.href;
+  return `${ref.origin}/`;
+}
+
+// Headers the browser itself sent with a media request are replayed exactly as sent: that host
+// already received them, and a page's looser Referrer-Policy may be what its CDN expects.
 export function pickReplayHeaders(requestHeaders) {
   const picked = {};
   for (const { name, value } of requestHeaders || []) {

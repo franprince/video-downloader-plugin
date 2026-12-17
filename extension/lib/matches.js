@@ -1,7 +1,12 @@
 // Bounded priority scheduler and exact-URL in-flight deduplication for helper "match" IPCs.
 
 import { createActiveTabTracker } from "./active-tabs.js";
+import { sanitizeReferer } from "./request.js";
 import { isLocalOrPrivateUrl } from "./url.js";
+
+export function isUnloadedTab(tab) {
+  return !tab || tab.discarded === true || tab.status === "unloaded";
+}
 
 const MAX_CONCURRENT_MATCHES = 1;
 export const MAX_MATCH_CACHE = 500;
@@ -278,12 +283,12 @@ export function createSiteMatcher({
     }
     if (!extractor || scheduler.generation(tabId) !== gen) return;
     const tab = await getTab(tabId).catch(() => null);
-    if (!tab || scheduler.generation(tabId) !== gen) return;
+    if (isUnloadedTab(tab) || scheduler.generation(tabId) !== gen) return;
     // An embedded player (e.g. player.vimeo.com in an iframe) needs the embedding page as Referer.
     const item = tabs.addSite(tabId, {
       url,
       pageUrl: frameId === 0 ? url : tab.url,
-      referer: frameId === 0 ? null : tab.url,
+      referer: frameId === 0 ? null : sanitizeReferer(tab.url, url),
       extractor,
       title: tab.title,
     });
@@ -299,8 +304,8 @@ export function createSiteMatcher({
       if (tab.id < 0) continue;
       if (tab.active) {
         openActiveTabs.push(tab);
-        if (tab.url) activeTabsToCheck.push(tab);
-      } else if (tab.url) {
+        if (tab.url && !isUnloadedTab(tab)) activeTabsToCheck.push(tab);
+      } else if (tab.url && !isUnloadedTab(tab)) {
         backgroundTabs.push(tab);
       }
     }
