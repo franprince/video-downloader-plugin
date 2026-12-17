@@ -37,6 +37,9 @@ class _Download:
         self.temp = temp
         self.process: subprocess.Popen | None = None
         self.cancelled = False
+        # Only a cancel the user asked for, not cancel_all() at helper shutdown: a file that
+        # finishes just as the browser closes is still placed and kept.
+        self.user_cancelled = False
         self.kill_started = False
 
 
@@ -77,6 +80,7 @@ class DownloadManager:
             download = self._active.get(download_id)
             if download:
                 download.cancelled = True
+                download.user_cancelled = True
                 if download.process is not None and not download.kill_started:
                     download.kill_started = True
                     process = download.process
@@ -146,13 +150,13 @@ class DownloadManager:
                     self._send(download, {"event": "error", "message": str(e)})
                 else:
                     with self._lock:
-                        cancelled_before_place = download.cancelled
+                        cancelled_before_place = download.user_cancelled
                     if cancelled_before_place:
                         self._send(download, {"event": "cancelled"})
                     else:
                         final = place_file(done_file, self._downloads_dir, sanitize_title(download.req.get("title")))
                         with self._lock:
-                            cancelled_after_place = download.cancelled
+                            cancelled_after_place = download.user_cancelled
                         if cancelled_after_place:
                             try:
                                 final.unlink(missing_ok=True)

@@ -5,7 +5,7 @@ import { DownloadStore } from "../lib/downloads.js";
 import { TabStore } from "../lib/tabs.js";
 import { deferred, tick } from "./helpers/async.js";
 
-function makeHarness({ collectCookiesImpl, helperRequestImpl } = {}) {
+function makeHarness({ collectCookiesImpl, helperRequestImpl, isIncognitoTab } = {}) {
   const tabs = new TabStore();
   let clock = 1000;
   const storage = { get: async () => ({}), set: async () => {} };
@@ -33,6 +33,7 @@ function makeHarness({ collectCookiesImpl, helperRequestImpl } = {}) {
     downloads,
     helper,
     collectCookies,
+    isIncognitoTab,
     randomUUID: () => `dl-${++uuidSeq}`,
   });
 
@@ -64,8 +65,11 @@ test("startDownload deduplicates rapid calls for the same active itemKey", async
   const url = "https://vimeo.com/100";
   addReadyItem(1, url);
 
-  const first = controller.startDownload(1, url, null);
-  const second = controller.startDownload(1, url, 720);
+  // Two clicks in the same moment: both wait for the tab lookup, only one creates a row.
+  const [first, second] = await Promise.all([
+    controller.startDownload(1, url, null),
+    controller.startDownload(1, url, 720),
+  ]);
   await tick();
 
   assert.ok(first);
@@ -77,13 +81,13 @@ test("startDownload deduplicates rapid calls for the same active itemKey", async
 
   // Also blocked while merging and cancelling.
   downloads.apply({ event: "merging", downloadId: "dl-1" });
-  assert.equal(controller.startDownload(1, url, null), null);
+  assert.equal(await controller.startDownload(1, url, null), null);
   downloads.markCancelling("dl-1");
-  assert.equal(controller.startDownload(1, url, null), null);
+  assert.equal(await controller.startDownload(1, url, null), null);
 
   // Allowed again once cancelled.
   downloads.apply({ event: "cancelled", downloadId: "dl-1" });
-  const third = controller.startDownload(1, url, 720);
+  const third = await controller.startDownload(1, url, 720);
   await tick();
   assert.ok(third);
   assert.equal(third.downloadId, "dl-2");
@@ -98,7 +102,7 @@ test("cancel during collectCookies aborts launch locally without helper RPC and 
   const url = "https://vimeo.com/private";
   addReadyItem(2, url, { useCookies: true });
 
-  const started = controller.startDownload(2, url, null);
+  const started = await controller.startDownload(2, url, null);
   assert.equal(started.downloadId, "dl-1");
   assert.equal(cookieCalls.length, 1);
   assert.equal(helperCalls.length, 0);
@@ -120,7 +124,7 @@ test("cancel during collectCookies aborts launch locally without helper RPC and 
   const failingGate = deferred();
   const h2 = makeHarness({ collectCookiesImpl: () => failingGate.promise });
   h2.addReadyItem(2, url, { useCookies: true });
-  h2.controller.startDownload(2, url, null);
+  await h2.controller.startDownload(2, url, null);
   assert.equal(await h2.controller.cancel("dl-1"), true);
   assert.equal(h2.downloads.get("dl-1"), undefined);
 
@@ -143,7 +147,7 @@ test("cancel after dispatch sends helper cancel RPC and reverts cancelling on re
   const url = "https://vimeo.com/200";
   addReadyItem(1, url, { useCookies: false });
 
-  controller.startDownload(1, url, null);
+  await controller.startDownload(1, url, null);
   await tick();
   assert.equal(helperCalls.length, 1);
   assert.equal(helperCalls[0].type, "download");
@@ -170,7 +174,7 @@ test("cancel skips helper RPC for unknown or finished downloads", async () => {
   const url = "https://vimeo.com/300";
   addReadyItem(1, url);
 
-  controller.startDownload(1, url, null);
+  await controller.startDownload(1, url, null);
   await tick();
   downloads.apply({ event: "done", downloadId: "dl-1", path: "/tmp/clip.mp4" });
 
@@ -184,7 +188,7 @@ test("retry deduplicates rapid double-clicks and blocks retry when itemKey is al
   const url = "https://vimeo.com/400";
   addReadyItem(1, url);
 
-  controller.startDownload(1, url, 720);
+  await controller.startDownload(1, url, 720);
   await tick();
   downloads.apply({ event: "error", downloadId: "dl-1", message: "HTTP 500" });
 
@@ -219,7 +223,7 @@ test("clear aborts in-flight cookie preparation so helper download is not sent a
   const url = "https://vimeo.com/500";
   addReadyItem(1, url, { useCookies: true });
 
-  controller.startDownload(1, url, null);
+  await controller.startDownload(1, url, null);
   controller.clear();
   downloads.failActive("The helper stopped, so this download stopped.");
 
@@ -228,4 +232,21 @@ test("clear aborts in-flight cookie preparation so helper download is not sent a
 
   assert.equal(helperCalls.length, 0);
   assert.equal(downloads.get("dl-1").state, "error");
+});
+
+test("startDownload records private-window downloads as incognito and retry keeps the flag", async () => {
+  const { downloads, controller, addReadyItem } = makeHarness({ isIncognitoTab: async (tabId) => tabId === 9 });
+  const url = "https://vimeo.com/600";
+  addReadyItem(9, url);
+  addReadyItem(1, url);
+
+  const priv = await controller.startDownload(9, url, null);
+  assert.equal(priv.incognito, true);
+  downloads.apply({ event: "error", downloadId: priv.downloadId, message: "HTTP 500" });
+  const retried = controller.retry(priv.downloadId);
+  assert.equal(retried.incognito, true);
+  downloads.apply({ event: "cancelled", downloadId: retried.downloadId });
+
+  const normal = await controller.startDownload(1, url, null);
+  assert.equal(normal.incognito, false);
 });

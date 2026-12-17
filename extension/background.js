@@ -17,6 +17,7 @@ import {
   handleCancelRequest,
   handleFetchThumbnailRequest,
   handleRevealRequest,
+  postToPopup,
 } from "./lib/popup-state.js";
 import { createProbeController } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
@@ -235,6 +236,15 @@ const downloadController = createDownloadController({
   downloads,
   helper,
   collectCookies,
+  // Private-window downloads are kept out of storage (see DownloadStore).
+  isIncognitoTab: async (tabId) => {
+    if (tabId == null) return false;
+    try {
+      return Boolean((await chrome.tabs.get(tabId))?.incognito);
+    } catch {
+      return false;
+    }
+  },
 });
 
 downloads.onChange((change) => {
@@ -262,16 +272,22 @@ function handlePopup(port, msg) {
   switch (msg.type) {
     case "subscribe":
       popups.set(port, msg.tabId);
-      port.postMessage(stateFor(msg.tabId));
+      postToPopup(popups, port, stateFor(msg.tabId));
       break;
     case "download":
-      downloadController.startDownload(msg.tabId, msg.key, msg.height);
+      // A dropped request (already downloading, no longer probed) still gets a state reply, so the
+      // popup's double-click guard is released.
+      downloadController.startDownload(msg.tabId, msg.key, msg.height).then((download) => {
+        if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
+      });
       break;
     case "cancel":
       handleCancelRequest({ downloadController, popups, port, msg });
       break;
     case "retry":
-      downloadController.retry(msg.downloadId);
+      if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
+        postToPopup(popups, port, stateFor(popups.get(port)));
+      }
       break;
     case "reprobe": {
       const item = tabs.get(msg.tabId, msg.key);
@@ -307,6 +323,14 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // ---------------------------------------------------------------- start
 
-downloads.load().catch((e) => console.error("loading downloads failed", e));
-activeTabs.syncActiveTabs().catch(() => {});
-startHelper();
+async function start() {
+  try {
+    await downloads.load();
+  } catch (e) {
+    console.error("loading downloads failed", e);
+  }
+  activeTabs.syncActiveTabs().catch(() => {});
+  startHelper();
+}
+
+start();

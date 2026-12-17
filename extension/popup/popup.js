@@ -28,8 +28,15 @@ list.setAttribute("tabindex", "-1");
 empty.setAttribute("tabindex", "-1");
 banner.setAttribute("tabindex", "-1");
 
-let port;
+const PORT_RECONNECT_BASE_MS = 100;
+const PORT_RECONNECT_MAX_MS = 2000;
+const PORT_RECONNECT_MAX_ATTEMPTS = 10;
+
+let port = null;
 let tabId;
+let portReconnectTimer = null;
+let portReconnectAttempts = 0;
+let popupClosing = false;
 let prevState = null;
 let currentFix = "";
 let copyResetTimer = null;
@@ -41,6 +48,10 @@ const revealErrors = new Map(); // downloadId -> transient reveal failure messag
 const cancelErrors = new Map(); // downloadId -> transient cancel failure message
 const pendingDownloads = new Set(); // item keys with a pending download click until next state update
 const pendingRetries = new Set(); // downloadIds with a pending retry click until next state update
+// The new row's Cancel takes the Download button's place (and focus), so the second click of a
+// double-click, or a repeated Enter, would cancel the download just started. Ignore it briefly.
+const CANCEL_GUARD_MS = 700;
+const recentDownloadClicks = new Map(); // item key -> Date.now() of its Download click
 const failedThumbnails = new Set(); // thumbnail URLs that failed to load during this popup session
 const resolvedThumbnails = new Map(); // normalized http(s) thumbnail URL -> validated data:image/... URI
 const pendingThumbnails = new Set(); // normalized http(s) thumbnail URLs currently requested from helper
@@ -49,8 +60,61 @@ const THUMBNAIL_ROOT_MARGIN = "160px 0px";
 let thumbnailObserver = null;
 let currentHelperReady = false;
 
+function clearPortReconnectTimer() {
+  if (portReconnectTimer !== null) {
+    clearTimeout(portReconnectTimer);
+    portReconnectTimer = null;
+  }
+}
+
+function disconnectCurrentPort() {
+  const stale = port;
+  port = null;
+  pendingThumbnails.clear();
+  if (stale && typeof stale.disconnect === "function") {
+    try {
+      stale.disconnect();
+    } catch {
+      // Port may already be closed.
+    }
+  }
+}
+
+function schedulePortReconnect() {
+  if (popupClosing || tabId === undefined) return;
+  if (portReconnectTimer !== null) return;
+  if (portReconnectAttempts >= PORT_RECONNECT_MAX_ATTEMPTS) return;
+  const delay = Math.min(PORT_RECONNECT_BASE_MS * (2 ** portReconnectAttempts), PORT_RECONNECT_MAX_MS);
+  portReconnectAttempts += 1;
+  portReconnectTimer = setTimeout(() => {
+    portReconnectTimer = null;
+    if (popupClosing || port) return;
+    connectPort();
+  }, delay);
+}
+
+function postToCurrentPort(msg) {
+  if (!port) return false;
+  try {
+    port.postMessage(msg);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function send(msg) {
-  port.postMessage(msg);
+  if (postToCurrentPort(msg)) return true;
+  // The port is gone (service worker restarted). A click gets a fresh reconnect budget, and the
+  // message goes out on the new port right after its subscribe, instead of being dropped.
+  disconnectCurrentPort();
+  portReconnectAttempts = 0;
+  if (connectPort() && postToCurrentPort(msg)) return true;
+  if (port) {
+    disconnectCurrentPort();
+    schedulePortReconnect();
+  }
+  return false;
 }
 
 // --------------------------------------------------------------- DOM helpers
@@ -116,8 +180,8 @@ function requestThumbnail(safeThumb, helperReady) {
   const cached = cachedThumbnailImg(safeThumb);
   if (cached) return cached;
   if (!pendingThumbnails.has(safeThumb) && port) {
-    pendingThumbnails.add(safeThumb);
-    send({ type: "fetch_thumbnail", url: safeThumb });
+    // Mark it pending only once sent: a reconnect inside send() clears the pending set.
+    if (send({ type: "fetch_thumbnail", url: safeThumb })) pendingThumbnails.add(safeThumb);
   }
   return null;
 }
@@ -407,9 +471,10 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
   const download = (height) => {
     if (pendingDownloads.has(item.key)) return;
     pendingDownloads.add(item.key);
+    recentDownloadClicks.set(item.key, Date.now());
     const restoreFocus = menuController.isOpen(item.key);
     menuController.close({ restoreFocus });
-    send({ type: "download", tabId, key: item.key, height });
+    if (!send({ type: "download", tabId, key: item.key, height })) pendingDownloads.delete(item.key);
   };
   const labelTarget = typeof title === "string" ? title.trim() : "";
   const qualitiesLabel = labelTarget ? `Other qualities for ${labelTarget}` : "Other qualities";
@@ -476,6 +541,9 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
     "danger",
     helperReady
       ? () => {
+          const clickedAt = recentDownloadClicks.get(d.itemKey);
+          if (clickedAt !== undefined && Date.now() - clickedAt < CANCEL_GUARD_MS) return;
+          recentDownloadClicks.delete(d.itemKey);
           if (cancelErrors.delete(d.downloadId) && prevState) render(prevState);
           send({ type: "cancel", downloadId: d.downloadId });
         }
@@ -559,7 +627,7 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         onRetry: () => {
           if (pendingRetries.has(d.downloadId)) return;
           pendingRetries.add(d.downloadId);
-          send({ type: "retry", downloadId: d.downloadId });
+          if (!send({ type: "retry", downloadId: d.downloadId })) pendingRetries.delete(d.downloadId);
         },
         helperReady,
         helperDisabledTitle,
@@ -1142,7 +1210,12 @@ function handleTransientDownloadError({ downloadId, message }, errorMap, fallbac
   }
 }
 
-document.getElementById("reconnect").addEventListener("click", () => send({ type: "reconnect" }));
+function handleReconnectClick() {
+  portReconnectAttempts = 0;
+  send({ type: "reconnect" });
+}
+
+document.getElementById("reconnect").addEventListener("click", handleReconnectClick);
 if (copyCommandBtn) {
   copyCommandBtn.addEventListener("click", async () => {
     if (!currentFix) return;
@@ -1164,6 +1237,65 @@ if (copyCommandBtn) {
   });
 }
 
+function handlePortMessage(msg) {
+  if (msg.type === "state") {
+    portReconnectAttempts = 0;
+    pendingDownloads.clear();
+    pendingRetries.clear();
+    render(msg);
+  } else if (msg.type === "progress") {
+    applyProgress(msg);
+  } else if (msg.type === "reveal_error") {
+    handleTransientDownloadError(msg, revealErrors, "Could not open folder");
+  } else if (msg.type === "cancel_error") {
+    handleTransientDownloadError(msg, cancelErrors, "Could not cancel download");
+  } else if (msg.type === "thumbnail") {
+    handleThumbnailResponse(msg);
+  }
+}
+
+function connectPort() {
+  if (popupClosing || tabId === undefined) return false;
+  clearPortReconnectTimer();
+  if (port) return true;
+  pendingThumbnails.clear();
+  let currentPort;
+  try {
+    currentPort = chrome.runtime.connect({ name: "popup" });
+  } catch {
+    port = null;
+    schedulePortReconnect();
+    return false;
+  }
+  port = currentPort;
+  currentPort.onMessage.addListener((msg) => {
+    if (currentPort !== port) return;
+    handlePortMessage(msg);
+  });
+  currentPort.onDisconnect?.addListener(() => {
+    if (currentPort !== port) return;
+    port = null;
+    pendingThumbnails.clear();
+    schedulePortReconnect();
+  });
+  if (!postToCurrentPort({ type: "subscribe", tabId })) {
+    disconnectCurrentPort();
+    schedulePortReconnect();
+    return false;
+  }
+  return true;
+}
+
+function handlePopupClose() {
+  popupClosing = true;
+  clearPortReconnectTimer();
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", handlePopupClose);
+  window.addEventListener("unload", handlePopupClose);
+}
+
 async function init() {
   // ?tab=<id> lets the popup be opened as a normal page for debugging.
   const override = Number(new URLSearchParams(location.search).get("tab"));
@@ -1173,23 +1305,7 @@ async function init() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     tabId = tab?.id ?? -1;
   }
-  port = chrome.runtime.connect({ name: "popup" });
-  port.onMessage.addListener((msg) => {
-    if (msg.type === "state") {
-      pendingDownloads.clear();
-      pendingRetries.clear();
-      render(msg);
-    } else if (msg.type === "progress") {
-      applyProgress(msg);
-    } else if (msg.type === "reveal_error") {
-      handleTransientDownloadError(msg, revealErrors, "Could not open folder");
-    } else if (msg.type === "cancel_error") {
-      handleTransientDownloadError(msg, cancelErrors, "Could not cancel download");
-    } else if (msg.type === "thumbnail") {
-      handleThumbnailResponse(msg);
-    }
-  });
-  send({ type: "subscribe", tabId });
+  connectPort();
 }
 
 init();

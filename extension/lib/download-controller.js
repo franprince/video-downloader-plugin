@@ -8,6 +8,7 @@ export function createDownloadController({
   downloads,
   helper,
   collectCookies,
+  isIncognitoTab = async () => false,
   randomUUID = () => crypto.randomUUID(),
 }) {
   const launches = new Map(); // downloadId -> { phase: "preparing" | "dispatched", cancelled: boolean }
@@ -36,7 +37,10 @@ export function createDownloadController({
     }
   }
 
-  function startDownload(tabId, key, height) {
+  async function startDownload(tabId, key, height) {
+    if (!tabs.get(tabId, key)?.info) return null;
+    const incognito = await isIncognitoTab(tabId);
+    // From here to create() there is no await, so two quick clicks can't both pass the check.
     const item = tabs.get(tabId, key);
     if (!item?.info) return null;
     if (downloads.hasActiveItem(item.key)) return null;
@@ -51,7 +55,7 @@ export function createDownloadController({
       useCookies: !!item.info.useCookies,
     };
     const displayHeight = resolveDownloadHeight(item, height);
-    const download = downloads.create({ item, tabId, height: displayHeight, request });
+    const download = downloads.create({ item, tabId, height: displayHeight, incognito, request });
     launch(request, tabId);
     return download;
   }
@@ -85,7 +89,13 @@ export function createDownloadController({
       thumbnail: old.thumbnail,
       info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
     };
-    const download = downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
+    const download = downloads.replace(downloadId, {
+      item,
+      tabId: old.tabId,
+      height: old.height,
+      incognito: Boolean(old.incognito),
+      request,
+    });
     launch(request, old.tabId);
     return download;
   }

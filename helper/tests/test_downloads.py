@@ -490,6 +490,23 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertFalse(placed_paths[0].exists())
         self.assertEqual(list(self.dl.iterdir()), [])
 
+    def test_shutdown_during_place_file_keeps_the_finished_file(self):
+        from bvd import downloads as downloads_mod
+
+        real_place = downloads_mod.place_file
+
+        def place_then_shutdown(src, directory, stem):
+            target = real_place(src, directory, stem)
+            self.manager.cancel_all()  # the browser closed while the file was being moved
+            return target
+
+        with mock.patch("bvd.downloads.place_file", side_effect=place_then_shutdown):
+            self.start("dl-ok", download_id="d-shutdown")
+            events = wait_for(self.events, "done")
+
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertTrue(Path(events[-1]["path"]).exists())
+
 
 
 class SweepTest(unittest.TestCase):
