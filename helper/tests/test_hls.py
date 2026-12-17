@@ -1,8 +1,12 @@
 import errno
+import http.cookiejar
 import http.server
 import socket
+import sys
+import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 from pathlib import Path
@@ -10,6 +14,7 @@ from unittest import mock
 
 from bvd.hls import (
     FetchCancelled,
+    close_hls_pool,
     fetch_text,
     fetch_text_with_url,
     hls_summary,
@@ -59,8 +64,10 @@ class FetchTextTest(unittest.TestCase):
     def setUp(self):
         clear_dns_cache()
         clear_failed_addr_cache()
+        close_hls_pool()
         self.addCleanup(clear_dns_cache)
         self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(close_hls_pool)
 
     def test_rejects_non_http_schemes(self):
         for url in ("file:///etc/passwd", "ftp://example.com/x.m3u8", "data:text/plain,#EXTM3U"):
@@ -709,8 +716,10 @@ class ProbeHlsTest(unittest.TestCase):
     def setUp(self):
         clear_dns_cache()
         clear_failed_addr_cache()
+        close_hls_pool()
         self.addCleanup(clear_dns_cache)
         self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(close_hls_pool)
 
     def test_fetch_text_with_url_returns_final_post_redirect_url(self):
         routes: dict[str, tuple[int, dict[str, str], bytes]] = {
@@ -1022,6 +1031,466 @@ class ProbeHlsTest(unittest.TestCase):
         self.assertTrue(
             any("in-process HLS variant host unresolvable for https://93.184.216.35/720.m3u8" in m for m in logs.output)
         )
+
+
+class HlsKeepAlivePoolTest(unittest.TestCase):
+    def setUp(self):
+        clear_dns_cache()
+        clear_failed_addr_cache()
+        close_hls_pool()
+        self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(close_hls_pool)
+
+    def test_keep_alive_reuses_connection_for_probe_hls_and_consecutive_fetch_text(self):
+        accepted = []
+        seen_conn_headers = []
+        master_body = (
+            b"#EXTM3U\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
+            b"720.m3u8\n"
+            b"#EXT-X-STREAM-INF:BANDWIDTH=3000,RESOLUTION=1920x1080\n"
+            b"1080.m3u8\n"
+        )
+        variant_body = (MEDIA + "#EXT-X-ENDLIST\n").encode()
+
+        class CountingServer(http.server.HTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                seen_conn_headers.append(self.headers.get("Connection"))
+                body = master_body if self.path == "/master.m3u8" else variant_body
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, KeepAliveHandler, server_cls=CountingServer)
+        self.addCleanup(close_hls_pool)
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "cdn.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_loopback_connect(port):
+            # Cold probe_hls fetches master + variant over a single TCP connection.
+            res = probe_hls(
+                f"http://cdn.example:{port}/master.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["heights"], [1080, 720])
+            self.assertEqual(len(accepted), 1)
+
+            # Consecutive fetch_text calls reuse the same pooled connection.
+            for i in range(4):
+                text = fetch_text(
+                    f"http://cdn.example:{port}/v{i}.m3u8",
+                    {},
+                    None,
+                    pinned_addrs=("93.184.216.34",),
+                )
+                self.assertEqual(text, MEDIA + "#EXT-X-ENDLIST\n")
+
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(len(seen_conn_headers), 6)
+        for hdr in seen_conn_headers:
+            self.assertIsNotNone(hdr)
+            self.assertEqual(hdr.lower(), "keep-alive")
+            self.assertNotIn("close", hdr.lower())
+
+    def test_max_bytes_truncation_closes_socket_without_pooling(self):
+        accepted = []
+        mode = {"chunked": False}
+
+        class CountingServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class LargeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if self.path == "/big.m3u8":
+                    payload = b"#EXTM3U\n" + (b"A" * 256)
+                    self.send_response(200)
+                    self.send_header("Connection", "keep-alive")
+                    if mode["chunked"]:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        try:
+                            self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n")
+                        except OSError:
+                            pass
+                    else:
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        try:
+                            self.wfile.write(payload)
+                        except OSError:
+                            pass
+                    return
+                body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, LargeHandler, server_cls=CountingServer)
+        self.addCleanup(close_hls_pool)
+
+        with patch_loopback_connect(port), mock.patch("bvd.hls._MAX_BYTES", 64):
+            for chunked in (False, True):
+                with self.subTest(chunked=chunked):
+                    close_hls_pool()
+                    accepted.clear()
+                    mode["chunked"] = chunked
+
+                    truncated = fetch_text(
+                        f"http://cdn.example:{port}/big.m3u8",
+                        {},
+                        None,
+                        pinned_addrs=("93.184.216.34",),
+                    )
+                    self.assertEqual(len(truncated), 64)
+                    self.assertEqual(len(accepted), 1)
+
+                    # Dirty truncated socket must NOT be pooled; next fetch opens a new connection.
+                    clean = fetch_text(
+                        f"http://cdn.example:{port}/small.m3u8",
+                        {},
+                        None,
+                        pinned_addrs=("93.184.216.34",),
+                    )
+                    self.assertEqual(clean, "#EXTM3U\n#EXT-X-ENDLIST\n")
+                    self.assertEqual(len(accepted), 2)
+
+    def test_cookies_do_not_leak_between_pooled_requests(self):
+        accepted = []
+        seen_cookies = []
+
+        class CountingServer(http.server.HTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class CookieHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                seen_cookies.append((self.path, self.headers.get("Cookie")))
+                body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Set-Cookie", "server_token=from_resp; Path=/")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, CookieHandler, server_cls=CountingServer)
+        self.addCleanup(close_hls_pool)
+
+        fake_yt_dlp = types.ModuleType("yt_dlp")
+        fake_cookies = types.ModuleType("yt_dlp.cookies")
+        fake_cookies.YoutubeDLCookieJar = http.cookiejar.MozillaCookieJar
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cookie_file = Path(tmpdir) / "cookies.txt"
+            cookie_file.write_text(
+                "# Netscape HTTP Cookie File\n"
+                "cdn.example\tFALSE\t/\tFALSE\t2147483647\tsid\tsecret123\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(sys.modules, {"yt_dlp": fake_yt_dlp, "yt_dlp.cookies": fake_cookies}), \
+                 patch_loopback_connect(port):
+                # 1. Authenticated request with cookie_path sends Cookie and pools the socket.
+                fetch_text(
+                    f"http://cdn.example:{port}/auth.m3u8",
+                    {},
+                    cookie_file,
+                    pinned_addrs=("93.184.216.34",),
+                )
+                # 2. Cookieless request reuses the SAME socket and must NOT send any Cookie.
+                fetch_text(
+                    f"http://cdn.example:{port}/anon.m3u8",
+                    {},
+                    None,
+                    pinned_addrs=("93.184.216.34",),
+                )
+
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(
+            seen_cookies,
+            [
+                ("/auth.m3u8", "sid=secret123"),
+                ("/anon.m3u8", None),
+            ],
+        )
+
+    def test_stale_pooled_socket_retries_cleanly_once(self):
+        accepted = []
+        server_sockets = []
+        drop_next = {"armed": False}
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                server_sockets.append(sock)
+                return sock, addr
+
+        class FlakyHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if drop_next["armed"]:
+                    drop_next["armed"] = False
+                    self.close_connection = True
+                    return
+                body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, FlakyHandler, server_cls=TrackingServer)
+        self.addCleanup(close_hls_pool)
+
+        with patch_loopback_connect(port):
+            # 1. Populate pool.
+            self.assertEqual(
+                fetch_text(f"http://cdn.example:{port}/1.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
+                "#EXTM3U\n#EXT-X-ENDLIST\n",
+            )
+            self.assertEqual(len(accepted), 1)
+
+            # 2. Server closes socket while idle; acquire discards it and opens fresh connection.
+            try:
+                server_sockets[0].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            server_sockets[0].close()
+
+            self.assertEqual(
+                fetch_text(f"http://cdn.example:{port}/2.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
+                "#EXTM3U\n#EXT-X-ENDLIST\n",
+            )
+            self.assertEqual(len(accepted), 2)
+
+            # 3. Server drops reused socket mid-request without replying; single clean retry succeeds.
+            drop_next["armed"] = True
+            self.assertEqual(
+                fetch_text(f"http://cdn.example:{port}/3.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
+                "#EXTM3U\n#EXT-X-ENDLIST\n",
+            )
+            self.assertEqual(len(accepted), 3)
+
+    def test_cancel_event_aborts_reused_socket_promptly_without_poisoning_pool(self):
+        accepted = []
+        stalled_hit = threading.Event()
+        release_stall = threading.Event()
+        stall_armed = {"value": False}
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class StallOnSecondHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if stall_armed["value"]:
+                    stall_armed["value"] = False
+                    stalled_hit.set()
+                    release_stall.wait(timeout=5.0)
+                    self.close_connection = True
+                    return
+                body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, StallOnSecondHandler, server_cls=TrackingServer)
+        self.addCleanup(close_hls_pool)
+        self.addCleanup(release_stall.set)
+
+        with patch_loopback_connect(port):
+            # 1. Populate pool with a keep-alive connection.
+            self.assertEqual(
+                fetch_text(f"http://cdn.example:{port}/warm.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
+                "#EXTM3U\n#EXT-X-ENDLIST\n",
+            )
+            self.assertEqual(len(accepted), 1)
+
+            # 2. Stall on the reused socket and cancel; must abort in < 200ms without retrying.
+            stall_armed["value"] = True
+            cancel = threading.Event()
+            outcome = {}
+
+            def run_cancelled():
+                try:
+                    fetch_text(
+                        f"http://cdn.example:{port}/stalled.m3u8",
+                        {},
+                        None,
+                        timeout=15.0,
+                        pinned_addrs=("93.184.216.34",),
+                        cancel_event=cancel,
+                    )
+                except BaseException as exc:
+                    outcome["exc"] = exc
+
+            worker = threading.Thread(target=run_cancelled)
+            worker.start()
+            self.assertTrue(stalled_hit.wait(timeout=2.0), "reused socket request did not reach server")
+            started = time.monotonic()
+            cancel.set()
+            worker.join(timeout=2.0)
+            elapsed = time.monotonic() - started
+            release_stall.set()
+
+            self.assertFalse(worker.is_alive())
+            self.assertIsInstance(outcome.get("exc"), FetchCancelled)
+            self.assertLess(elapsed, 0.2)
+            self.assertEqual(len(accepted), 1)
+
+            # 3. Subsequent request must open a fresh socket (aborted socket was not returned to pool).
+            self.assertEqual(
+                fetch_text(f"http://cdn.example:{port}/after.m3u8", {}, None, pinned_addrs=("93.184.216.34",)),
+                "#EXTM3U\n#EXT-X-ENDLIST\n",
+            )
+            self.assertEqual(len(accepted), 2)
+
+    def test_redirect_drains_body_strips_host_and_enforces_hop_limit(self):
+        accepted = []
+        seen_hosts = []
+
+        class CountingServer(http.server.HTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                seen_hosts.append((self.path, self.headers.get("Host")))
+                if self.path == "/start.m3u8":
+                    body = b"redirecting"
+                    self.send_response(302)
+                    self.send_header("Location", "/next file.m3u8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/next%20file.m3u8":
+                    body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/loop":
+                    self.send_response(302)
+                    self.send_header("Location", "/loop")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, RedirectHandler, server_cls=CountingServer)
+        self.addCleanup(close_hls_pool)
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "cdn.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_loopback_connect(port):
+            text, final_url = fetch_text_with_url(
+                f"http://cdn.example:{port}/start.m3u8",
+                {"Host": "override.example"},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
+            self.assertEqual(text, "#EXTM3U\n#EXT-X-ENDLIST\n")
+            self.assertEqual(final_url, f"http://cdn.example:{port}/next%20file.m3u8")
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(
+                seen_hosts,
+                [
+                    ("/start.m3u8", "override.example"),
+                    ("/next%20file.m3u8", f"cdn.example:{port}"),
+                ],
+            )
+
+            with self.assertRaises(ValueError):
+                fetch_text_with_url(
+                    f"http://cdn.example:{port}/loop",
+                    {},
+                    None,
+                    pinned_addrs=("93.184.216.34",),
+                )
 
 
 if __name__ == "__main__":

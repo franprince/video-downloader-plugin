@@ -11,10 +11,12 @@ from unittest import mock
 import bvd.http_fetch as http_fetch_mod
 from bvd.http_fetch import (
     FetchCancelled,
+    PinnedConnectionPool,
     _PinnedHTTPConnection,
     _PinnedHTTPSConnection,
     _PinnedHTTPSHandler,
     _PublicRedirectHandler,
+    _can_reuse_connection,
     _get_default_https_context,
     _pinned_addrs_for,
     build_pinned_opener,
@@ -382,6 +384,72 @@ class PinnedHTTPSHandlerSSLContextTest(unittest.TestCase):
         self.assertEqual(create_ctx.call_count, 1)
         self.assertEqual(len(created), 1)
         self.assertTrue(all(ctx is created[0] for ctx in results))
+
+
+class PinnedConnectionPoolTest(unittest.TestCase):
+    def test_enforces_per_host_total_ttl_and_allowed_addr_validation(self):
+        pool = PinnedConnectionPool(max_per_host=2, max_total=3, idle_timeout=10.0)
+
+        def make_fake_conn(addr="93.184.216.34"):
+            conn = mock.Mock()
+            conn.sock = mock.Mock()
+            conn.connected_addr = addr
+            return conn
+
+        c1, c2, c3, c4, c5 = (make_fake_conn() for _ in range(5))
+        with mock.patch("bvd.http_fetch._is_idle_socket_alive", return_value=True):
+            pool.release("https", "a.example", 443, None, c1)
+            pool.release("https", "a.example", 443, None, c2)
+            pool.release("https", "a.example", 443, None, c3)
+            c1.close.assert_called_once()
+            c2.close.assert_not_called()
+
+            # Total cap of 3: adding b.example fits; adding c.example evicts LRU host a.example (c2).
+            pool.release("https", "b.example", 443, None, c4)
+            pool.release("https", "c.example", 443, None, c5)
+            c2.close.assert_called_once()
+
+            # Disallowed IP closes and discards matching host entry.
+            self.assertIsNone(pool.acquire("https", "b.example", 443, None, ("93.184.216.35",)))
+            c4.close.assert_called_once()
+
+            # Allowed IP acquires the pooled connection.
+            acquired = pool.acquire("https", "A.EXAMPLE", 443, None, ("93.184.216.34",))
+            self.assertIs(acquired, c3)
+
+            # Expired entries are purged on acquire.
+            with mock.patch("bvd.http_fetch.time.monotonic", return_value=1e12):
+                self.assertIsNone(pool.acquire("https", "c.example", 443, None, ("93.184.216.34",)))
+            c5.close.assert_called_once()
+
+            pool.close_all()
+
+    def test_thumbnail_and_hls_share_pinned_connection_pool_type(self):
+        from bvd import hls, thumbnail
+
+        self.assertIs(thumbnail._ThumbnailConnectionPool, PinnedConnectionPool)
+        self.assertIsInstance(thumbnail._THUMBNAIL_POOL, PinnedConnectionPool)
+        self.assertIsInstance(hls._HLS_POOL, PinnedConnectionPool)
+
+    def test_can_reuse_connection_rejects_unclosed_or_close_header(self):
+        conn = mock.Mock()
+        conn.sock = mock.Mock()
+        conn.connected_addr = "93.184.216.34"
+
+        resp = mock.Mock()
+        resp.will_close = False
+        resp.isclosed.return_value = True
+        resp.chunked = False
+        resp.length = 0
+        resp.headers = {"Connection": "keep-alive"}
+        self.assertTrue(_can_reuse_connection(conn, resp))
+
+        resp.isclosed.return_value = False
+        self.assertFalse(_can_reuse_connection(conn, resp))
+
+        resp.isclosed.return_value = True
+        resp.headers = {"Connection": "close"}
+        self.assertFalse(_can_reuse_connection(conn, resp))
 
 
 if __name__ == "__main__":
