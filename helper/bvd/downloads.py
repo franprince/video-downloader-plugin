@@ -2,6 +2,7 @@
 
 import codecs
 import contextlib
+import ctypes
 import errno
 import io
 import logging
@@ -395,10 +396,94 @@ def _validate_done_path(output: str, temp_dir: Path) -> Path:
     return resolved
 
 
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_HARDLINK_UNSUPPORTED_ERRNOS = frozenset({
+    errno.EPERM,
+    errno.EOPNOTSUPP,
+    errno.ENOTSUP,
+    errno.EMLINK,
+})
+_RENAME_NOREPLACE_UNSUPPORTED_ERRNOS = frozenset({
+    errno.EINVAL,
+    errno.ENOSYS,
+    errno.EOPNOTSUPP,
+    errno.ENOTSUP,
+})
+
+
+def _load_renameat2():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.renameat2
+    except (AttributeError, OSError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_RENAMEAT2 = _load_renameat2()
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename src to dst without overwriting an existing file via Linux renameat2."""
+    if _RENAMEAT2 is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS), str(src), None, str(dst))
+    ctypes.set_errno(0)
+    if _RENAMEAT2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
+def _place_with_renameat2(src: Path, directory: Path, stem: str) -> Path | None:
+    """Atomically rename src into directory using RENAME_NOREPLACE, or return None if unsupported."""
+    while True:
+        target = unique_path(directory, stem)
+        try:
+            _rename_noreplace(src, target)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            if e.errno in _RENAME_NOREPLACE_UNSUPPORTED_ERRNOS:
+                return None
+            raise
+        return target
+
+
+def _copy_exclusive(src: Path, directory: Path, stem: str) -> Path:
+    """Claim a unique target with O_CREAT | O_EXCL and copy src bytes into it."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    while True:
+        target = unique_path(directory, stem)
+        try:
+            fd = os.open(target, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    out_f = None
+    try:
+        out_f = os.fdopen(fd, "wb")
+        with out_f, open(src, "rb") as in_f:
+            shutil.copyfileobj(in_f, out_f)
+    except BaseException:
+        if out_f is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        raise
+    # Some filesystems (FAT, some network mounts) refuse chmod; the copy is still good.
+    with contextlib.suppress(OSError):
+        shutil.copymode(src, target)
+    return target
+
+
 def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
-    """Copy src into a unique hidden staging file in directory, then atomically link it."""
+    """Copy src into a unique hidden staging file in directory, then atomically place it."""
     fd, partial_name = tempfile.mkstemp(dir=directory, prefix=".bvd-partial-", suffix=".tmp")
     partial = Path(partial_name)
+    need_copy_fallback = False
     try:
         os.close(fd)
         shutil.copyfile(src, partial)
@@ -411,9 +496,19 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
                 os.link(partial, target)
             except FileExistsError:
                 continue
+            except OSError as e:
+                if e.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
+                    raise
+                placed = _place_with_renameat2(partial, directory, stem)
+                if placed is not None:
+                    target = placed
+                else:
+                    need_copy_fallback = True
             break
     finally:
         partial.unlink(missing_ok=True)
+    if need_copy_fallback:
+        target = _copy_exclusive(src, directory, stem)
     src.unlink(missing_ok=True)
     return target
 
@@ -421,7 +516,9 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
 def place_file(src: Path, directory: Path, stem: str) -> Path:
     """Move src into directory as "<stem>.mp4" (or "<stem> (N).mp4"), never overwriting anything.
 
-    os.link fails if the target exists, so picking a free name and claiming it is atomic.
+    Prefers os.link (atomic, never overwrites). On filesystems without hard links (FAT, exFAT,
+    SMB, FUSE), falls back to Linux renameat2(RENAME_NOREPLACE), and finally to an exclusive-create
+    (O_CREAT | O_EXCL) copy when renameat2 is also unsupported.
     """
     while True:
         target = unique_path(directory, stem)
@@ -430,12 +527,27 @@ def place_file(src: Path, directory: Path, stem: str) -> Path:
         except FileExistsError:
             continue
         except OSError as e:
-            if e.errno != errno.EXDEV:
+            if e.errno == errno.EXDEV:
+                # ~/.cache and Downloads are on different filesystems: stage once in a unique file.
+                return _place_across_filesystems(src, directory, stem)
+            if e.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
                 raise
-            # ~/.cache and Downloads are on different filesystems: stage once in a unique file.
-            return _place_across_filesystems(src, directory, stem)
+            break
         src.unlink(missing_ok=True)
         return target
+
+    try:
+        placed = _place_with_renameat2(src, directory, stem)
+    except OSError as e:
+        if e.errno == errno.EXDEV:
+            return _place_across_filesystems(src, directory, stem)
+        raise
+    if placed is not None:
+        return placed
+
+    target = _copy_exclusive(src, directory, stem)
+    src.unlink(missing_ok=True)
+    return target
 
 
 def _pid_alive(pid: int) -> bool:
