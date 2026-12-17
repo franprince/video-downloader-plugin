@@ -32,6 +32,8 @@ _EXTINF = re.compile(r"^#EXTINF:\s*([0-9.]+)", re.MULTILINE)
 _MAX_BYTES = 2 * 1024 * 1024
 _READ_CHUNK_BYTES = 16 * 1024
 _MAX_REDIRECTS = 10
+# The User-Agent urllib's opener sent before HLS fetches moved to pooled http.client connections.
+_DEFAULT_USER_AGENT = f"Python-urllib/{urllib.request.__version__}"
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CANCEL_POLL_SECONDS = 0.05
 _KEY = re.compile(r"^#EXT-X-(?:SESSION-)?KEY:(.*)$", re.MULTILINE)
@@ -295,6 +297,8 @@ def fetch_text_with_url(
                     hop_headers["Cookie"] = cookie_val
 
             lower_keys = {k.lower() for k in hop_headers}
+            if "user-agent" not in lower_keys:
+                hop_headers["User-Agent"] = _DEFAULT_USER_AGENT
             if "connection" not in lower_keys:
                 hop_headers["Connection"] = "keep-alive"
             caller_requested_close = "close" in {
@@ -361,7 +365,9 @@ def fetch_text_with_url(
                         conn = None
                         if cancel_state is not None and cancel_state.is_cancelled():
                             raise FetchCancelled("HLS fetch cancelled") from e
-                        if reused:
+                        # A pooled socket the server already closed fails fast; retry it once on a
+                        # fresh connection. A timeout is not that: retrying would double the wait.
+                        if reused and not isinstance(e, TimeoutError):
                             reused = False
                             continue
                         raise
@@ -378,7 +384,12 @@ def fetch_text_with_url(
                     if cancel_state is not None:
                         cancel_state.check()
                     if hops >= _MAX_REDIRECTS:
-                        raise ValueError(f"too many redirects (limit {_MAX_REDIRECTS})")
+                        # Not a ValueError: that means a refused URL to run_probe, while a redirect
+                        # loop should fall back to yt-dlp, as urllib's HTTPError did before.
+                        raise urllib.error.HTTPError(
+                            current_url, resp.status, f"too many redirects (limit {_MAX_REDIRECTS})",
+                            resp.headers, None,
+                        )
                     quoted = urllib.parse.quote(location.strip(), encoding="iso-8859-1", safe=string.punctuation)
                     next_url = urllib.parse.urljoin(current_url, quoted)
                     next_addrs = validate_public_url(next_url)

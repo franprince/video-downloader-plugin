@@ -1563,7 +1563,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                 ],
             )
 
-            with self.assertRaises(ValueError):
+            # An HTTPError, not a ValueError, so run_probe falls back to yt-dlp.
+            with self.assertRaisesRegex(urllib.error.HTTPError, "too many redirects"):
                 fetch_text_with_url(
                     f"http://cdn.example:{port}/loop",
                     {},
@@ -1574,3 +1575,103 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HlsPooledFetchRegressionTest(unittest.TestCase):
+    """Behaviour the pooled HLS fetch must keep from the urllib opener it replaced."""
+
+    def setUp(self):
+        clear_dns_cache()
+        clear_failed_addr_cache()
+        close_hls_pool()
+        self.addCleanup(clear_dns_cache)
+        self.addCleanup(clear_failed_addr_cache)
+        self.addCleanup(close_hls_pool)
+
+    def _serve(self, handler_cls):
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+        return start_http_server(self, handler_cls, server_cls=Server)
+
+    def test_redirect_loop_falls_back_to_yt_dlp_instead_of_refusing_the_url(self):
+        class LoopHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                n = int(self.path.rsplit("/", 1)[1].split(".")[0])
+                self.send_response(302)
+                self.send_header("Location", f"/loop/{n + 1}.m3u8")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        port = self._serve(LoopHandler)
+        url = f"http://93.184.216.34:{port}/loop/0.m3u8"
+        with patch_loopback_connect(port):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                fetch_text(url, {}, None, pinned_addrs=("93.184.216.34",))
+            # run_probe reports a ValueError as a refused URL and skips the yt-dlp fallback.
+            self.assertNotIsInstance(ctx.exception, ValueError)
+            self.assertIsNone(probe_hls(url, {}, None, pinned_addrs=("93.184.216.34",)))
+
+    def test_timeout_on_a_reused_socket_is_not_retried(self):
+        requests = []
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class StallSecondHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                requests.append(self.path)
+                if self.path == "/stall.m3u8":
+                    release.wait(5)
+                    return
+                body = MEDIA.encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._serve(StallSecondHandler)
+        with patch_loopback_connect(port):
+            fetch_text(f"http://93.184.216.34:{port}/ok.m3u8", {}, None, pinned_addrs=("93.184.216.34",))
+            started = time.monotonic()
+            with self.assertRaises(OSError):
+                fetch_text(
+                    f"http://93.184.216.34:{port}/stall.m3u8", {}, None, 0.5,
+                    pinned_addrs=("93.184.216.34",),
+                )
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.95)  # one timeout, not two
+        self.assertEqual(requests, ["/ok.m3u8", "/stall.m3u8"])
+
+    def test_sends_a_default_user_agent_unless_the_caller_sets_one(self):
+        agents = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                agents.append(self.headers.get("User-Agent"))
+                body = MEDIA.encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = self._serve(Handler)
+        url = f"http://93.184.216.34:{port}/a.m3u8"
+        with patch_loopback_connect(port):
+            fetch_text(url, {}, None, pinned_addrs=("93.184.216.34",))
+            fetch_text(url, {"User-Agent": "Custom/1"}, None, pinned_addrs=("93.184.216.34",))
+        self.assertEqual(agents, [f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}", "Custom/1"])

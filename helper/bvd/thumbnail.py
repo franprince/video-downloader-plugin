@@ -143,10 +143,11 @@ def fetch_thumbnail(
                     conn.endheaders()
                     resp = conn.getresponse()
                     break
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as e:
                     _close_connection(conn)
                     conn = None
-                    if reused:
+                    # Retry a stale pooled socket once, but not a timeout: that would double the wait.
+                    if reused and not isinstance(e, TimeoutError):
                         reused = False
                         continue
                     raise
