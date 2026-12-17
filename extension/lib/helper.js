@@ -10,16 +10,30 @@ const TOOLS = [
   ["node", (v) => v === false, "Node.js", "nodejs"],
 ];
 
+const DEFAULT_RECONNECT_DELAYS = [1000, 2000, 4000];
+
 export class HelperClient {
-  constructor({ connect, lastError }) {
+  constructor({
+    connect,
+    lastError,
+    setTimeout: setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeout: clearTimer = (id) => globalThis.clearTimeout(id),
+    reconnectDelays = DEFAULT_RECONNECT_DELAYS,
+  }) {
     this._connect = connect;
     this._lastError = lastError;
+    this._setTimeout = setTimer;
+    this._clearTimeout = clearTimer;
+    this._reconnectDelays = reconnectDelays;
     this._port = null;
     this._nextId = 1;
     this._pending = new Map();
     this._eventListeners = [];
     this._statusListeners = [];
     this._status = { status: "connecting", message: null, fix: null };
+    this._hasConnected = false;
+    this._reconnectAttempt = 0;
+    this._reconnectTimer = null;
   }
 
   get status() {
@@ -35,6 +49,7 @@ export class HelperClient {
   }
 
   async start() {
+    this._cancelReconnect();
     if (this._port) {
       const old = this._port;
       this._port = null; // so its disconnect is ignored
@@ -52,6 +67,9 @@ export class HelperClient {
     });
 
     const hello = await this.request("hello", {});
+    if (port !== this._port) return hello;
+    this._hasConnected = true;
+    this._reconnectAttempt = 0;
     const missing = TOOLS.filter(([field, isMissing]) => isMissing(hello[field]));
     if (missing.length) {
       this._setStatus({
@@ -95,13 +113,38 @@ export class HelperClient {
   _onDisconnect() {
     // chrome.runtime.lastError is only readable inside this callback.
     const reason = this._lastError() || "the helper exited";
+    this._cancelReconnect();
     this._port = null;
     this._rejectAll(`Helper stopped: ${reason}`);
+    if (!this._hasConnected) {
+      this._setStatus({
+        status: "missing",
+        message: `The helper isn't installed or didn't start (${reason.replace(/\.$/, "")}).`,
+        fix: "./install.sh",
+      });
+      return;
+    }
+    if (this._reconnectAttempt < this._reconnectDelays.length) {
+      const delay = this._reconnectDelays[this._reconnectAttempt++];
+      this._setStatus({ status: "connecting", message: null, fix: null });
+      this._reconnectTimer = this._setTimeout(() => {
+        this._reconnectTimer = null;
+        this.start().catch(() => {});
+      }, delay);
+      return;
+    }
     this._setStatus({
-      status: "missing",
-      message: `The helper isn't installed or didn't start (${reason.replace(/\.$/, "")}).`,
-      fix: "./install.sh",
+      status: "stopped",
+      message: `The helper stopped unexpectedly (${reason.replace(/\.$/, "")}).`,
+      fix: null,
     });
+  }
+
+  _cancelReconnect() {
+    if (this._reconnectTimer !== null) {
+      this._clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
   }
 
   _rejectAll(message) {

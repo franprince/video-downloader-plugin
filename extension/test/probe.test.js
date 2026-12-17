@@ -928,3 +928,91 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
   assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
 });
+
+test("onHelperDisconnected clears active and queued probes, fails probing items in one batch per tab, and reprobes on reconnect", async () => {
+  const tabs = new TabStore();
+  const pending = new Map();
+  const started = [];
+  let nextId = 1;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      assert.equal(method, "probe");
+      if (onId) onId(nextId++);
+      started.push(payload.url);
+      const d = deferred();
+      pending.set(payload.url, d);
+      return d.promise;
+    },
+  };
+
+  const controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async () => {},
+    maxConcurrentPerTab: 1,
+    maxConcurrentGlobal: 2,
+  });
+
+  // Tab 1: 1 active stream probe + 1 queued stream probe + 1 ready stream.
+  const t1a = tabs.addStream(1, { kind: "hls", url: "https://cdn.example.com/t1-a.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "A" });
+  const t1b = tabs.addStream(1, { kind: "hls", url: "https://cdn.example.com/t1-b.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "B" });
+  tabs.addStream(1, { kind: "hls", url: "https://cdn.example.com/t1-ready.m3u8", size: null, headers: {}, pageUrl: OTHER_PAGE, title: "R" });
+  tabs.setProbe(1, "https://cdn.example.com/t1-ready.m3u8", { ok: true, info: okInfo() });
+
+  // Tab 2: 1 active site probe + 1 hidden deferred stream.
+  const t2Site = tabs.addSite(2, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(2, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  const p1 = controller.probe(1, t1a);
+  const p2 = controller.probe(1, t1b);
+  const p3 = controller.probe(2, t2Site);
+  await tick();
+  assert.deepEqual(started, ["https://cdn.example.com/t1-a.m3u8", SITE_A]);
+
+  const changes = [];
+  tabs.onChange((tabId) => changes.push(tabId));
+
+  // Helper disconnects: clears scheduler and transitions probing items in one batch per affected tab.
+  const HELPER_STOPPED = "The helper stopped, so this download stopped.";
+  controller.onHelperDisconnected(HELPER_STOPPED);
+
+  // Reject in-flight helper requests as HelperClient._onDisconnect does.
+  pending.get("https://cdn.example.com/t1-a.m3u8").reject(new Error("Helper stopped: Native host has exited."));
+  pending.get(SITE_A).reject(new Error("Helper stopped: Native host has exited."));
+  await Promise.all([p1, p2, p3]);
+  await tick();
+
+  // Exactly one batched onChange per affected tab, and no item remains in "probing".
+  assert.deepEqual(changes, [1, 2]);
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-a.m3u8").status, "failed");
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-a.m3u8").error, HELPER_STOPPED);
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-b.m3u8").status, "failed");
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-b.m3u8").error, HELPER_STOPPED);
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-ready.m3u8").status, "ready");
+  assert.equal(tabs.get(2, SITE_A).status, "failed");
+  assert.equal(tabs.get(2, SITE_A).error, HELPER_STOPPED);
+  // Deferred hidden stream stays deferred.
+  assert.equal(tabs.get(2, STREAM_1).deferred, true);
+
+  // When helper returns to ok, reprobeAll() re-probes all failed visible items.
+  pending.clear();
+  started.length = 0;
+  const reprobe = controller.reprobeAll();
+  await tick();
+  assert.deepEqual(started, ["https://cdn.example.com/t1-a.m3u8", SITE_A]);
+
+  pending.get("https://cdn.example.com/t1-a.m3u8").resolve({ info: okInfo({ title: "A" }) });
+  pending.get(SITE_A).resolve({ info: okInfo({ title: "Site A" }) });
+  await tick();
+  assert.deepEqual(started, ["https://cdn.example.com/t1-a.m3u8", SITE_A, "https://cdn.example.com/t1-b.m3u8"]);
+  pending.get("https://cdn.example.com/t1-b.m3u8").resolve({ info: okInfo({ title: "B" }) });
+  await reprobe;
+
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-a.m3u8").status, "ready");
+  assert.equal(tabs.get(1, "https://cdn.example.com/t1-b.m3u8").status, "ready");
+  assert.equal(tabs.get(2, SITE_A).status, "ready");
+});

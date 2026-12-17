@@ -972,7 +972,7 @@ function selectBannerFixCommand() {
 
 function renderBanner(helper) {
   const status = helper?.status;
-  const isError = status === "missing" || status === "deps";
+  const isError = status === "missing" || status === "deps" || status === "stopped";
   const isConnecting = status === "connecting";
   const show = isError || isConnecting;
   banner.hidden = !show;
@@ -988,6 +988,7 @@ function renderBanner(helper) {
     banner.className = "banner connecting";
     banner.querySelector(".banner-message").textContent = CONNECTING_MESSAGE;
     if (fixEl) fixEl.hidden = true;
+    if (copyCommandBtn) copyCommandBtn.hidden = true;
     if (actionsEl) actionsEl.hidden = true;
     const codeEl = banner.querySelector("code");
     if (codeEl) codeEl.textContent = "";
@@ -997,10 +998,11 @@ function renderBanner(helper) {
   }
   banner.className = "banner";
   banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
-  const nextFix = helper.fix || "";
+  const nextFix = (helper.fix || "").trim();
   const codeEl = banner.querySelector("code");
   if (codeEl) codeEl.textContent = nextFix;
   if (fixEl) fixEl.hidden = !nextFix;
+  if (copyCommandBtn) copyCommandBtn.hidden = !nextFix;
   if (actionsEl) actionsEl.hidden = false;
   if (nextFix !== currentFix) {
     currentFix = nextFix;

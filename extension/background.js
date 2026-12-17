@@ -51,7 +51,7 @@ helper.onStatus((status) => {
     checkOpenTabs();
   } else {
     siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
-    probeController.clear();
+    probeController.onHelperDisconnected(HELPER_STOPPED);
     downloads.failActive(HELPER_STOPPED);
   }
   broadcast();
@@ -253,6 +253,8 @@ async function launch(request, tabId) {
       : [];
     await helper.request("download", { ...request, cookies });
   } catch (err) {
+    const current = downloads.get(request.downloadId);
+    if (!current || current.state === "done" || current.state === "error") return;
     downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
   }
 }

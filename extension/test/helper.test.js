@@ -19,14 +19,39 @@ class FakePort {
 
 const HELLO = { ok: true, version: 1, ytDlp: "2026.08.19", ffmpeg: true, node: true, downloadDir: "/home/fran/Descargas" };
 
-function setup() {
+function setup({ reconnectDelays } = {}) {
   const ports = [];
+  const timers = [];
+  let nextTimerId = 1;
   let error;
   const client = new HelperClient({
     connect: () => { const p = new FakePort(); ports.push(p); return p; },
     lastError: () => error,
+    setTimeout: (fn, delay) => {
+      const entry = { id: nextTimerId++, fn, delay, cancelled: false };
+      timers.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (id) => {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cancelled = true;
+    },
+    ...(reconnectDelays !== undefined ? { reconnectDelays } : {}),
   });
-  return { client, ports, setError: (e) => { error = e; } };
+  return {
+    client,
+    ports,
+    timers,
+    setError: (e) => { error = e; },
+    pendingTimers: () => timers.filter((t) => !t.cancelled),
+    runNextTimer: () => {
+      const idx = timers.findIndex((t) => !t.cancelled);
+      assert.notEqual(idx, -1, "expected a pending timer");
+      const [entry] = timers.splice(idx, 1);
+      entry.fn();
+      return entry;
+    },
+  };
 }
 
 async function started() {
@@ -85,15 +110,16 @@ test("ok:false rejects with reply attached", async () => {
 });
 
 test("test_disconnect_rejects_pending", async () => {
-  const { client, ports, setError } = await started();
+  const { client, ports, setError, pendingTimers } = await started();
   const a = client.request("probe", { url: "a" });
   const b = client.request("probe", { url: "b" });
   setError("Native host has exited.");
   ports[0].drop();
   await assert.rejects(a, { message: "Helper stopped: Native host has exited." });
   await assert.rejects(b, { message: "Helper stopped: Native host has exited." });
-  assert.equal(client.status.status, "missing");
-  assert.equal(client.status.fix, "./install.sh");
+  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 1000);
 });
 
 test("host not found", async () => {
@@ -142,4 +168,112 @@ test("request invokes onId synchronously with sent id", async () => {
   assert.equal(seenId, ports[0].last().id);
   ports[0].reply({ id: seenId, ok: true, info: {} });
   await p;
+});
+
+test("transient disconnect after healthy hello auto-reconnects with backoff and resets retry counter", async () => {
+  const { client, ports, setError, pendingTimers, runNextTimer } = await started();
+  const statuses = [];
+  client.onStatus((s) => statuses.push(s.status));
+
+  // First crash: schedules 1000ms retry, stays in connecting (never emits missing).
+  setError("Native host has exited.");
+  ports[0].drop();
+  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 1000);
+
+  // Attempt 1 disconnects -> schedules 2000ms retry.
+  runNextTimer();
+  assert.equal(ports.length, 2);
+  ports[1].drop();
+  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 2000);
+
+  // Attempt 2 succeeds -> status returns to ok and retry counter resets.
+  runNextTimer();
+  assert.equal(ports.length, 3);
+  ports[2].reply({ id: ports[2].last().id, ...HELLO });
+  await Promise.resolve();
+  assert.deepEqual(client.status, { status: "ok", message: null, fix: null });
+  assert.equal(statuses.includes("missing"), false);
+
+  // Subsequent crash starts backoff fresh from 1000ms.
+  ports[2].drop();
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 1000);
+});
+
+test("exhausted automatic reconnects transition to stopped with fix null instead of missing", async () => {
+  const { client, ports, setError, pendingTimers, runNextTimer } = await started();
+  const observed = [];
+  client.onStatus((s) => observed.push(s));
+
+  setError("Native host has exited.");
+  ports[0].drop();
+  assert.equal(pendingTimers()[0].delay, 1000);
+
+  runNextTimer();
+  ports[1].drop();
+  assert.equal(pendingTimers()[0].delay, 2000);
+
+  runNextTimer();
+  ports[2].drop();
+  assert.equal(pendingTimers()[0].delay, 4000);
+
+  runNextTimer();
+  ports[3].drop();
+  assert.equal(pendingTimers().length, 0);
+  assert.equal(client.status.status, "stopped");
+  assert.equal(client.status.fix, null);
+  assert.equal(client.status.message, "The helper stopped unexpectedly (Native host has exited).");
+  assert.equal(observed.some((s) => s.status === "missing" || s.fix === "./install.sh"), false);
+});
+
+test("manual start cancels pending automatic reconnect timer", async () => {
+  const { client, ports, setError, pendingTimers } = await started();
+  setError("Native host has exited.");
+  ports[0].drop();
+  assert.equal(pendingTimers().length, 1);
+
+  const manual = client.start();
+  assert.equal(pendingTimers().length, 0);
+  assert.equal(ports.length, 2);
+  ports[1].reply({ id: ports[1].last().id, ...HELLO });
+  await manual;
+  assert.deepEqual(client.status, { status: "ok", message: null, fix: null });
+});
+
+test("disconnect before first healthy hello stays missing with ./install.sh and schedules no retry", async () => {
+  const { client, ports, setError, pendingTimers } = setup();
+  const hello = client.start();
+  setError("Specified native messaging host not found.");
+  ports[0].drop();
+  await assert.rejects(hello);
+  assert.equal(client.status.status, "missing");
+  assert.equal(client.status.fix, "./install.sh");
+  assert.equal(pendingTimers().length, 0);
+});
+
+test("stale or overlapping start() ignores status update when port is no longer active", async () => {
+  const { client, ports } = setup();
+  const statuses = [];
+  client.onStatus((s) => statuses.push(s.status));
+
+  const first = client.start();
+  const firstId = ports[0].last().id;
+  // Resolve port 0 hello, then supersede with a second start() before first's await resumes.
+  ports[0].reply({ id: firstId, ...HELLO });
+  const second = client.start();
+  await first;
+
+  // Port 0 must not have flipped status to ok while port 1 is still connecting.
+  assert.equal(client.status.status, "connecting");
+  assert.deepEqual(statuses, ["connecting", "connecting"]);
+
+  // Now port 1 completes hello -> status transitions to ok.
+  ports[1].reply({ id: ports[1].last().id, ...HELLO });
+  await second;
+  assert.equal(client.status.status, "ok");
+  assert.deepEqual(statuses, ["connecting", "connecting", "ok"]);
 });

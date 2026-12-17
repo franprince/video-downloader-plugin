@@ -61,6 +61,11 @@ export function createProbeController({
     scheduler.clear();
   }
 
+  function onHelperDisconnected(reason) {
+    clear();
+    tabs.failProbing(reason);
+  }
+
   async function probeStream(tabId, item) {
     if (!tabs.get(tabId, item.key)) return;
     if (tabs.hasSite(tabId)) {
@@ -146,5 +151,6 @@ export function createProbeController({
     reprobeAll,
     cancelTab,
     clear,
+    onHelperDisconnected,
   };
 }

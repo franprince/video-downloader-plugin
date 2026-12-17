@@ -2778,3 +2778,76 @@ test("completing cancel restores focus to the item row in On this tab instead of
   emitState({ downloads: [betaDl], items: [betaItem] });
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
+
+test("stopped banner renders crash message without install copy, hides copy-command, and keeps Try again visible", async () => {
+  const { doc, banner, bannerFix, bannerActions, copyCommand, reconnect, empty, livePolite, liveAssertive, sent, emitState } =
+    await mountPopup();
+
+  // Transition from connecting -> stopped (fix: null)
+  emitState({ helper: { status: "connecting", message: null, fix: null } });
+  assert.equal(banner.hidden, false);
+  assert.equal(copyCommand.hidden, true);
+
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(
+    banner.querySelector(".banner-message").textContent,
+    "The helper stopped unexpectedly (Native host has exited).",
+  );
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(banner.querySelector("code").textContent, "");
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(copyCommand.hidden, true);
+  assert.equal(reconnect.hidden, false);
+  assert.equal(empty.hidden, true);
+  assert.equal(liveAssertive.textContent, "The helper stopped unexpectedly (Native host has exited).");
+
+  // Clicking Try again triggers reconnect
+  reconnect.click();
+  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+
+  // Focus restoration when banner controls change lands on #reconnect (since #copy-command is hidden)
+  banner.focus();
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+  assert.equal(doc.activeElement, banner);
+
+  // Switching to missing with fix restores .banner-fix and #copy-command
+  emitState({
+    helper: {
+      status: "missing",
+      message: "The helper isn't installed or didn't start (not found).",
+      fix: "./install.sh",
+    },
+  });
+  assert.equal(bannerFix.hidden, false);
+  assert.equal(copyCommand.hidden, false);
+  assert.equal(banner.querySelector("code").textContent, "./install.sh");
+
+  // Recovery from stopped -> ok hides banner and announces recovery politely
+  livePolite.textContent = "";
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+  emitState({ helper: { status: "ok", message: null, fix: null } });
+  assert.equal(banner.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+});

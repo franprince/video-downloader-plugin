@@ -397,7 +397,8 @@ button:focus-visible {
 .banner p { margin: 0 0 8px; }
 .banner.connecting p { margin: 0; }
 .banner-fix[hidden],
-.banner-actions[hidden] { display: none; }
+.banner-actions[hidden],
+.banner-actions button[hidden] { display: none; }
 .banner-actions {
   display: flex;
   flex-wrap: wrap;

@@ -174,6 +174,18 @@ export class TabStore {
     }
   }
 
+  failProbing(error) {
+    this.batch(() => {
+      for (const [tabId, tab] of this._tabs) {
+        for (const [key, item] of tab.items) {
+          if (item.status === "probing" && !item.deferred) {
+            this.setProbe(tabId, key, { ok: false, error, drm: false });
+          }
+        }
+      }
+    });
+  }
+
   setItemMeta(tabId, key, { thumbnail }) {
     const item = this.get(tabId, key);
     if (!item) return;
