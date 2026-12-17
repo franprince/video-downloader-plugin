@@ -47,10 +47,8 @@ export function resolveDownloadHeight(item, height) {
 }
 
 export class DownloadStore {
-  constructor({ storage, now = Date.now, inIncognitoContext } = {}) {
-    this._storage = storage ?? selectDownloadStorage(
-      inIncognitoContext === undefined ? {} : { inIncognitoContext },
-    );
+  constructor({ storage, now = Date.now } = {}) {
+    this._storage = storage ?? selectDownloadStorage();
     this._now = now;
     this._downloads = new Map();
     this._listeners = [];
