@@ -10,7 +10,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from bvd.cookiefile import write_cookie_file as real_write_cookie_file
 from bvd.hls import fetch_text as real_fetch_text
+from bvd.http_fetch import build_pinned_opener as real_build_pinned_opener
 from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 from tests._http_harness import patch_loopback_connect, start_http_server, start_route_server
@@ -69,10 +71,33 @@ class RunProbeTest(unittest.TestCase):
         self.assertIn("--cookies", calls[1])
 
     def test_youtube_public_skips_cookies(self):
-        reply = self.run_probe("probe-ok", req())
+        absent_work = Path(self._tmp.name) / "absent-work"
+        with mock.patch("bvd.probe.write_cookie_file", side_effect=AssertionError("must not write cookie file")), \
+             mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "probe-ok", "FAKE_YTDLP_LOG": str(self.log)}):
+            reply = run_probe(req(), absent_work, FAKE)
+        self.assertTrue(reply["ok"])
         self.assertFalse(reply["info"]["useCookies"])
+        self.assertFalse(absent_work.exists())
         self.assertEqual(len(self.calls()), 1)
         self.assertNotIn("--cookies", self.calls()[0])
+
+    def test_youtube_login_retry_lazily_writes_and_unlinks_one_cookie_file(self):
+        created: list[Path] = []
+        modes: list[int] = []
+
+        def spy_write(cookies, directory):
+            path = real_write_cookie_file(cookies, directory)
+            created.append(path)
+            modes.append(path.stat().st_mode & 0o777)
+            return path
+
+        with mock.patch("bvd.probe.write_cookie_file", side_effect=spy_write):
+            reply = self.run_probe("probe-login", req())
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["useCookies"])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(modes, [0o600])
+        self.assertFalse(created[0].exists())
 
     def test_other_sites_use_cookies(self):
         reply = self.run_probe("probe-ok", req(extractor="Vimeo", url="https://vimeo.com/1"))
@@ -987,6 +1012,82 @@ class HlsFastPathProbeTest(unittest.TestCase):
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             reply = run_probe(stream_req, self.work, FAKE, timeout=1)
         self.assertEqual(reply, {"ok": False, "error": "Timed out while checking this video", "drm": False})
+
+    def test_authenticated_in_process_hls_probe_succeeds_without_yt_dlp_or_cookie_writes(self):
+        received: list[tuple[str, str | None]] = []
+        routes: dict[str, bytes] = {}
+
+        class CookieCaptureHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append((self.path, self.headers.get("Cookie")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(routes[self.path])
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, CookieCaptureHandler)
+        routes["/same-master.m3u8"] = (
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n"
+        ).encode()
+        routes["/cross-master.m3u8"] = (
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://other.example:{port}/720.m3u8\n"
+        ).encode()
+        routes["/720.m3u8"] = (LIVE_PLAYLIST + "#EXT-X-ENDLIST\n").encode()
+
+        cookies = [
+            {"name": "sid", "value": "abc", "domain": ".bitfan.net", "path": "/", "secure": False,
+             "httpOnly": True, "hostOnly": False},
+            {"name": "other", "value": "nope", "domain": ".other.example", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": False},
+        ]
+
+        def fake_dns(host, p, *args, **kwargs):
+            if host in ("www.bitfan.net", "cdn.bitfan.net", "other.example"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return _REAL_GETADDRINFO(host, p, *args, **kwargs)
+
+        absent_work = Path(self._tmp.name) / "absent-hls-work"
+        blocked = {"yt_dlp": None, "yt_dlp.cookies": None}
+        with mock.patch.dict(sys.modules, blocked), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns), \
+             patch_loopback_connect(port), \
+             mock.patch("bvd.probe.write_cookie_file", side_effect=AssertionError("must not write cookie file")), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
+             mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
+            # Same-site master + variant
+            same_req = req(
+                kind="stream",
+                streamKind="hls",
+                extractor=None,
+                url=f"http://www.bitfan.net:{port}/same-master.m3u8",
+                cookies=cookies,
+            )
+            with mock.patch("bvd.hls.build_pinned_opener", wraps=real_build_pinned_opener) as build_opener:
+                reply = run_probe(same_req, absent_work, FAKE)
+            self.assertTrue(reply["ok"])
+            self.assertTrue(reply["info"]["useCookies"])
+            self.assertEqual(reply["info"]["heights"], [720])
+            self.assertFalse(absent_work.exists())
+            self.assertEqual(build_opener.call_count, 1)
+            self.assertEqual(received, [("/same-master.m3u8", "sid=abc"), ("/720.m3u8", "sid=abc")])
+
+            # Cross-site variant omits cookies
+            received.clear()
+            cross_req = req(
+                kind="stream",
+                streamKind="hls",
+                extractor=None,
+                url=f"http://www.bitfan.net:{port}/cross-master.m3u8",
+                cookies=cookies,
+            )
+            with mock.patch("bvd.hls.build_pinned_opener", wraps=real_build_pinned_opener) as build_opener:
+                reply = run_probe(cross_req, absent_work, FAKE)
+            self.assertTrue(reply["ok"])
+            self.assertTrue(reply["info"]["useCookies"])
+            self.assertEqual(build_opener.call_count, 1)
+            self.assertEqual(received, [("/cross-master.m3u8", "sid=abc"), ("/720.m3u8", None)])
 
     def test_non_hls_streams_stay_on_ytdlp_path(self):
         for stream_kind in ("dash", "mp4"):

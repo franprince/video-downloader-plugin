@@ -1,13 +1,15 @@
 import errno
+import http.cookiejar
 import http.server
 import socket
+import sys
 import threading
 import time
 import unittest
 import urllib.error
-from pathlib import Path
 from unittest import mock
 
+from bvd.cookiefile import build_cookie_jar
 from bvd.hls import (
     FetchCancelled,
     fetch_text,
@@ -16,6 +18,8 @@ from bvd.hls import (
     parse_master_playlist,
     probe_hls,
 )
+from bvd.http_fetch import build_pinned_opener as real_build_pinned_opener
+from bvd.probe import is_same_site
 from bvd.netguard import (
     _FAILED_ADDRS,
     UnresolvableHostError,
@@ -843,26 +847,106 @@ class ProbeHlsTest(unittest.TestCase):
         )
         seen_cookies = []
 
-        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
-            seen_cookies.append((url, cookie_path))
+        def fake_fetch(url, headers, cookies, timeout=15, *, pinned_addrs=None, cancel_event=None, opener=None):
+            seen_cookies.append((url, cookies, opener is not None))
             if url.endswith("master.m3u8"):
                 return master, url
             return MEDIA + "#EXT-X-ENDLIST\n", url
 
-        cookie_file = Path("/tmp/fake-cookies.txt")
+        jar = http.cookiejar.CookieJar()
         with mock.patch("bvd.hls.fetch_text_with_url", side_effect=fake_fetch):
             res = probe_hls(
                 "https://93.184.216.34/master.m3u8",
                 {},
-                cookie_file,
+                jar,
                 pinned_addrs=("93.184.216.34",),
                 same_site=lambda a, b: False,
             )
         self.assertIsNotNone(res)
         self.assertEqual(seen_cookies, [
-            ("https://93.184.216.34/master.m3u8", cookie_file),
-            ("https://93.184.216.35/720.m3u8", None),
+            ("https://93.184.216.34/master.m3u8", jar, True),
+            ("https://93.184.216.35/720.m3u8", None, False),
         ])
+
+    def test_authenticated_probe_hls_without_yt_dlp_reuses_opener_and_isolates_cross_site(self):
+        received: list[tuple[str, str | None]] = []
+        routes: dict[str, bytes] = {}
+
+        class CookieCaptureHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append((self.path, self.headers.get("Cookie")))
+                body = routes[self.path]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, CookieCaptureHandler)
+        routes["/same-master.m3u8"] = (
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n"
+        ).encode()
+        routes["/cross-master.m3u8"] = (
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://other.example:{port}/720.m3u8\n"
+        ).encode()
+        routes["/720.m3u8"] = (MEDIA + "#EXT-X-ENDLIST\n").encode()
+
+        cookies = [
+            {"name": "sub", "value": "ok", "domain": ".bitfan.net", "path": "/", "secure": False,
+             "httpOnly": True, "hostOnly": False},
+            {"name": "host", "value": "only", "domain": "www.bitfan.net", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": True},
+            {"name": "sec", "value": "https-only", "domain": ".bitfan.net", "path": "/", "secure": True,
+             "httpOnly": False, "hostOnly": False},
+            {"name": "other", "value": "leak", "domain": ".other.example", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": False},
+        ]
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host in ("www.bitfan.net", "cdn.bitfan.net", "other.example"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        blocked = {"yt_dlp": None, "yt_dlp.cookies": None}
+        with mock.patch.dict(sys.modules, blocked), \
+             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_loopback_connect(port):
+            # Same-site master + variant: 1 opener built, cookies sent to both (with hostOnly isolation).
+            with mock.patch("bvd.hls.build_pinned_opener", wraps=real_build_pinned_opener) as build_opener:
+                res = probe_hls(
+                    f"http://www.bitfan.net:{port}/same-master.m3u8",
+                    {},
+                    build_cookie_jar(cookies),
+                    pinned_addrs=("93.184.216.34",),
+                    same_site=is_same_site,
+                )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["heights"], [720])
+            self.assertEqual(build_opener.call_count, 1)
+            self.assertEqual(len(received), 2)
+            self.assertIn("sub=ok", received[0][1] or "")
+            self.assertIn("host=only", received[0][1] or "")
+            self.assertNotIn("sec=", received[0][1] or "")
+            self.assertEqual(received[1], ("/720.m3u8", "sub=ok"))
+
+            # Cross-site variant with raw cookie list: 1 opener built, cross-site variant omits Cookie header.
+            received.clear()
+            with mock.patch("bvd.hls.build_pinned_opener", wraps=real_build_pinned_opener) as build_opener:
+                res = probe_hls(
+                    f"http://www.bitfan.net:{port}/cross-master.m3u8",
+                    {},
+                    cookies,
+                    pinned_addrs=("93.184.216.34",),
+                    same_site=is_same_site,
+                )
+            self.assertIsNotNone(res)
+            self.assertEqual(build_opener.call_count, 1)
+            self.assertEqual(len(received), 2)
+            self.assertIn("sub=ok", received[0][1] or "")
+            self.assertEqual(received[1], ("/720.m3u8", None))
 
     def test_timeout_budget_enforced_across_both_fetches(self):
         master = (
