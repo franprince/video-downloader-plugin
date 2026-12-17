@@ -75,7 +75,10 @@ def _line(cookie: dict) -> str | None:
 
 def build_cookie_jar(cookies: Iterable[dict]) -> http.cookiejar.CookieJar:
     """Build an in-memory stdlib CookieJar from browser cookie dicts."""
-    jar = http.cookiejar.CookieJar()
+    policy = http.cookiejar.DefaultCookiePolicy(
+        strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain,
+    )
+    jar = http.cookiejar.CookieJar(policy=policy)
     for cookie in cookies:
         parsed = _parse_cookie(cookie)
         if parsed is None:
