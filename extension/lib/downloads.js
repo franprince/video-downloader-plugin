@@ -181,7 +181,6 @@ export class DownloadStore {
         Object.assign(d, { state: "done", path: event.path, percent: 100, finishedAt: this._now() });
         break;
       case "error":
-        if (FINISHED.has(d.state)) return;
         delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: event.message, finishedAt: this._now() });
         break;
@@ -242,7 +241,6 @@ export class DownloadStore {
         this._downloads.delete(id);
         changed = true;
       } else if (ACTIVE.has(d.state)) {
-        delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: message, finishedAt: this._now() });
         changed = true;
       }
