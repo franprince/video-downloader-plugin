@@ -189,12 +189,14 @@ class FetchThumbnailTest(unittest.TestCase):
                 with self.subTest(resolved_ip=resolved_ip):
                     family = socket.AF_INET6 if ":" in resolved_ip else socket.AF_INET
                     sockaddr = (resolved_ip, 80, 0, 0) if family == socket.AF_INET6 else (resolved_ip, 80)
-                    with mock.patch(
-                        "bvd.netguard.socket.getaddrinfo",
-                        return_value=[(family, socket.SOCK_STREAM, 6, "", sockaddr)],
+                    with (
+                        mock.patch(
+                            "bvd.netguard.socket.getaddrinfo",
+                            return_value=[(family, socket.SOCK_STREAM, 6, "", sockaddr)],
+                        ),
+                        self.assertRaises(ValueError),
                     ):
-                        with self.assertRaises(ValueError):
-                            fetch_thumbnail("http://evil-dns.example/thumb.png")
+                        fetch_thumbnail("http://evil-dns.example/thumb.png")
 
         self.assertEqual(connect_calls, [])
 
@@ -272,13 +274,12 @@ class FetchThumbnailTest(unittest.TestCase):
     def test_enforces_short_timeout(self):
         port, _accepted, _release = start_stalled_tcp_server(self, read_request=False)
 
-        with patch_loopback_connect(port):
-            with self.assertRaises(OSError):
-                fetch_thumbnail(
-                    f"http://slow.example:{port}/thumb.png",
-                    timeout=0.15,
-                    pinned_addrs=("93.184.216.34",),
-                )
+        with patch_loopback_connect(port), self.assertRaises(OSError):
+            fetch_thumbnail(
+                f"http://slow.example:{port}/thumb.png",
+                timeout=0.15,
+                pinned_addrs=("93.184.216.34",),
+            )
 
     def test_https_reuses_shared_ssl_context_across_redirects_and_requests(self):
         class ChainHandler(http.server.BaseHTTPRequestHandler):
