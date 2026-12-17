@@ -145,18 +145,8 @@ export function handleRevealRequest({ helper, downloads, popups, port, msg, warn
   });
 }
 
-export function handleCancelRequest({ downloadController, downloads, helper, popups, port, msg, warn = console.warn }) {
-  let request;
-  if (downloadController) {
-    request = downloadController.cancel(msg.downloadId);
-  } else {
-    if (!downloads.markCancelling(msg.downloadId)) return Promise.resolve();
-    request = helper.request("cancel", { downloadId: msg.downloadId }).catch((e) => {
-      downloads.revertCancelling(msg.downloadId);
-      throw e;
-    });
-  }
-  return request.catch((e) => {
+export function handleCancelRequest({ downloadController, popups, port, msg, warn = console.warn }) {
+  return downloadController.cancel(msg.downloadId).catch((e) => {
     const message = e?.message || "Could not cancel download";
     warn("cancel failed:", message);
     postToPopup(popups, port, { type: "cancel_error", downloadId: msg.downloadId, message });
@@ -279,7 +269,7 @@ export function createPopupMessageHandler({
         break;
       }
       case "cancel":
-        handleCancelRequest({ downloadController, downloads, helper, popups, port, msg });
+        handleCancelRequest({ downloadController, popups, port, msg });
         break;
       case "retry":
         if (downloadController) {
@@ -315,5 +305,33 @@ export function createPopupMessageHandler({
         startHelper();
         break;
     }
+  };
+}
+
+const POPUP_ONLY_MESSAGES = new Set(["subscribe", "fetch_thumbnail"]);
+
+export function createPopupPortConnector({
+  popups,
+  handlePopup,
+  ready = Promise.resolve(),
+  onError = (e) => console.error("popup message failed", e),
+}) {
+  const readyBarrier = Promise.resolve(ready).catch(() => {});
+
+  return function onConnect(port) {
+    if (port.name !== "popup") return;
+    popups.set(port, null);
+    let queue = readyBarrier;
+    port.onDisconnect.addListener(() => {
+      popups.delete(port);
+    });
+    port.onMessage.addListener((msg) => {
+      queue = queue.then(() => {
+        // A popup closed while storage loaded: drop what only mattered to it (re-subscribing would
+        // re-register a dead port), but still act on its clicks (a Download must still start).
+        if (!popups.has(port) && POPUP_ONLY_MESSAGES.has(msg?.type)) return;
+        return Promise.resolve(handlePopup(port, msg)).catch(onError);
+      });
+    });
   };
 }

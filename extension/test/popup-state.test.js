@@ -6,6 +6,7 @@ import {
   buildPopupState,
   createBadgeUpdater,
   createPopupMessageHandler,
+  createPopupPortConnector,
   handleCancelRequest,
   handleFetchThumbnailRequest,
   handleRevealRequest,
@@ -681,55 +682,41 @@ test("handleRevealRequest rejects unknown, unfinished, or pathless downloads wit
   }
 });
 
-test("handleCancelRequest marks cancelling immediately and keeps cancelling when helper.request resolves", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-1", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-
+test("handleCancelRequest delegates to downloadController and posts no popup messages on resolve", async () => {
   const received = [];
+  const warnings = [];
   const port = { postMessage: (msg) => received.push(msg) };
   const popups = new Map([[port, 1]]);
   const calls = [];
-  let stateDuringRequest = null;
-  const helper = {
-    request(type, fields) {
-      stateDuringRequest = downloads.get(fields.downloadId).state;
-      calls.push({ type, fields });
-      return Promise.resolve({ ok: true });
+  const results = [true, false];
+  const downloadController = {
+    cancel(downloadId) {
+      calls.push(downloadId);
+      return Promise.resolve(results.shift());
     },
   };
 
   await handleCancelRequest({
-    downloads,
-    helper,
+    downloadController,
     popups,
     port,
     msg: { type: "cancel", downloadId: "dl-1" },
-    warn: () => {},
+    warn: (...args) => warnings.push(args),
+  });
+  await handleCancelRequest({
+    downloadController,
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-2" },
+    warn: (...args) => warnings.push(args),
   });
 
-  assert.equal(stateDuringRequest, "cancelling");
-  assert.equal(downloads.get("dl-1").state, "cancelling");
-  assert.deepEqual(calls, [{ type: "cancel", fields: { downloadId: "dl-1" } }]);
+  assert.deepEqual(calls, ["dl-1", "dl-2"]);
   assert.deepEqual(received, []);
+  assert.deepEqual(warnings, []);
 });
 
-test("handleCancelRequest reverts cancelling state and posts cancel_error to requesting port on rejection", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-42", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-  downloads.apply({ event: "merging", downloadId: "dl-42" });
-
+test("handleCancelRequest posts cancel_error only to requesting port and warns once on rejection", async () => {
   const received = [];
   const otherReceived = [];
   const warnings = [];
@@ -739,55 +726,66 @@ test("handleCancelRequest reverts cancelling state and posts cancel_error to req
     [port, 1],
     [otherPort, 1],
   ]);
-  const helper = {
-    request: () => Promise.reject(new Error("Helper disconnected")),
+  const calls = [];
+  const downloadController = {
+    cancel(downloadId) {
+      calls.push(downloadId);
+      return Promise.reject(new Error("Helper disconnected"));
+    },
   };
 
   await handleCancelRequest({
-    downloads,
-    helper,
+    downloadController,
     popups,
     port,
     msg: { type: "cancel", downloadId: "dl-42" },
     warn: (...args) => warnings.push(args),
   });
 
-  assert.equal(downloads.get("dl-42").state, "merging");
+  assert.deepEqual(calls, ["dl-42"]);
   assert.deepEqual(received, [{ type: "cancel_error", downloadId: "dl-42", message: "Helper disconnected" }]);
   assert.deepEqual(otherReceived, []);
   assert.equal(warnings.length, 1);
+
+  await handleCancelRequest({
+    downloadController: { cancel: () => Promise.reject({}) },
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-43" },
+    warn: (...args) => warnings.push(args),
+  });
+
+  assert.deepEqual(received[1], {
+    type: "cancel_error",
+    downloadId: "dl-43",
+    message: "Could not cancel download",
+  });
+  assert.deepEqual(otherReceived, []);
+  assert.equal(warnings.length, 2);
 });
 
-test("handleCancelRequest reverts state and prunes disconnected port when cancel fails", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-99", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
+test("handleCancelRequest prunes disconnected port when cancel fails", async () => {
   const brokenPort = {
     postMessage() {
       throw new Error("Disconnected");
     },
   };
   const popups = new Map([[brokenPort, 1]]);
-  const helper = {
-    request: () => Promise.reject(new Error("Cancel timed out")),
+  const warnings = [];
+  const downloadController = {
+    cancel: () => Promise.reject(new Error("Cancel timed out")),
   };
 
   await handleCancelRequest({
-    downloads,
-    helper,
+    downloadController,
     popups,
     port: brokenPort,
     msg: { type: "cancel", downloadId: "dl-99" },
-    warn: () => {},
+    warn: (...args) => warnings.push(args),
   });
 
-  assert.equal(downloads.get("dl-99").state, "downloading");
   assert.equal(popups.has(brokenPort), false);
+  assert.equal(warnings.length, 1);
 });
 
 test("createBadgeUpdater deduplicates identical badge text per tab and resets on clear()", async () => {
@@ -1289,51 +1287,6 @@ test("createPopupMessageHandler delegates download, cancel, and retry to downloa
   ]);
 });
 
-test("handleCancelRequest skips helper.request when markCancelling returns false", async () => {
-  const storage = { get: async () => ({}), set: async () => {} };
-  const downloads = new DownloadStore({ storage, now: () => 1000 });
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-done", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-  downloads.apply({ event: "done", downloadId: "dl-done", path: "/tmp/done.mp4" });
-
-  downloads.create({
-    item: fullItem(),
-    tabId: 1,
-    height: 1080,
-    request: { downloadId: "dl-cancelling", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
-  });
-  downloads.markCancelling("dl-cancelling");
-
-  const received = [];
-  const port = { postMessage: (msg) => received.push(msg) };
-  const popups = new Map([[port, 1]]);
-  const calls = [];
-  const helper = {
-    request(type, fields) {
-      calls.push({ type, fields });
-      return Promise.resolve({ ok: true });
-    },
-  };
-
-  for (const downloadId of ["dl-unknown", "dl-done", "dl-cancelling"]) {
-    await handleCancelRequest({
-      downloads,
-      helper,
-      popups,
-      port,
-      msg: { type: "cancel", downloadId },
-      warn: () => {},
-    });
-  }
-
-  assert.deepEqual(calls, []);
-  assert.deepEqual(received, []);
-});
-
 test("handleCancelRequest delegates to downloadController and posts cancel_error on rejection", async () => {
   const received = [];
   const warnings = [];
@@ -1391,4 +1344,191 @@ test("postToPopup delivers messages, catches disconnected-port errors and prunes
 
   postToPopup(popups, untrackedPort, { type: "state", items: [] });
   assert.equal(untrackedCalled, 0);
+});
+
+function createFakePopupPort(name = "popup") {
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const sent = [];
+  const port = {
+    name,
+    postMessage(msg) {
+      sent.push(msg);
+    },
+    onMessage: {
+      addListener(fn) {
+        messageListeners.push(fn);
+      },
+    },
+    onDisconnect: {
+      addListener(fn) {
+        disconnectListeners.push(fn);
+      },
+    },
+  };
+  return {
+    port,
+    sent,
+    emitMessage(msg) {
+      for (const fn of [...messageListeners]) fn(msg);
+    },
+    disconnect() {
+      for (const fn of [...disconnectListeners]) fn();
+    },
+  };
+}
+
+test("createPopupPortConnector gates cold-wake messages behind downloads.load(), preserves order, and avoids false reveal errors", async () => {
+  let resolveStorageGet;
+  const storage = {
+    get() {
+      return new Promise((resolve) => {
+        resolveStorageGet = resolve;
+      });
+    },
+    async set() {},
+  };
+  const downloads = new DownloadStore({ storage, now: () => 2000 });
+  const downloadsReady = downloads.load();
+
+  const popups = new Map();
+  const tabs = new TabStore();
+  const actionOrder = [];
+  const helper = {
+    status: { status: "ok", message: null, fix: null },
+    async request(method, params) {
+      actionOrder.push({ type: method, ...params });
+      return {};
+    },
+  };
+  const downloadController = {
+    retry(downloadId) {
+      const existing = downloads.get(downloadId);
+      actionOrder.push({ type: "retry", downloadId, found: Boolean(existing) });
+      return Boolean(existing);
+    },
+  };
+  const stateFor = (tabId, items = tabs.items(tabId)) =>
+    buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
+
+  const handlePopup = createPopupMessageHandler({
+    popups,
+    tabs,
+    downloads,
+    downloadController,
+    helper,
+    fetchedThumbnails: new Map(),
+    stateFor,
+    probe: () => {},
+    startHelper: () => {},
+    getTab: async (id) => ({ id }),
+  });
+
+  const onConnect = createPopupPortConnector({
+    popups,
+    handlePopup,
+    ready: downloadsReady,
+  });
+
+  const fake = createFakePopupPort("popup");
+  onConnect(fake.port);
+
+  // Send subscribe, reveal, retry, dismiss, and clearFinished before chrome.storage.local.get resolves.
+  fake.emitMessage({ type: "subscribe", tabId: 7 });
+  fake.emitMessage({ type: "reveal", downloadId: "dl-done" });
+  fake.emitMessage({ type: "retry", downloadId: "dl-err" });
+  fake.emitMessage({ type: "dismiss", downloadId: "dl-dismiss" });
+  fake.emitMessage({ type: "clearFinished" });
+
+  // Nothing runs yet while downloads.load() is pending.
+  await Promise.resolve();
+  assert.equal(fake.sent.length, 0);
+  assert.equal(actionOrder.length, 0);
+
+  // Storage resolves with restored download rows.
+  resolveStorageGet({
+    downloads: [
+      fullDownload({ downloadId: "dl-done", state: "done", path: "/tmp/done.mp4", createdAt: 100 }),
+      fullDownload({ downloadId: "dl-err", state: "error", error: "HTTP 500", createdAt: 90 }),
+      fullDownload({ downloadId: "dl-dismiss", state: "done", path: "/tmp/dismiss.mp4", createdAt: 80 }),
+    ],
+  });
+
+  await downloadsReady;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  // Initial state arrived with all 3 restored rows, and zero false reveal_error messages were emitted.
+  const stateMsgs = fake.sent.filter((m) => m.type === "state");
+  assert.equal(stateMsgs.length, 1);
+  assert.deepEqual(
+    stateMsgs[0].downloads.map((d) => d.downloadId),
+    ["dl-done", "dl-err", "dl-dismiss"],
+  );
+  assert.equal(fake.sent.filter((m) => m.type === "reveal_error").length, 0);
+
+  // Reveal and retry ran in order against restored rows, then dismiss and clearFinished removed finished rows.
+  assert.deepEqual(actionOrder, [
+    { type: "reveal", path: "/tmp/done.mp4" },
+    { type: "retry", downloadId: "dl-err", found: true },
+  ]);
+  assert.equal(downloads.get("dl-dismiss"), undefined);
+  assert.equal(downloads.list().length, 0);
+});
+
+test("createPopupPortConnector still acts on clicks queued by a popup closed before ready settles, but not its subscribe", async () => {
+  let resolveReady;
+  const ready = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const popups = new Map();
+  const handled = [];
+  const onConnect = createPopupPortConnector({
+    popups,
+    handlePopup: (port, msg) => handled.push(msg),
+    ready,
+  });
+
+  const closedFake = createFakePopupPort("popup");
+  const openFake = createFakePopupPort("popup");
+  onConnect(closedFake.port);
+  onConnect(openFake.port);
+
+  closedFake.emitMessage({ type: "subscribe", tabId: 1 });
+  closedFake.emitMessage({ type: "fetch_thumbnail", url: "https://cdn.example.com/t.jpg" });
+  closedFake.emitMessage({ type: "download", key: "k1", height: 720 });
+  openFake.emitMessage({ type: "dismiss", downloadId: "dl-2" });
+  closedFake.disconnect();
+
+  resolveReady();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+
+  // The Download clicked in the closed popup still starts; its subscribe and thumbnail don't run.
+  // (Each port has its own queue, so the two popups' messages may interleave.)
+  assert.deepEqual(
+    handled.map((m) => m.type).sort(),
+    ["dismiss", "download"],
+  );
+  assert.equal(popups.has(closedFake.port), false);
+  assert.equal(popups.has(openFake.port), true);
+});
+
+test("createPopupPortConnector settles even if ready barrier rejects so popup messages never hang", async () => {
+  const popups = new Map();
+  const handled = [];
+  const onConnect = createPopupPortConnector({
+    popups,
+    handlePopup: (port, msg) => handled.push(msg),
+    ready: Promise.reject(new Error("storage failed")),
+  });
+
+  const fake = createFakePopupPort("popup");
+  onConnect(fake.port);
+  fake.emitMessage({ type: "subscribe", tabId: 7 });
+  fake.emitMessage({ type: "clearFinished" });
+
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.deepEqual(handled, [
+    { type: "subscribe", tabId: 7 },
+    { type: "clearFinished" },
+  ]);
 });

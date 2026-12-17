@@ -1,7 +1,5 @@
-import http.server
 import json
 import os
-import socket
 import sys
 import tempfile
 import threading
@@ -17,7 +15,14 @@ from bvd.cookiefile import (
 from bvd.hls import fetch_text as real_fetch_text
 from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
-from tests._http_harness import patch_dns, patch_loopback_connect, start_http_server, start_route_server
+from tests._http_harness import (
+    make_get_handler,
+    patch_dns,
+    patch_loopback_connect,
+    start_http_server,
+    start_route_server,
+    start_stalled_tcp_server,
+)
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
 COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
@@ -466,16 +471,7 @@ class RunProbeTest(unittest.TestCase):
         self.assertEqual(seen_env.get("no_proxy"), "")
 
     def test_hls_probe_runs_single_dns_lookup_per_unique_url(self):
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(LIVE_PLAYLIST.encode("utf-8"))
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(self, make_get_handler(LIVE_PLAYLIST.encode("utf-8")))
 
         # Direct HLS probe: req["url"] == selected playlist URL -> 1 DNS lookup total.
         direct_lookups = []
@@ -513,32 +509,7 @@ class RunProbeTest(unittest.TestCase):
         self.assertEqual(child_lookups, ["site.example", "cdn.example"])
 
     def test_probe_cancel_interrupts_stalled_hls_fetch(self):
-        accepted = threading.Event()
-        release = threading.Event()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def serve():
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            with conn:
-                conn.settimeout(2.0)
-                try:
-                    conn.recv(4096)
-                except OSError:
-                    pass
-                accepted.set()
-                release.wait(timeout=5.0)
-
-        srv_thread = threading.Thread(target=serve, daemon=True)
-        srv_thread.start()
-        self.addCleanup(release.set)
-        self.addCleanup(srv.close)
+        port, accepted, release = start_stalled_tcp_server(self)
 
         cancel = threading.Event()
         result = {}
@@ -975,31 +946,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
         self.assertIn("non-public", reply["error"])
 
     def test_cancel_during_in_process_hls_fetch_aborts_without_spawning_ytdlp(self):
-        accepted = threading.Event()
-        release = threading.Event()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def serve():
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            with conn:
-                conn.settimeout(2.0)
-                try:
-                    conn.recv(4096)
-                except OSError:
-                    pass
-                accepted.set()
-                release.wait(timeout=5.0)
-
-        threading.Thread(target=serve, daemon=True).start()
-        self.addCleanup(release.set)
-        self.addCleanup(srv.close)
+        port, accepted, release = start_stalled_tcp_server(self)
 
         cancel = threading.Event()
         result = {}
@@ -1031,49 +978,21 @@ class HlsFastPathProbeTest(unittest.TestCase):
         self.assertEqual(result["reply"], {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True})
 
     def test_cancel_during_variant_fetch_aborts_without_spawning_ytdlp(self):
-        variant_accepted = threading.Event()
-        release = threading.Event()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(4)
-        port = srv.getsockname()[1]
-
         master_body = (
             "#EXTM3U\n"
             "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n"
             "720.m3u8\n"
         ).encode()
-
-        def serve():
-            for _ in range(2):
-                try:
-                    conn, _ = srv.accept()
-                except OSError:
-                    return
-                with conn:
-                    conn.settimeout(2.0)
-                    try:
-                        data = conn.recv(4096)
-                    except OSError:
-                        return
-                    if b"GET /master.m3u8" in data:
-                        resp = (
-                            b"HTTP/1.1 200 OK\r\n"
-                            b"Content-Length: " + str(len(master_body)).encode() + b"\r\n\r\n"
-                            + master_body
-                        )
-                        try:
-                            conn.sendall(resp)
-                        except OSError:
-                            return
-                    else:
-                        variant_accepted.set()
-                        release.wait(timeout=5.0)
-
-        threading.Thread(target=serve, daemon=True).start()
-        self.addCleanup(release.set)
-        self.addCleanup(srv.close)
+        master_resp = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Length: " + str(len(master_body)).encode() + b"\r\n\r\n"
+            + master_body
+        )
+        port, variant_accepted, release = start_stalled_tcp_server(
+            self,
+            canned_responses={b"GET /master.m3u8": master_resp},
+            max_connections=2,
+        )
 
         cancel = threading.Event()
         result = {}
@@ -1144,17 +1063,13 @@ class HlsFastPathProbeTest(unittest.TestCase):
         received: list[tuple[str, str | None]] = []
         routes: dict[str, bytes] = {}
 
-        class CookieCaptureHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                received.append((self.path, self.headers.get("Cookie")))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(routes[self.path])
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, CookieCaptureHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(
+                routes,
+                on_request=lambda h: received.append((h.path, h.headers.get("Cookie"))),
+            ),
+        )
         routes["/same-master.m3u8"] = (
             f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n"
         ).encode()

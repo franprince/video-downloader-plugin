@@ -109,6 +109,12 @@ export class TabStore {
     this._listeners.forEach((fn) => fn(tabId));
   }
 
+  _notifyIfVisible(tabId, item) {
+    if (item.source !== "stream" || !this.hasSite(tabId)) {
+      this._changed(tabId);
+    }
+  }
+
   batch(fn) {
     this._batchDepth++;
     try {
@@ -216,9 +222,7 @@ export class TabStore {
     }
     const tab = this._tab(tabId);
     tab.items.set(item.key, item);
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
     return item;
   }
 
@@ -254,9 +258,7 @@ export class TabStore {
       return;
     }
     Object.assign(item, { status: "probing", error: null, drm: false, deferred: false });
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
   }
 
   setProbe(tabId, key, { ok, info, error, drm }) {
@@ -276,9 +278,7 @@ export class TabStore {
     } else {
       Object.assign(item, { status: "failed", error: error || "Couldn't check this video", drm: !!drm, deferred: false });
     }
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
   }
 
   failProbing(error) {
@@ -299,9 +299,7 @@ export class TabStore {
     const nextThumbnail = thumbnail || null;
     if (item.thumbnail === nextThumbnail) return;
     item.thumbnail = nextThumbnail;
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
-      this._changed(tabId);
-    }
+    this._notifyIfVisible(tabId, item);
   }
 
   reset(tabId) {
@@ -311,40 +309,28 @@ export class TabStore {
     if (tab.items.size > 0) this._changed(tabId);
   }
 
-  // A same-document (SPA) navigation: the page changed, but streams it already loaded stay.
-  resetSite(tabId) {
+  _deleteItems(tabId, predicate) {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
     let removed = false;
     for (const [key, item] of tab.items) {
-      if (item.source === "site") {
+      if (predicate(item)) {
         tab.items.delete(key);
         removed = true;
       }
     }
     this._dropIfEmpty(tabId, tab);
     if (removed) this._changed(tabId);
+  }
+
+  // A same-document (SPA) navigation: the page changed, but streams it already loaded stay.
+  resetSite(tabId) {
+    this._deleteItems(tabId, (item) => item.source === "site");
   }
 
   // Clears site items belonging to a specific frame (e.g. a subframe navigating independently).
   resetFrame(tabId, frameId) {
-    const tab = this._tabs.get(tabId);
-    if (!tab) return;
-    let removed = false;
-    for (const [key, item] of tab.items) {
-      if (item.source === "site" && item.frameId === frameId) {
-        tab.items.delete(key);
-        removed = true;
-      }
-    }
-    this._dropIfEmpty(tabId, tab);
-    if (removed) this._changed(tabId);
-  }
-
-  // A main-frame SPA route transition: clears the site items; streams stay (a stream fetched just
-  // before pushState is never requested again).
-  resetRoute(tabId) {
-    this.resetSite(tabId);
+    this._deleteItems(tabId, (item) => item.source === "site" && item.frameId === frameId);
   }
 
   // Updates stored pageUrl metadata after a cosmetic main-frame URL rewrite.
@@ -384,10 +370,6 @@ export class TabStore {
 
   items(tabId) {
     return visibleItems([...(this._tabs.get(tabId)?.items.values() ?? [])]);
-  }
-
-  visibleAllItems() {
-    return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
   }
 
   // What to probe again after the helper reconnects: the visible items, plus failed (non-DRM) site

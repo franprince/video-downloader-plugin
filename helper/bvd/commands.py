@@ -1,13 +1,11 @@
 """yt-dlp command lines for probing and downloading."""
 
-import ipaddress
 import json
-import socket
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from .netguard import is_public_ip
+from .netguard import is_local_or_private_host
 from .ytdlp_plugins import PLUGIN_DIR
 
 # These three produce the lines ProgressTracker parses.
@@ -92,25 +90,6 @@ def _normalized_origin(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]
     return scheme, host, effective_port
 
 
-def _is_local_or_private_host(host: str) -> bool:
-    host_no_dot = host.rstrip(".")
-    if not host_no_dot or host_no_dot == "localhost" or host_no_dot.endswith(".localhost"):
-        return True
-    bare_host = host_no_dot.split("%", 1)[0]
-    try:
-        ipaddress.ip_address(bare_host)
-    except ValueError:
-        if bare_host.isascii():
-            try:
-                packed = socket.inet_aton(bare_host)
-            except OSError:
-                packed = None
-            if packed is not None and not is_public_ip(str(ipaddress.IPv4Address(packed))):
-                return True
-        return False
-    return not is_public_ip(bare_host)
-
-
 def sanitize_referer(referer: object, target_url: str | None = None) -> str | None:
     """Enforce strict-origin-when-cross-origin Referer sanitization.
 
@@ -130,7 +109,7 @@ def sanitize_referer(referer: object, target_url: str | None = None) -> str | No
     if ref_origin is None:
         return None
     scheme, host, effective_port = ref_origin
-    if _is_local_or_private_host(host):
+    if is_local_or_private_host(host):
         return None
     host_fmt = f"[{host}]" if ":" in host else host
     netloc = host_fmt if effective_port == _default_port(scheme) else f"{host_fmt}:{effective_port}"

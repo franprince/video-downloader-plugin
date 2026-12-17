@@ -24,6 +24,7 @@ export function requestFields(item) {
 
 export function createProbeController({
   tabs, getTab, addThumbnail, collectCookies, helper, checkSite,
+  getTabContext = null,
   activeTabs = createActiveTabTracker(),
   maxConcurrentPerTab = MAX_CONCURRENT_PROBES_PER_TAB,
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
@@ -34,11 +35,21 @@ export function createProbeController({
     maxConcurrentPerTab,
     maxConcurrentGlobal,
     runProbe: async (tabId, item, { priority, isCancelled, onRequestId }) => {
+      const context = getTabContext ? await getTabContext(tabId).catch(() => null) : null;
+      if (isCancelled()) return null;
       const cookies = await collectCookies({ targetUrl: item.url, pageUrl: item.pageUrl, tabId });
       if (isCancelled()) return null;
+      const payload = {
+        ...requestFields(item),
+        cookies,
+        title: item.source === "stream" ? item.title : null,
+        priority,
+      };
+      if (context?.cookieStoreId !== undefined) payload.cookieStoreId = context.cookieStoreId;
+      if (context?.incognito !== undefined) payload.incognito = context.incognito;
       return helper.request(
         "probe",
-        { ...requestFields(item), cookies, title: item.source === "stream" ? item.title : null, priority },
+        payload,
         { onId: onRequestId },
       );
     },
@@ -120,21 +131,6 @@ export function createProbeController({
     await probeStream(tabId, item);
   }
 
-  async function onHistoryStateUpdated(d) {
-    if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
-    let navGen = null;
-    if (d.frameId === 0) {
-      navGen = nextNavGen++;
-      navGenerations.set(d.tabId, navGen);
-      cancelTab(d.tabId, { source: "site" });
-      tabs.resetSite(d.tabId);
-    }
-    await checkSite(d.tabId, d.frameId, d.url);
-    if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
-      await flushDeferredStreams(d.tabId);
-    }
-  }
-
   // A real same-document route change in a frame. In the main frame this is what develop did for
   // any history update: drop the site rows and site probes, keep the streams (one fetched just
   // before pushState is never requested again), recheck, and release streams if no site is left.
@@ -198,7 +194,6 @@ export function createProbeController({
 
   return {
     onStreamFound,
-    onHistoryStateUpdated,
     onRouteTransition,
     flushDeferredStreams,
     probe,

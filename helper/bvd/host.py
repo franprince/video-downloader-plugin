@@ -1,5 +1,6 @@
 """The native messaging host: read requests from Brave, dispatch, reply."""
 
+import hashlib
 import json
 import logging
 import os
@@ -34,8 +35,64 @@ THUMBNAIL_WORKERS = 4
 WRITER_JOIN_TIMEOUT = 5.0
 
 
+def _hashable_field(value: object) -> object:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _probe_dedup_key(msg: dict) -> tuple | None:
+    """Key for sharing one yt-dlp probe between identical concurrent requests, or None to run alone.
+
+    Runs on the reader loop, so a malformed message must not raise here: it just isn't shared."""
+    try:
+        return _compute_probe_dedup_key(msg)
+    except Exception:  # noqa: BLE001 - e.g. unsortable header values; probe it on its own
+        return None
+
+
+def _compute_probe_dedup_key(msg: dict) -> tuple | None:
+    if bool(msg.get("incognito")):
+        return None
+    url = msg.get("url")
+    if not isinstance(url, str) or not url:
+        return None
+    raw_cookies = msg.get("cookies")
+    if isinstance(raw_cookies, list):
+        canon_cookies: object = sorted(
+            json.dumps(cookie, sort_keys=True, separators=(",", ":"), default=str)
+            for cookie in raw_cookies
+        )
+    else:
+        canon_cookies = raw_cookies
+    raw_headers = msg.get("headers")
+    if isinstance(raw_headers, dict):
+        canon_headers: object = sorted((str(k).lower(), v) for k, v in raw_headers.items())
+    else:
+        canon_headers = raw_headers
+    auth_payload = json.dumps(
+        {
+            "cookies": canon_cookies,
+            "headers": canon_headers,
+            "referer": msg.get("referer"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    auth_digest = hashlib.sha256(auth_payload.encode("utf-8")).hexdigest()
+    return (
+        url,
+        _hashable_field(msg.get("kind")),
+        _hashable_field(msg.get("streamKind")),
+        _hashable_field(msg.get("extractor")),
+        _hashable_field(msg.get("cookieStoreId")),
+        auth_digest,
+    )
+
+
 class _ProbeJob:
-    def __init__(self, msg: dict, key: str):
+    def __init__(self, msg: dict, key: tuple | None):
         self.msg = msg
         self.key = key
         self.waiters: list = [msg.get("id")]
@@ -65,7 +122,7 @@ class Host:
         self._probe_queue: deque[_ProbeJob] = deque()
         self._probe_active = 0
         self._probe_shutdown = False
-        self._in_flight_by_url: dict[str, _ProbeJob] = {}
+        self._in_flight_by_url: dict[tuple, _ProbeJob] = {}
         self._jobs_by_id: dict[object, _ProbeJob] = {}
         self._probe_threads = [
             threading.Thread(target=self._probe_worker, name=f"probe-{i}", daemon=True)
@@ -167,13 +224,12 @@ class Host:
 
     def _submit_probe(self, msg: dict) -> None:
         req_id = msg.get("id")
-        url = msg.get("url")
-        key = url if isinstance(url, str) and url else f"__anon_{req_id}"
+        key = _probe_dedup_key(msg)
         rejected = False
         with self._probe_cond:
             if self._probe_shutdown:
                 rejected = True
-            elif key in self._in_flight_by_url:
+            elif key is not None and key in self._in_flight_by_url:
                 job = self._in_flight_by_url[key]
                 job.waiters.append(req_id)
                 self._jobs_by_id[req_id] = job
@@ -181,7 +237,8 @@ class Host:
                 rejected = True
             else:
                 job = _ProbeJob(msg, key)
-                self._in_flight_by_url[key] = job
+                if key is not None:
+                    self._in_flight_by_url[key] = job
                 self._jobs_by_id[req_id] = job
                 if msg.get("priority"):
                     self._probe_queue.appendleft(job)
@@ -210,7 +267,7 @@ class Host:
                 body = {"ok": False, "error": str(e) or type(e).__name__}
             with self._probe_cond:
                 self._probe_active -= 1
-                if self._in_flight_by_url.get(job.key) is job:
+                if job.key is not None and self._in_flight_by_url.get(job.key) is job:
                     del self._in_flight_by_url[job.key]
                 waiters = list(job.waiters)
                 job.waiters.clear()
@@ -230,7 +287,7 @@ class Host:
                 cancelled = True
                 if not job.waiters:
                     job.cancel_event.set()
-                    if self._in_flight_by_url.get(job.key) is job:
+                    if job.key is not None and self._in_flight_by_url.get(job.key) is job:
                         del self._in_flight_by_url[job.key]
                     if not job.started:
                         try:

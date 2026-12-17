@@ -4,7 +4,6 @@ import http.cookiejar
 import ipaddress
 import logging
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -15,7 +14,7 @@ from pathlib import Path
 from .commands import build_probe_cmd, decode_json_value, parse_json_values, validate_headers
 from .cookiefile import build_cookie_jar, write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary, probe_hls
-from .netguard import is_public_ip, validate_public_url
+from .netguard import is_local_or_private_host, validate_public_url
 from .procgroup import terminate_process_group
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 from .psl_data import PSL_RULES
@@ -134,23 +133,8 @@ def _safe_thumbnail_url(value: object) -> str | None:
         return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
-    hostname = (parsed.hostname or "").lower().rstrip(".")
-    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+    if is_local_or_private_host(parsed.hostname or ""):
         return None
-    bare_host = hostname.split("%", 1)[0]
-    try:
-        ipaddress.ip_address(bare_host)
-    except ValueError:
-        if bare_host.isascii():
-            try:
-                packed = socket.inet_aton(bare_host)
-            except OSError:
-                packed = None
-            if packed is not None and not is_public_ip(str(ipaddress.IPv4Address(packed))):
-                return None
-    else:
-        if not is_public_ip(bare_host):
-            return None
     return url
 
 

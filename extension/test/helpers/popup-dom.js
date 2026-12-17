@@ -279,8 +279,10 @@ export function createFakeDom() {
   list.className = "sections";
   const empty = new FakeElement("section", doc);
   empty.id = "empty";
+  empty.hidden = true;
   const banner = new FakeElement("section", doc);
   banner.id = "banner";
+  banner.hidden = true;
   const bannerMessage = new FakeElement("p", doc);
   bannerMessage.className = "banner-message";
   const bannerFix = new FakeElement("p", doc);

@@ -47,6 +47,27 @@ _OVERLOADED_RESPONSE = (
 class _PayloadTooLargeError(Exception):
     """Raised when an HTTP request body exceeds _MAX_REQUEST_BODY_BYTES."""
 
+
+class _UpstreamFramingError(http.client.HTTPException):
+    """Raised when an upstream HTTP response has invalid or conflicting framing headers."""
+
+
+def _parse_content_length(values: list[str] | None) -> int | None:
+    """Validate RFC 9112 Content-Length header values and return the single canonical integer, or None."""
+    if not values:
+        return None
+    parsed: int | None = None
+    for raw in values:
+        for token in raw.split(","):
+            part = token.strip()
+            if not part or not (part.isascii() and part.isdigit()):
+                raise _UpstreamFramingError("Invalid upstream Content-Length header")
+            value = int(part)
+            if parsed is not None and value != parsed:
+                raise _UpstreamFramingError("Conflicting upstream Content-Length headers")
+            parsed = value
+    return parsed
+
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
     "keep-alive",
@@ -539,15 +560,31 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
                         continue
                     raise
 
+            te_values = resp.headers.get_all("Transfer-Encoding")
+            cl_values = resp.headers.get_all("Content-Length")
+            if te_values and cl_values:
+                raise _UpstreamFramingError("Upstream sent both Transfer-Encoding and Content-Length")
+            parsed_cl = _parse_content_length(cl_values)
+
             has_body = self.command != "HEAD" and resp.status not in (204, 304) and not (100 <= resp.status < 200)
-            content_length = resp.getheader("Content-Length")
-            # Without a Content-Length the client could not tell a cut-off body from a complete
+            valid_length: int | None = None
+            if has_body and not resp.chunked:
+                if resp.length is not None:
+                    if parsed_cl is None or resp.length != parsed_cl:
+                        raise _UpstreamFramingError("Upstream Content-Length mismatch")
+                    valid_length = resp.length
+                elif parsed_cl is not None:
+                    # http.client does not parse RFC 9112 comma-separated identical Content-Length
+                    # (e.g. "5, 5") and leaves resp.length as None with resp.will_close = True.
+                    valid_length = parsed_cl
+
+            # Without a valid Content-Length the client could not tell a cut-off body from a complete
             # one on a close-delimited reply, so re-frame it as chunked: the terminating chunk
             # is only sent once the upstream body has been read to its end.
-            rechunk = has_body and content_length is None and self.request_version != "HTTP/1.0"
+            rechunk = has_body and valid_length is None and self.request_version != "HTTP/1.0"
             response_self_delimited = (
                 not (100 <= resp.status < 200)
-                and (not has_body or content_length is not None or rechunk)
+                and (not has_body or valid_length is not None or rechunk)
             )
             keep_client_alive = client_wants_keepalive and response_self_delimited
 
@@ -555,23 +592,42 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             resp_conn_tokens = _connection_header_tokens(resp.headers, _PROXY_CONNECTION_HEADERS)
             resp_hop_by_hop = _HOP_BY_HOP_HEADERS | resp_conn_tokens
             for name, value in resp.getheaders():
-                if name.lower() in resp_hop_by_hop:
+                lower = name.lower()
+                if lower in resp_hop_by_hop or lower == "content-length":
                     continue
                 self.send_header(name, value)
+            if has_body and valid_length is not None:
+                self.send_header("Content-Length", str(valid_length))
+            elif not has_body and parsed_cl is not None and (self.command == "HEAD" or resp.status == 304):
+                self.send_header("Content-Length", str(parsed_cl))
             if rechunk:
                 self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "keep-alive" if keep_client_alive else "close")
             self.end_headers()
 
             if has_body:
+                bytes_written = 0
+                bounded_without_resp_length = valid_length is not None and resp.length is None
                 while True:
-                    chunk = resp.read(_RELAY_CHUNK_BYTES)
+                    if bounded_without_resp_length:
+                        remaining = valid_length - bytes_written
+                        if remaining <= 0:
+                            break
+                        chunk = resp.read(min(_RELAY_CHUNK_BYTES, remaining))
+                    else:
+                        chunk = resp.read(_RELAY_CHUNK_BYTES)
                     if not chunk:
                         break
+                    if valid_length is not None:
+                        if bytes_written + len(chunk) > valid_length:
+                            raise http.client.HTTPException("Upstream response body exceeded Content-Length")
+                        bytes_written += len(chunk)
                     if rechunk:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     else:
                         self.wfile.write(chunk)
+                if valid_length is not None and bytes_written != valid_length:
+                    raise http.client.IncompleteRead(b"", valid_length - bytes_written)
                 if not resp.chunked and resp.length not in (None, 0):
                     raise http.client.IncompleteRead(b"", resp.length)
                 if rechunk:

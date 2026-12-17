@@ -8,17 +8,24 @@ export function createDownloadController({
   downloads,
   helper,
   collectCookies,
+  resolveTabContext = null,
   isIncognitoTab = async () => false,
   randomUUID = () => crypto.randomUUID(),
 }) {
   const launches = new Map(); // downloadId -> { phase: "preparing" | "dispatched", cancelled: boolean }
 
-  async function launch(request, tabId) {
+  async function launch(request, tabId, { verifyStore = false } = {}) {
     const entry = { phase: request.useCookies ? "preparing" : "dispatched", cancelled: false };
     launches.set(request.downloadId, entry);
     try {
       const cookies = request.useCookies
-        ? await collectCookies({ targetUrl: request.url, pageUrl: request.pageUrl, tabId })
+        ? await collectCookies({
+          targetUrl: request.url,
+          pageUrl: request.pageUrl,
+          tabId,
+          cookieStoreId: request.cookieStoreId,
+          verifyStore,
+        })
         : [];
       if (entry.cancelled) return;
       entry.phase = "dispatched";
@@ -39,7 +46,12 @@ export function createDownloadController({
 
   async function startDownload(tabId, key, height) {
     if (!tabs.get(tabId, key)?.info) return null;
-    const incognito = await isIncognitoTab(tabId);
+    const context = resolveTabContext
+      ? await Promise.resolve().then(() => resolveTabContext(tabId)).catch(() => null)
+      : null;
+    const incognito = typeof context?.incognito === "boolean"
+      ? context.incognito
+      : Boolean(await isIncognitoTab(tabId));
     // From here to create() there is no await, so two quick clicks can't both pass the check.
     const item = tabs.get(tabId, key);
     if (!item?.info) return null;
@@ -54,6 +66,12 @@ export function createDownloadController({
       height: height ?? null,
       useCookies: !!item.info.useCookies,
     };
+    if (resolveTabContext) {
+      request.cookieStoreId = context?.cookieStoreId ?? null;
+      if (typeof context?.incognito === "boolean") {
+        request.incognito = context.incognito;
+      }
+    }
     const displayHeight = resolveDownloadHeight(item, height);
     const download = downloads.create({ item, tabId, height: displayHeight, incognito, request });
     launch(request, tabId);
@@ -96,7 +114,7 @@ export function createDownloadController({
       incognito: Boolean(old.incognito),
       request,
     });
-    launch(request, old.tabId);
+    launch(request, old.tabId, { verifyStore: true });
     return download;
   }
 

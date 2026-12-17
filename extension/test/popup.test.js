@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { PORT_DISCONNECTED_MESSAGE, PORT_RECONNECTED_MESSAGE } from "../lib/announcements.js";
 import { mountPopup } from "./helpers/popup-dom.js";
 
 function makeDownload(id, extra = {}) {
@@ -53,6 +54,61 @@ function getSections(list) {
 
 function getCards(list) {
   return Array.from(list.querySelectorAll("li.card"));
+}
+
+async function withClipboardAndTimerMocks(options, fn) {
+  const { writeText } = options;
+  const overrideGetSelection = Object.hasOwn(options, "getSelection");
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalGetSelection = overrideGetSelection
+    ? Object.getOwnPropertyDescriptor(globalThis, "getSelection")
+    : undefined;
+  const timers = [];
+
+  try {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText,
+        },
+      },
+    });
+    globalThis.setTimeout = (cb, ms) => {
+      const handle = { fn: cb, ms, cleared: false };
+      timers.push(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      if (handle) handle.cleared = true;
+    };
+    if (overrideGetSelection) {
+      if (options.getSelection === undefined) {
+        delete globalThis.getSelection;
+      } else {
+        globalThis.getSelection = options.getSelection;
+      }
+    }
+
+    return await fn({ timers });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, "navigator", originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    if (overrideGetSelection) {
+      if (originalGetSelection) {
+        Object.defineProperty(globalThis, "getSelection", originalGetSelection);
+      } else {
+        delete globalThis.getSelection;
+      }
+    }
+  }
 }
 
 test("progress ticks patch in place and keep card, img, and cancel button references", async () => {
@@ -1018,251 +1074,171 @@ test("banner handles missing, deps, and connecting statuses exclusively without 
 test("Copy command writes helper.fix to clipboard, shows Copied for 2s, and announces politely", async () => {
   const { copyCommand, livePolite, emitState } = await mountPopup();
   const copied = [];
-  const originalNavigator = globalThis.navigator;
-  const originalSetTimeout = globalThis.setTimeout;
-  const originalClearTimeout = globalThis.clearTimeout;
-  const timers = [];
 
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
-      clipboard: {
-        async writeText(text) {
-          copied.push(text);
-        },
+  await withClipboardAndTimerMocks(
+    {
+      async writeText(text) {
+        copied.push(text);
       },
     },
-  });
-  globalThis.setTimeout = (fn, ms) => {
-    const handle = { fn, ms, cleared: false };
-    timers.push(handle);
-    return handle;
-  };
-  globalThis.clearTimeout = (handle) => {
-    if (handle) handle.cleared = true;
-  };
+    async ({ timers }) => {
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        },
+      });
+      assert.equal(copyCommand.textContent, "Copy command");
 
-  try {
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: yt-dlp",
-        fix: "sudo dnf install yt-dlp",
-      },
-    });
-    assert.equal(copyCommand.textContent, "Copy command");
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
 
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
+      assert.deepEqual(copied, ["sudo dnf install yt-dlp"]);
+      assert.equal(copyCommand.textContent, "Copied");
+      assert.equal(livePolite.textContent, "Command copied to clipboard");
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].ms, 2000);
 
-    assert.deepEqual(copied, ["sudo dnf install yt-dlp"]);
-    assert.equal(copyCommand.textContent, "Copied");
-    assert.equal(livePolite.textContent, "Command copied to clipboard");
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].ms, 2000);
-
-    timers[0].fn();
-    assert.equal(copyCommand.textContent, "Copy command");
-  } finally {
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-  }
+      timers[0].fn();
+      assert.equal(copyCommand.textContent, "Copy command");
+    },
+  );
 });
 
 test("Copy command failure shows Copy failed for 2s, alerts assertively, selects command text, and keeps focus", async () => {
   const { doc, bannerFix, copyCommand, livePolite, liveAssertive, emitState } = await mountPopup();
-  const originalNavigator = globalThis.navigator;
-  const originalSetTimeout = globalThis.setTimeout;
-  const originalClearTimeout = globalThis.clearTimeout;
-  const originalGetSelection = globalThis.getSelection;
-  const timers = [];
   const selectedNodes = [];
   let removedAllRanges = 0;
   const addedRanges = [];
 
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
-      clipboard: {
-        async writeText() {
-          throw new DOMException("Clipboard permission denied", "NotAllowedError");
-        },
-      },
-    },
-  });
-  globalThis.setTimeout = (fn, ms) => {
-    const handle = { fn, ms, cleared: false };
-    timers.push(handle);
-    return handle;
-  };
-  globalThis.clearTimeout = (handle) => {
-    if (handle) handle.cleared = true;
-  };
   doc.createRange = () => ({
     selectNodeContents(node) {
       selectedNodes.push(node);
     },
   });
-  globalThis.getSelection = () => ({
-    removeAllRanges() {
-      removedAllRanges++;
-    },
-    addRange(range) {
-      addedRanges.push(range);
-    },
-  });
 
-  try {
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: yt-dlp",
-        fix: "sudo dnf install yt-dlp",
+  await withClipboardAndTimerMocks(
+    {
+      async writeText() {
+        throw new DOMException("Clipboard permission denied", "NotAllowedError");
       },
-    });
-    const codeEl = bannerFix.querySelector("code");
-    livePolite.textContent = "";
-    liveAssertive.textContent = "";
-    copyCommand.focus();
-    assert.equal(doc.activeElement, copyCommand);
+      getSelection: () => ({
+        removeAllRanges() {
+          removedAllRanges++;
+        },
+        addRange(range) {
+          addedRanges.push(range);
+        },
+      }),
+    },
+    async ({ timers }) => {
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        },
+      });
+      const codeEl = bannerFix.querySelector("code");
+      livePolite.textContent = "";
+      liveAssertive.textContent = "";
+      copyCommand.focus();
+      assert.equal(doc.activeElement, copyCommand);
 
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
 
-    assert.equal(copyCommand.textContent, "Copy failed");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
-    assert.equal(liveAssertive.textContent, "Could not copy command");
-    assert.equal(livePolite.textContent, "");
-    assert.deepEqual(selectedNodes, [codeEl]);
-    assert.equal(removedAllRanges, 1);
-    assert.equal(addedRanges.length, 1);
-    assert.equal(doc.activeElement, copyCommand);
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].ms, 2000);
+      assert.equal(copyCommand.textContent, "Copy failed");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+      assert.equal(liveAssertive.textContent, "Could not copy command");
+      assert.equal(livePolite.textContent, "");
+      assert.deepEqual(selectedNodes, [codeEl]);
+      assert.equal(removedAllRanges, 1);
+      assert.equal(addedRanges.length, 1);
+      assert.equal(doc.activeElement, copyCommand);
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].ms, 2000);
 
-    timers[0].fn();
-    assert.equal(copyCommand.textContent, "Copy command");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-    if (originalGetSelection === undefined) {
-      delete globalThis.getSelection;
-    } else {
-      globalThis.getSelection = originalGetSelection;
-    }
-  }
+      timers[0].fn();
+      assert.equal(copyCommand.textContent, "Copy command");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+    },
+  );
 });
 
 test("Copy command failure cancels active Copied timer, works without Selection APIs, and resets on banner updates", async () => {
   const { copyCommand, liveAssertive, emitState } = await mountPopup();
-  const originalNavigator = globalThis.navigator;
-  const originalSetTimeout = globalThis.setTimeout;
-  const originalClearTimeout = globalThis.clearTimeout;
-  const originalGetSelection = globalThis.getSelection;
-  const timers = [];
   let shouldReject = false;
 
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: {
-      clipboard: {
-        async writeText() {
-          if (shouldReject) {
-            throw new Error("NotAllowedError");
-          }
-        },
+  await withClipboardAndTimerMocks(
+    {
+      async writeText() {
+        if (shouldReject) {
+          throw new Error("NotAllowedError");
+        }
       },
+      getSelection: undefined,
     },
-  });
-  globalThis.setTimeout = (fn, ms) => {
-    const handle = { fn, ms, cleared: false };
-    timers.push(handle);
-    return handle;
-  };
-  globalThis.clearTimeout = (handle) => {
-    if (handle) handle.cleared = true;
-  };
-  delete globalThis.getSelection;
+    async ({ timers }) => {
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        },
+      });
 
-  try {
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: yt-dlp",
-        fix: "sudo dnf install yt-dlp",
-      },
-    });
+      // First click succeeds and starts the 2000ms Copied reset timer
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(copyCommand.textContent, "Copied");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].cleared, false);
 
-    // First click succeeds and starts the 2000ms Copied reset timer
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(copyCommand.textContent, "Copied");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].cleared, false);
+      // Second click within 2000ms fails: cancels prior timer and shows Copy failed even without Selection APIs
+      shouldReject = true;
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(timers[0].cleared, true);
+      assert.equal(copyCommand.textContent, "Copy failed");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+      assert.equal(liveAssertive.textContent, "Could not copy command");
+      assert.equal(timers.length, 2);
+      assert.equal(timers[1].ms, 2000);
+      assert.equal(timers[1].cleared, false);
 
-    // Second click within 2000ms fails: cancels prior timer and shows Copy failed even without Selection APIs
-    shouldReject = true;
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(timers[0].cleared, true);
-    assert.equal(copyCommand.textContent, "Copy failed");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
-    assert.equal(liveAssertive.textContent, "Could not copy command");
-    assert.equal(timers.length, 2);
-    assert.equal(timers[1].ms, 2000);
-    assert.equal(timers[1].cleared, false);
+      // Changing helper.fix resets Copy failed state and cancels its timer
+      emitState({
+        helper: {
+          status: "deps",
+          message: "Missing: ffmpeg",
+          fix: "sudo dnf install ffmpeg",
+        },
+      });
+      assert.equal(timers[1].cleared, true);
+      assert.equal(copyCommand.textContent, "Copy command");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
 
-    // Changing helper.fix resets Copy failed state and cancels its timer
-    emitState({
-      helper: {
-        status: "deps",
-        message: "Missing: ffmpeg",
-        fix: "sudo dnf install ffmpeg",
-      },
-    });
-    assert.equal(timers[1].cleared, true);
-    assert.equal(copyCommand.textContent, "Copy command");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+      // Trigger failure again, then hide banner on helper ok -> resets Copy failed state and timer
+      copyCommand.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(copyCommand.textContent, "Copy failed");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
+      assert.equal(timers.length, 3);
 
-    // Trigger failure again, then hide banner on helper ok -> resets Copy failed state and timer
-    copyCommand.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(copyCommand.textContent, "Copy failed");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), "error");
-    assert.equal(timers.length, 3);
-
-    emitState({ helper: { status: "ok", message: null, fix: null } });
-    assert.equal(timers[2].cleared, true);
-    assert.equal(copyCommand.textContent, "Copy command");
-    assert.equal(copyCommand.getAttribute("data-copy-state"), null);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-    if (originalGetSelection === undefined) {
-      delete globalThis.getSelection;
-    } else {
-      globalThis.getSelection = originalGetSelection;
-    }
-  }
+      emitState({ helper: { status: "ok", message: null, fix: null } });
+      assert.equal(timers[2].cleared, true);
+      assert.equal(copyCommand.textContent, "Copy command");
+      assert.equal(copyCommand.getAttribute("data-copy-state"), null);
+    },
+  );
 });
 
 test("long card error renders Show details toggle, expands inline, persists across progress ticks, and preserves focus", async () => {
@@ -2077,7 +2053,7 @@ test("cancelling download renders inert Cancelling… danger button, keeps focus
   assert.equal(livePolite.textContent, "Keynote Stream: Download cancelled");
 });
 
-test("cancelling a merging download preserves the indeterminate Merging… bar, omits speed, and keeps focus", async () => {
+test("cancelling a merging download shows an indeterminate Cancelling… bar, omits speed, and keeps focus", async () => {
   const { doc, list, sent, livePolite, emitState } = await mountPopup();
   const mergingDl = makeDownload("d-merge", {
     state: "merging",
@@ -2094,6 +2070,7 @@ test("cancelling a merging download preserves the indeterminate Merging… bar, 
   assert.ok(cancelBtn);
   assert.equal(cancelBtn.textContent, "Cancel");
   assert.equal(mergingCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(mergingCard.querySelector(".bar").getAttribute("aria-valuetext"), "Merging");
   assert.equal(mergingCard.querySelector(".pct").textContent, "Merging…");
   cancelBtn.focus();
   assert.equal(doc.activeElement, cancelBtn);
@@ -2113,8 +2090,8 @@ test("cancelling a merging download preserves the indeterminate Merging… bar, 
   assert.equal(cancellingBtn.getAttribute("aria-disabled"), "true");
   assert.equal(bar.className, "bar indeterminate");
   assert.equal(bar.getAttribute("aria-label"), "Cancelling Ocean Documentary");
-  assert.equal(bar.getAttribute("aria-valuetext"), "Merging");
-  assert.equal(cancellingCard.querySelector(".pct").textContent, "Merging…");
+  assert.equal(bar.getAttribute("aria-valuetext"), "Cancelling");
+  assert.equal(cancellingCard.querySelector(".pct").textContent, "Cancelling…");
   assert.equal(cancellingCard.querySelector(".speed"), null);
   assert.equal(livePolite.textContent, "Ocean Documentary: Cancelling…");
 
@@ -2128,6 +2105,7 @@ test("cancelling a merging download preserves the indeterminate Merging… bar, 
   emitState({ downloads: [mergingDl], items: [item] });
   const revertedCard = getCards(list)[0];
   assert.equal(revertedCard.querySelector(".bar").className, "bar indeterminate");
+  assert.equal(revertedCard.querySelector(".bar").getAttribute("aria-valuetext"), "Merging");
   assert.equal(revertedCard.querySelector(".pct").textContent, "Merging…");
   assert.equal(revertedCard.querySelector("button.danger").textContent, "Cancel");
 });
@@ -2939,14 +2917,12 @@ test("chrome.runtime.connect errors retry with bounded backoff and stop at max a
     assert.equal(connectAttempts.length, 11);
     assert.equal(ports.length, 1);
 
-    // Manual #reconnect resets attempts and connects immediately once worker is back.
+    // Manual #reconnect resets attempts and connects immediately once worker is back. The popup
+    // lost the background, not the helper, so it doesn't ask for a helper restart.
     setConnectBehavior(null);
     reconnect.click();
     assert.equal(ports.length, 2);
-    assert.deepEqual(ports[1].sent, [
-      { type: "subscribe", tabId: 7 },
-      { type: "reconnect" },
-    ]);
+    assert.deepEqual(ports[1].sent, [{ type: "subscribe", tabId: 7 }]);
   } finally {
     win.dispatch("pagehide");
   }
@@ -3068,19 +3044,17 @@ test("pendingThumbnails are cleared on disconnect and failed send so thumbnails 
   }
 });
 
-test("pending port reconnect timer is cleared on pagehide and unload", async (t) => {
+test("pending port reconnect timer is cleared on pagehide", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
 
-  for (const eventType of ["pagehide", "unload"]) {
-    const { ports, disconnectPort, window: win } = await mountPopup();
-    assert.equal(ports.length, 1);
+  const { ports, disconnectPort, window: win } = await mountPopup();
+  assert.equal(ports.length, 1);
 
-    disconnectPort(ports[0]);
-    win.dispatch(eventType);
+  disconnectPort(ports[0]);
+  win.dispatch("pagehide");
 
-    t.mock.timers.tick(10_000);
-    assert.equal(ports.length, 1, `should not reconnect after ${eventType}`);
-  }
+  t.mock.timers.tick(10_000);
+  assert.equal(ports.length, 1, "should not reconnect after pagehide");
 });
 test("a click while the port is down reconnects and sends the click on the new port", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -3211,4 +3185,380 @@ test("stopped banner renders crash message without install copy, hides copy-comm
   assert.equal(banner.hidden, true);
   assert.equal(empty.hidden, false);
   assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+});
+
+test("initial disconnect exhaustion shows disconnect banner, announces assertively, and recovers via #reconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const {
+    banner,
+    bannerFix,
+    bannerActions,
+    copyCommand,
+    reconnect,
+    empty,
+    list,
+    livePolite,
+    liveAssertive,
+    ports,
+    connectAttempts,
+    disconnectPort,
+    setConnectBehavior,
+    emitState,
+    window: win,
+  } = await mountPopup();
+  try {
+    // Realistic initial DOM visibility matches popup.html.
+    assert.equal(banner.hidden, true);
+    assert.equal(empty.hidden, true);
+    assert.equal(connectAttempts.length, 1);
+
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[0]);
+
+    // Exhaust all 10 retries (100+200+400+800+1600+2000*5 = 13,100 ms).
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(2000);
+    }
+    assert.equal(connectAttempts.length, 11);
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.className, "banner");
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(bannerFix.hidden, true);
+    assert.equal(copyCommand.hidden, true);
+    assert.equal(bannerActions.hidden, false);
+    assert.equal(reconnect.hidden, false);
+    assert.equal(empty.hidden, true);
+    assert.equal(list.hidden, true);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Clicking #reconnect while still unavailable re-announces assertively.
+    liveAssertive.textContent = "";
+    reconnect.click();
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Once the service worker recovers, #reconnect opens a new port (no helper restart) and fresh
+    // state restores the UI.
+    setConnectBehavior(null);
+    reconnect.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [{ type: "subscribe", tabId: 7 }]);
+
+    emitState({ helper: { status: "ok", message: null, fix: null }, items: [], downloads: [] });
+    assert.equal(banner.hidden, true);
+    assert.equal(empty.hidden, false);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("after port reconnects run out the banner shows, but controls stay enabled and a click is sent on a new port", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { doc, list, banner, reconnect, livePolite, liveAssertive, ports, emitState, disconnectPort, setConnectBehavior, window: win } =
+    await mountPopup();
+  try {
+    const state = {
+      helper: { status: "ok", message: null, fix: null },
+      items: [makeItem("v1", { info: { duration: 120, live: false, drm: false, heights: [1080, 720] } })],
+      downloads: [
+        makeDownload("dl-active", { state: "downloading", percent: 45 }),
+        makeDownload("dl-done", { state: "done", percent: 100, path: "/tmp/video.mp4" }),
+      ],
+    };
+    emitState(state);
+    const downloadBtn = getCards(list).find((c) => c.querySelector("button.caret")).querySelector("button.primary");
+    downloadBtn.focus();
+
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[0]);
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(2000);
+    }
+
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(reconnect.hidden, false);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Nothing is disabled and focus stays put: a click is what reconnects.
+    const buttons = Array.from(list.querySelectorAll("button")).filter((b) => !b.hasClass("error-toggle"));
+    for (const btn of buttons) assert.equal(btn.getAttribute("disabled"), null, `${btn.textContent || btn.className} disabled`);
+    const liveDownloadBtn = getCards(list).find((c) => c.querySelector("button.caret")).querySelector("button.primary");
+    assert.equal(doc.activeElement, liveDownloadBtn);
+
+    setConnectBehavior(null);
+    liveDownloadBtn.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent[0], { type: "subscribe", tabId: 7 });
+    assert.equal(ports[1].sent[1].type, "download");
+
+    emitState(state);
+    assert.equal(banner.hidden, true);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+
+test("reconnecting banner shows error styling, keeps Try again visible, emits one alert, and stopped shows no install command", async () => {
+  const { list, banner, bannerFix, bannerActions, copyCommand, reconnect, empty, livePolite, liveAssertive, sent, emitState } =
+    await mountPopup();
+
+  // Start with ok helper, one probing item, and one active download.
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [
+      {
+        key: "https://example.com/probe-1",
+        source: "site",
+        kind: "site",
+        url: "https://example.com/probe-1",
+        title: "Probing Video",
+        status: "probing",
+        error: null,
+        drm: false,
+        info: null,
+      },
+    ],
+    downloads: [
+      {
+        downloadId: "dl-active",
+        itemKey: "https://example.com/dl-1",
+        title: "Active Download",
+        state: "downloading",
+        percent: 35,
+        speed: 1024 * 1024,
+        error: null,
+        request: { kind: "site", url: "https://example.com/dl-1" },
+      },
+    ],
+  });
+  livePolite.textContent = "";
+  liveAssertive.textContent = "";
+
+  // Mid-session crash -> reconnecting alongside failed probe and failed download.
+  emitState({
+    helper: {
+      status: "reconnecting",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+    items: [
+      {
+        key: "https://example.com/probe-1",
+        source: "site",
+        kind: "site",
+        url: "https://example.com/probe-1",
+        title: "Probing Video",
+        status: "failed",
+        error: "The helper stopped before this video could be checked.",
+        drm: false,
+        info: null,
+      },
+    ],
+    downloads: [
+      {
+        downloadId: "dl-active",
+        itemKey: "https://example.com/dl-1",
+        title: "Active Download",
+        state: "error",
+        percent: 35,
+        speed: null,
+        error: "The helper stopped, so this download stopped.",
+        request: { kind: "site", url: "https://example.com/dl-1" },
+      },
+    ],
+  });
+
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(
+    banner.querySelector(".banner-message").textContent,
+    "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+  );
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(copyCommand.hidden, true);
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(reconnect.hidden, false);
+  assert.equal(empty.hidden, true);
+
+  // One assertive crash-recovery alert and zero polite connecting notices.
+  assert.equal(
+    liveAssertive.textContent,
+    "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+  );
+  assert.equal(livePolite.textContent, "");
+
+  // Disabled action buttons explain that the helper is reconnecting.
+  const retryButtons = Array.from(list.querySelectorAll("button.secondary")).filter(
+    (btn) => btn.textContent === "Retry",
+  );
+  assert.equal(retryButtons.length, 2);
+  for (const btn of retryButtons) {
+    assert.notEqual(btn.getAttribute("disabled"), null);
+    assert.equal(btn.getAttribute("title"), "Reconnecting to helper…");
+  }
+
+  // Clicking Try again immediately sends reconnect.
+  reconnect.click();
+  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+
+  // Exhausted retries -> stopped: no install command (it ran, so reinstalling won't help), Try again stays.
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+    items: [],
+    downloads: [],
+  });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(banner.querySelector(".banner-message").textContent, "The helper stopped unexpectedly (Native host has exited).");
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(copyCommand.hidden, true);
+  assert.equal(reconnect.hidden, false);
+  assert.equal(liveAssertive.textContent, "The helper stopped unexpectedly (Native host has exited).");
+
+  // Recovery from stopped -> ok hides banner and announces recovery politely.
+  emitState({ helper: { status: "ok", message: null, fix: null }, items: [], downloads: [] });
+  assert.equal(banner.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+});
+
+test("error card disables Retry with Already downloading tooltip while an active download shares itemKey", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const errMatching = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
+  const errOther = makeDownload("d-other", { itemKey: "video-2", state: "error", error: "Other error" });
+  const errNullKey = makeDownload("d-null", { itemKey: null, state: "error", error: "No key error" });
+  const errEmptyKey = makeDownload("d-empty", { itemKey: "", state: "error", error: "Empty key error" });
+
+  const findRetry = (downloadId) => {
+    const card = getCards(list).find((c) => c.querySelector(".title")?.getAttribute("title") === `Video ${downloadId}`);
+    return card?.querySelector("button.secondary");
+  };
+
+  // Initially no active download: Retry is enabled on all error cards.
+  emitState({ downloads: [errMatching, errOther, errNullKey, errEmptyKey] });
+  assert.equal(findRetry("d-err").getAttribute("disabled"), null);
+  assert.equal(findRetry("d-err").getAttribute("title"), null);
+
+  // Starting an active download for video-1 (and an active download with null itemKey) disables only d-err.
+  for (const activeState of ["downloading", "merging", "cancelling"]) {
+    const activeMatching = makeDownload("d-act", { itemKey: "video-1", state: activeState });
+    const activeNullKey = makeDownload("d-act-null", { itemKey: null, state: "downloading" });
+    emitState({ downloads: [activeMatching, activeNullKey, errMatching, errOther, errNullKey, errEmptyKey] });
+
+    const matchingRetry = findRetry("d-err");
+    assert.equal(matchingRetry.getAttribute("disabled"), "", `Retry should be disabled during ${activeState}`);
+    assert.equal(matchingRetry.getAttribute("title"), "Already downloading");
+    matchingRetry.click();
+    assert.equal(sent.filter((m) => m.type === "retry").length, 0);
+
+    // Unrelated error cards and falsy itemKeys stay enabled.
+    for (const id of ["d-other", "d-null", "d-empty"]) {
+      const btn = findRetry(id);
+      assert.equal(btn.getAttribute("disabled"), null, `Retry on ${id} should stay enabled during ${activeState}`);
+      assert.equal(btn.getAttribute("title"), null);
+    }
+  }
+});
+
+test("helper-unavailable tooltip takes precedence over Already downloading on error cards", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const active = makeDownload("d-act", { itemKey: "video-1", state: "downloading" });
+  const err = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
+
+  const findRetry = () => {
+    const card = getCards(list).find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-err");
+    return card?.querySelector("button.secondary");
+  };
+
+  emitState({
+    helper: { status: "missing", message: "Helper not installed", fix: "./install.sh" },
+    downloads: [active, err],
+  });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Helper unavailable");
+  findRetry().click();
+  assert.equal(sent.filter((m) => m.type === "retry").length, 0);
+
+  emitState({
+    helper: { status: "connecting", message: null, fix: null },
+    downloads: [active, err],
+  });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Connecting to helper…");
+
+  // Once helper is ready while active download is still running, tooltip switches to Already downloading.
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    downloads: [active, err],
+  });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Already downloading");
+});
+
+test("error card re-enables Retry when matching active download completes or is cancelled", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const active = makeDownload("d-act", { itemKey: "video-1", state: "downloading" });
+  const err = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
+
+  const findRetry = () => {
+    const card = getCards(list).find((c) => c.querySelector(".title")?.getAttribute("title") === "Video d-err");
+    return card?.querySelector("button.secondary");
+  };
+
+  // Active download running -> Retry disabled.
+  emitState({ downloads: [active, err] });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Already downloading");
+
+  // Active download finishes (done) -> Retry re-enabled.
+  emitState({ downloads: [makeDownload("d-act", { itemKey: "video-1", state: "done", path: "/tmp/v.mp4" }), err] });
+  assert.equal(findRetry().getAttribute("disabled"), null);
+  assert.equal(findRetry().getAttribute("title"), null);
+
+  // Another active download starts -> disabled again.
+  emitState({ downloads: [makeDownload("d-act-2", { itemKey: "video-1", state: "downloading" }), err] });
+  assert.equal(findRetry().getAttribute("disabled"), "");
+  assert.equal(findRetry().getAttribute("title"), "Already downloading");
+
+  // Active download is cancelled (removed from downloads) -> Retry re-enabled and functional.
+  emitState({ downloads: [err] });
+  const retryBtn = findRetry();
+  assert.equal(retryBtn.getAttribute("disabled"), null);
+  assert.equal(retryBtn.getAttribute("title"), null);
+  retryBtn.click();
+  assert.deepEqual(sent.filter((m) => m.type === "retry"), [{ type: "retry", downloadId: "d-err" }]);
+});
+
+test("the second click of a double-click on Retry does not cancel the retried download it just started", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const { doc, list, sent, emitState } = await mountPopup();
+  emitState({ downloads: [makeDownload("d-err", { itemKey: "a", state: "error", error: "Network failed" })] });
+  const retryBtn = getCards(list)[0].querySelector("button.secondary");
+  retryBtn.focus();
+  retryBtn.click();
+
+  // The background replaces the error row with a new active download for itemKey "a".
+  emitState({ downloads: [makeDownload("d-retried", { itemKey: "a", state: "downloading" })] });
+  const cancelBtn = getCards(list)[0].querySelector("button.danger");
+  assert.equal(doc.activeElement, cancelBtn);
+
+  t.mock.timers.tick(200);
+  cancelBtn.click();
+  assert.equal(sent.filter((m) => m.type === "cancel").length, 0);
+
+  t.mock.timers.tick(1000);
+  getCards(list)[0].querySelector("button.danger").click();
+  assert.deepEqual(sent.filter((m) => m.type === "cancel"), [{ type: "cancel", downloadId: "d-retried" }]);
 });

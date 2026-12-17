@@ -112,6 +112,26 @@ def is_public_ip(addr: str) -> bool:
     )
 
 
+def is_local_or_private_host(host: str) -> bool:
+    """Return True if host is empty, localhost/.localhost, or a non-public IP literal."""
+    host_no_dot = host.lower().rstrip(".")
+    if not host_no_dot or host_no_dot == "localhost" or host_no_dot.endswith(".localhost"):
+        return True
+    bare_host = host_no_dot.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(bare_host)
+    except ValueError:
+        if bare_host.isascii():
+            try:
+                packed = socket.inet_aton(bare_host)
+            except OSError:
+                packed = None
+            if packed is not None and not is_public_ip(str(ipaddress.IPv4Address(packed))):
+                return True
+        return False
+    return not is_public_ip(bare_host)
+
+
 def validate_public_url(
     url: str,
     *,

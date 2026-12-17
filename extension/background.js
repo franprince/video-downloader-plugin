@@ -2,7 +2,7 @@
 // keeps the badge up to date, and relays between the popup and the native helper.
 
 import { createActiveTabTracker } from "./lib/active-tabs.js";
-import { createCookieStoreCache } from "./lib/cookie-store.js";
+import { createCookieCollector, createCookieStoreCache } from "./lib/cookie-store.js";
 import { createDownloadController } from "./lib/download-controller.js";
 import { DownloadStore, selectDownloadStorage } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
@@ -16,9 +16,10 @@ import {
   buildPopupState,
   createBadgeUpdater,
   createPopupMessageHandler,
+  createPopupPortConnector,
 } from "./lib/popup-state.js";
 import { createProbeController } from "./lib/probe.js";
-import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
+import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
@@ -181,19 +182,26 @@ async function cookieStoreId(tabId) {
   return cookieStoreCache.get(tabId);
 }
 
-async function collectCookies({ targetUrl, pageUrl, tabId }) {
-  const urls = cookieUrlsForRequest({ targetUrl, pageUrl });
-  if (!urls.length) return [];
-  const storeId = await cookieStoreId(tabId);
-  const lists = await Promise.all(
-    urls.map((url) => chrome.cookies.getAll(storeId != null ? { url, storeId } : { url }).catch(() => [])),
-  );
-  return wireCookies(lists.flat(), { targetUrl, pageUrl });
+async function resolveTabContext(tabId) {
+  const [storeId, tab] = await Promise.all([
+    cookieStoreId(tabId),
+    chrome.tabs.get(tabId).catch(() => null),
+  ]);
+  return {
+    cookieStoreId: storeId ?? null,
+    incognito: typeof tab?.incognito === "boolean" ? tab.incognito : null,
+  };
 }
+
+const collectCookies = createCookieCollector({
+  cookieStoreCache,
+  getAllCookies: (details) => chrome.cookies.getAll(details),
+});
 
 const probeController = createProbeController({
   tabs,
   getTab: (tabId) => chrome.tabs.get(tabId),
+  getTabContext: resolveTabContext,
   activeTabs,
   addThumbnail,
   collectCookies,
@@ -238,15 +246,7 @@ const downloadController = createDownloadController({
   downloads,
   helper,
   collectCookies,
-  // Private-window downloads are kept out of storage (see DownloadStore).
-  isIncognitoTab: async (tabId) => {
-    if (tabId == null) return false;
-    try {
-      return Boolean((await chrome.tabs.get(tabId))?.incognito);
-    } catch {
-      return false;
-    }
-  },
+  resolveTabContext,
 });
 
 downloads.onChange((change) => {
@@ -284,23 +284,22 @@ const handlePopup = createPopupMessageHandler({
   inIncognitoContext,
 });
 
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== "popup") return;
-  popups.set(port, null);
-  port.onDisconnect.addListener(() => popups.delete(port));
-  port.onMessage.addListener((msg) => {
-    Promise.resolve(handlePopup(port, msg)).catch((e) => console.error("popup message failed", e));
-  });
+const downloadsReady = downloads.load().catch((e) => {
+  console.error("loading downloads failed", e);
 });
+
+const onPopupConnect = createPopupPortConnector({
+  popups,
+  handlePopup,
+  ready: downloadsReady,
+});
+
+chrome.runtime.onConnect.addListener(onPopupConnect);
 
 // ---------------------------------------------------------------- start
 
 async function start() {
-  try {
-    await downloads.load();
-  } catch (e) {
-    console.error("loading downloads failed", e);
-  }
+  await downloadsReady;
   activeTabs.syncActiveTabs().catch(() => {});
   startHelper();
 }
