@@ -1,11 +1,18 @@
 // Download rows (Download shape: see the plan's Shared contracts). The helper owns the
 // running downloads; this mirrors their state for the popup and remembers finished ones.
 
-import { requestFields } from "./probe.js";
-
 const STORAGE_KEY = "downloads";
 const KEEP_FINISHED = 20;
+const ACTIVE = new Set(["downloading", "merging", "cancelling"]);
 const FINISHED = new Set(["done", "error"]);
+// Shown after a browser restart, but also after the extension is reloaded or updated.
+const INTERRUPTED_ERROR = "This download was interrupted before it finished.";
+
+function serializeForStorage(download) {
+  if (!("cancellingFrom" in download)) return download;
+  const { cancellingFrom, ...rest } = download;
+  return rest;
+}
 
 export function resolveDownloadHeight(item, height) {
   return height ?? item?.info?.heights?.[0] ?? null;
@@ -17,25 +24,62 @@ export class DownloadStore {
     this._now = now;
     this._downloads = new Map();
     this._listeners = [];
+    this._loading = null;
+    this._persistPending = false;
   }
 
   onChange(fn) {
     this._listeners.push(fn);
   }
 
-  async load() {
-    const saved = (await this._storage.get(STORAGE_KEY))[STORAGE_KEY] || [];
-    for (const d of saved) if (!this._downloads.has(d.downloadId)) this._downloads.set(d.downloadId, d);
-    this._changed();
+  load() {
+    if (this._loading) return this._loading;
+    this._loading = (async () => {
+      let reconciled = false;
+      try {
+        const saved = (await this._storage.get(STORAGE_KEY))[STORAGE_KEY] || [];
+        for (const saved_d of saved) {
+          if (this._downloads.has(saved_d.downloadId)) continue;
+          // Tab ids from an earlier session can belong to another tab now (even a private one),
+          // and retry would read cookies through it, so restored rows forget theirs.
+          const d = { ...saved_d, tabId: null };
+          if (d.state === "cancelling") {
+            // The user was already cancelling it: don't bring it back as a retryable error.
+            reconciled = true;
+          } else if (ACTIVE.has(d.state)) {
+            const { cancellingFrom, ...rest } = d;
+            this._downloads.set(d.downloadId, {
+              ...rest,
+              state: "error",
+              error: INTERRUPTED_ERROR,
+              speed: null,
+              finishedAt: this._now(),
+            });
+            reconciled = true;
+          } else {
+            this._downloads.set(d.downloadId, d);
+          }
+        }
+      } finally {
+        this._loading = null;
+      }
+      if (reconciled || this._persistPending) {
+        this._persistPending = false;
+        this._persist();
+      }
+      this._changed();
+    })();
+    return this._loading;
   }
 
-  _build({ item, tabId, height, request: { cookies, ...request } }) {
+  _build({ item, tabId, height, incognito = false, request: { cookies, ...request } }) {
     // Cookies are collected fresh for each launch and never stored.
     const info = item.info || {};
     return {
       downloadId: request.downloadId,
       itemKey: item.key,
       tabId,
+      incognito: Boolean(incognito),
       title: info.title || item.title,
       thumbnail: info.thumbnail || item.thumbnail || null,
       duration: info.duration ?? null,
@@ -54,15 +98,16 @@ export class DownloadStore {
   create(params) {
     const download = this._build(params);
     this._downloads.set(download.downloadId, download);
+    this._persist();
     this._changed();
     return download;
   }
 
   replace(oldDownloadId, params) {
-    const removed = this._downloads.delete(oldDownloadId);
+    this._downloads.delete(oldDownloadId);
     const download = this._build(params);
     this._downloads.set(download.downloadId, download);
-    if (removed) this._persist();
+    this._persist();
     this._changed();
     return download;
   }
@@ -71,13 +116,21 @@ export class DownloadStore {
     return this._downloads.get(downloadId);
   }
 
+  hasActiveItem(itemKey) {
+    if (!itemKey) return false;
+    for (const d of this._downloads.values()) {
+      if (d.itemKey === itemKey && ACTIVE.has(d.state)) return true;
+    }
+    return false;
+  }
+
   list() {
     return [...this._downloads.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   apply(event) {
     const d = this._downloads.get(event.downloadId);
-    if (!d) return;
+    if (!d || FINISHED.has(d.state)) return;
     let change;
     switch (event.event) {
       case "progress": {
@@ -98,6 +151,7 @@ export class DownloadStore {
         Object.assign(d, { state: "done", path: event.path, percent: 100, finishedAt: this._now() });
         break;
       case "error":
+        if (FINISHED.has(d.state)) return;
         delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: event.message, finishedAt: this._now() });
         break;
@@ -152,7 +206,7 @@ export class DownloadStore {
   failActive(message) {
     let changed = false;
     for (const d of this._downloads.values()) {
-      if (d.state === "downloading" || d.state === "merging" || d.state === "cancelling") {
+      if (ACTIVE.has(d.state)) {
         delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: message, finishedAt: this._now() });
         changed = true;
@@ -164,81 +218,25 @@ export class DownloadStore {
   }
 
   _persist() {
+    if (this._loading) {
+      this._persistPending = true;
+      return;
+    }
     const finished = [...this._downloads.values()]
       .filter((d) => FINISHED.has(d.state))
       .sort((a, b) => b.finishedAt - a.finishedAt);
     for (const old of finished.slice(KEEP_FINISHED)) this._downloads.delete(old.downloadId);
-    this._storage.set({ [STORAGE_KEY]: finished.slice(0, KEEP_FINISHED) }).catch((e) => console.error("saving downloads failed", e));
+    const active = [...this._downloads.values()]
+      .filter((d) => ACTIVE.has(d.state) && !d.incognito)
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const persisted = [
+      ...active,
+      ...finished.slice(0, KEEP_FINISHED).filter((d) => !d.incognito),
+    ].map(serializeForStorage);
+    this._storage.set({ [STORAGE_KEY]: persisted }).catch((e) => console.error("saving downloads failed", e));
   }
 
   _changed(change) {
     this._listeners.forEach((fn) => fn(change));
   }
-}
-
-export function createDownloadController({
-  tabs,
-  downloads,
-  helper,
-  collectCookies,
-  resolveTabContext,
-  randomUUID = () => crypto.randomUUID(),
-}) {
-  async function startDownload(tabId, key, height) {
-    const item = tabs.get(tabId, key);
-    if (!item?.info) return;
-    const context = resolveTabContext
-      ? await Promise.resolve().then(() => resolveTabContext(tabId)).catch(() => null)
-      : null;
-    const request = {
-      downloadId: randomUUID(),
-      ...requestFields(item),
-      // The probe may have switched URL (e.g. vimeo.com page -> embed player); download what worked.
-      url: item.info.url || item.url,
-      referer: item.info.referer ?? item.referer,
-      title: item.info.title || item.title,
-      height: height ?? null,
-      useCookies: !!item.info.useCookies,
-      cookieStoreId: context?.cookieStoreId ?? null,
-    };
-    if (typeof context?.incognito === "boolean") {
-      request.incognito = context.incognito;
-    }
-    const displayHeight = resolveDownloadHeight(item, height);
-    downloads.create({ item, tabId, height: displayHeight, request });
-    await launch(request, tabId);
-  }
-
-  async function launch(request, tabId, { verifyStore = false } = {}) {
-    try {
-      const cookies = request.useCookies
-        ? await collectCookies({
-          targetUrl: request.url,
-          pageUrl: request.pageUrl,
-          tabId,
-          cookieStoreId: request.cookieStoreId,
-          verifyStore,
-        })
-        : [];
-      await helper.request("download", { ...request, cookies });
-    } catch (err) {
-      downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
-    }
-  }
-
-  function retry(downloadId) {
-    const old = downloads.get(downloadId);
-    if (!old) return;
-    const request = { ...old.request, downloadId: randomUUID() };
-    const item = {
-      key: old.itemKey,
-      title: old.title,
-      thumbnail: old.thumbnail,
-      info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
-    };
-    downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
-    return launch(request, old.tabId, { verifyStore: true });
-  }
-
-  return { startDownload, launch, retry };
 }

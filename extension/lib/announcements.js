@@ -9,7 +9,7 @@ export const EMPTY_MESSAGE = "Waiting for media…";
 export const CONNECTING_MESSAGE = "Connecting to helper…";
 export const HELPER_CONNECTED_MESSAGE = "Helper connected.";
 
-const HELPER_ERROR_STATUSES = new Set(["missing", "deps"]);
+const HELPER_ERROR_STATUSES = new Set(["missing", "deps", "stopped"]);
 
 function isHelperBlocking(helper) {
   return Boolean(helper && (HELPER_ERROR_STATUSES.has(helper.status) || helper.status === "connecting"));
@@ -20,6 +20,9 @@ export function formatBannerMessage(helper) {
   if (helper.status === "missing") {
     return `${helper.message} Run this in the brave-video-downloader folder:`;
   }
+  if (helper.status === "stopped") {
+    return helper.message || "The helper stopped unexpectedly.";
+  }
   return `${helper.message}. Install with:`;
 }
 
@@ -29,6 +32,9 @@ function formatHelperAnnouncement(helper) {
   if (helper.status === "missing") {
     if (message && fix) return `${message} Run ${fix} in the brave-video-downloader folder.`;
     return message || "The helper isn't installed or didn't start.";
+  }
+  if (helper.status === "stopped") {
+    return message || "The helper stopped unexpectedly.";
   }
   if (message && fix) return `${message}. Install with: ${fix}`;
   return message || "Missing required dependencies.";

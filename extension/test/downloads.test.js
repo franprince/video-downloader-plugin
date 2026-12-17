@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCookieCollector, createCookieStoreCache } from "../lib/cookie-store.js";
-import { DownloadStore, createDownloadController, resolveDownloadHeight } from "../lib/downloads.js";
-import { TabStore } from "../lib/tabs.js";
+import { DownloadStore, resolveDownloadHeight } from "../lib/downloads.js";
 import { tick } from "./helpers/async.js";
 
 class FakeStorage {
@@ -85,7 +83,7 @@ test("dismiss removes and persists", async () => {
   assert.deepEqual(storage.data.downloads, []);
 });
 
-test("clearFinished removes done and error downloads, persists empty list, and preserves active downloads", async () => {
+test("clearFinished removes done and error downloads while preserving active downloads in memory and storage", async () => {
   const { store, storage, create } = setup();
   create(); // d1: downloading
   create(); // d2: merging
@@ -95,7 +93,10 @@ test("clearFinished removes done and error downloads, persists empty list, and p
   store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
   store.apply({ event: "error", downloadId: "d4", message: "boom" });
   await tick();
-  assert.equal(storage.data.downloads.length, 2);
+  assert.deepEqual(
+    storage.data.downloads.map((d) => [d.downloadId, d.state]),
+    [["d2", "merging"], ["d1", "downloading"], ["d4", "error"], ["d3", "done"]],
+  );
 
   let changes = 0;
   store.onChange(() => changes++);
@@ -107,7 +108,10 @@ test("clearFinished removes done and error downloads, persists empty list, and p
     ["d2", "merging"],
     ["d1", "downloading"],
   ]);
-  assert.deepEqual(storage.data.downloads, []);
+  assert.deepEqual(
+    storage.data.downloads.map((d) => [d.downloadId, d.state]),
+    [["d2", "merging"], ["d1", "downloading"]],
+  );
 
   // Calling clearFinished again when no finished downloads exist is a no-op.
   store.clearFinished();
@@ -370,15 +374,19 @@ test("replace atomically removes old download, inserts replacement, strips cooki
   assert.equal(replaced.height, 720);
   assert.equal("cookies" in replaced.request, false);
   assert.deepEqual(store.list().map((d) => d.downloadId), ["d2"]);
-  assert.deepEqual(storage.data.downloads, []);
+  assert.deepEqual(storage.data.downloads.map((d) => [d.downloadId, d.state]), [["d2", "downloading"]]);
   assert.equal(JSON.stringify(storage.data).includes("secret"), false);
 });
 
-test("replace with unknown oldDownloadId inserts new download without persisting and emits one onChange", async () => {
+test("replace with unknown oldDownloadId inserts new download, persists it, and emits one onChange", async () => {
   let setCalls = 0;
+  let lastSaved = null;
   const storage = {
     async get() { return {}; },
-    async set() { setCalls += 1; },
+    async set(obj) {
+      setCalls += 1;
+      lastSaved = structuredClone(obj);
+    },
   };
   let clock = 1000;
   const store = new DownloadStore({ storage, now: () => ++clock });
@@ -396,8 +404,9 @@ test("replace with unknown oldDownloadId inserts new download without persisting
 
   assert.equal(changes.length, 1);
   assert.equal(changes[0], undefined);
-  assert.equal(setCalls, 0);
+  assert.equal(setCalls, 1);
   assert.equal(store.get("d1"), d);
+  assert.deepEqual(lastSaved.downloads.map((x) => [x.downloadId, x.state]), [["d1", "downloading"]]);
 });
 
 test("markCancelling and revertCancelling transition active downloads and restore prior state", () => {
@@ -496,151 +505,377 @@ test("failActive transitions cancelling downloads to error", () => {
   assert.equal(store.get("d2").state, "done");
 });
 
-test("createDownloadController records cookieStoreId/incognito and fails closed on retry after Private tab and store close", async () => {
-  let activeStores = [
-    { id: "0", tabIds: [1] },
-    { id: "1", tabIds: [10] },
-  ];
-  const cookieStoreCache = createCookieStoreCache({
-    getAllCookieStores: async () => activeStores.map((s) => ({ id: s.id, tabIds: [...s.tabIds] })),
-  });
-  const getAllCalls = [];
-  const collectCookies = createCookieCollector({
-    cookieStoreCache,
-    getAllCookies: async (details) => {
-      getAllCalls.push(details);
-      if (details.storeId === "0") {
-        return [{ name: "sid", value: "normal-profile-cookie", domain: "vimeo.com", path: "/", secure: true }];
-      }
-      if (details.storeId === "1") {
-        return [{ name: "sid", value: "private-profile-cookie", domain: "vimeo.com", path: "/", secure: true }];
-      }
-      return [];
-    },
-  });
+test("hasActiveItem tracks downloading, merging, and cancelling states only", () => {
+  const { store, create } = setup();
+  assert.equal(store.hasActiveItem(ITEM.key), false);
+  assert.equal(store.hasActiveItem(null), false);
 
-  const tabs = new TabStore();
-  tabs.addSite(10, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
-  tabs.setProbe(10, "https://vimeo.com/1", {
-    ok: true,
-    info: { title: "Private Clip", thumbnail: null, duration: 60, heights: [720], useCookies: true },
-  });
+  create(); // d1: downloading
+  assert.equal(store.hasActiveItem(ITEM.key), true);
 
-  const storage = new FakeStorage();
-  const downloads = new DownloadStore({ storage });
-  const helperRequests = [];
-  const helper = {
-    async request(method, payload) {
-      helperRequests.push({ method, payload });
-      return {};
-    },
-  };
+  store.apply({ event: "merging", downloadId: "d1" });
+  assert.equal(store.hasActiveItem(ITEM.key), true);
 
-  let seq = 0;
-  const controller = createDownloadController({
-    tabs,
-    downloads,
-    helper,
-    collectCookies,
-    resolveTabContext: async (tabId) => ({
-      cookieStoreId: await cookieStoreCache.get(tabId),
-      incognito: tabId === 10,
-    }),
-    randomUUID: () => `dl-${++seq}`,
-  });
+  store.markCancelling("d1");
+  assert.equal(store.hasActiveItem(ITEM.key), true);
 
-  // Start download in Private tab 10.
-  await controller.startDownload(10, "https://vimeo.com/1", 720);
-  const initial = downloads.get("dl-1");
-  assert.equal(initial.request.cookieStoreId, "1");
-  assert.equal(initial.request.incognito, true);
-  assert.equal("cookies" in initial.request, false);
-  assert.equal(helperRequests.length, 1);
-  assert.deepEqual(helperRequests[0].payload.cookies.map((c) => c.value), ["private-profile-cookie"]);
-  assert.ok(getAllCalls.every((c) => c.storeId === "1"));
+  store.apply({ event: "done", downloadId: "d1", path: "/x1.mp4" });
+  assert.equal(store.hasActiveItem(ITEM.key), false);
 
-  // Download fails, and then the Private tab AND Private window close.
-  downloads.apply({ event: "error", downloadId: "dl-1", message: "network error" });
-  await tick();
-  assert.equal(JSON.stringify(storage.data).includes("private-profile-cookie"), false);
-  assert.equal(storage.data.downloads[0].request.cookieStoreId, "1");
-  assert.equal(storage.data.downloads[0].request.incognito, true);
+  create(); // d2: downloading -> error
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+  store.apply({ event: "error", downloadId: "d2", message: "boom" });
+  assert.equal(store.hasActiveItem(ITEM.key), false);
 
-  cookieStoreCache.clear(10);
-  tabs.removeTab(10);
-  activeStores = [{ id: "0", tabIds: [1] }];
-  getAllCalls.length = 0;
-
-  // Retrying after the Private store is gone must fail closed with [] and never read normal store "0".
-  await controller.retry("dl-1");
-  assert.equal(getAllCalls.length, 0);
-  assert.equal(helperRequests.length, 2);
-  assert.deepEqual(helperRequests[1].payload.cookies, []);
-  assert.equal(helperRequests[1].payload.cookieStoreId, "1");
-  assert.equal(helperRequests[1].payload.incognito, true);
+  create(); // d3: downloading -> cancelled
+  assert.equal(store.hasActiveItem(ITEM.key), true);
+  store.apply({ event: "cancelled", downloadId: "d3" });
+  assert.equal(store.hasActiveItem(ITEM.key), false);
 });
 
-test("createDownloadController retry reads recorded Private store when original tab closed but store remains active", async () => {
-  let activeStores = [
-    { id: "0", tabIds: [1] },
-    { id: "1", tabIds: [10, 11] },
-  ];
-  const cookieStoreCache = createCookieStoreCache({
-    getAllCookieStores: async () => activeStores.map((s) => ({ id: s.id, tabIds: [...s.tabIds] })),
+test("apply ignores late progress, merging, and stray events after done or error", async () => {
+  const { store, create } = setup();
+  create(); // d1 -> done
+  create(); // d2 -> error
+  store.apply({ event: "done", downloadId: "d1", path: "/saved.mp4" });
+  store.apply({ event: "error", downloadId: "d2", message: "HTTP 403" });
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  for (const downloadId of ["d1", "d2"]) {
+    store.apply({ event: "progress", downloadId, percent: 50, speed: 1_000_000 });
+    store.apply({ event: "merging", downloadId });
+    store.apply({ event: "done", downloadId, path: "/other.mp4" });
+    store.apply({ event: "error", downloadId, message: "late error" });
+    store.apply({ event: "cancelled", downloadId });
+  }
+
+  assert.equal(changes.length, 0);
+  assert.equal(store.get("d1").state, "done");
+  assert.equal(store.get("d1").path, "/saved.mp4");
+  assert.equal(store.get("d1").percent, 100);
+  assert.equal(store.get("d2").state, "error");
+  assert.equal(store.get("d2").error, "HTTP 403");
+});
+
+test("create persists active downloads, progress and merging do not write storage, and cancelled removes from storage", async () => {
+  let setCalls = 0;
+  const storage = new FakeStorage();
+  const origSet = storage.set.bind(storage);
+  storage.set = async (obj) => {
+    setCalls += 1;
+    return origSet(obj);
+  };
+  let clock = 1000;
+  const store = new DownloadStore({ storage, now: () => ++clock });
+
+  const d = store.create({
+    item: ITEM,
+    tabId: 3,
+    height: null,
+    request: { downloadId: "d1", url: ITEM.url, kind: "site" },
   });
-  const getAllCalls = [];
-  const collectCookies = createCookieCollector({
-    cookieStoreCache,
-    getAllCookies: async (details) => {
-      getAllCalls.push(details);
-      if (details.storeId === "1") {
-        return [{ name: "sid", value: "still-active-private", domain: "vimeo.com", path: "/", secure: true }];
-      }
-      return [{ name: "sid", value: "normal-secret", domain: "vimeo.com", path: "/", secure: true }];
+  assert.equal(d.incognito, false);
+  await tick();
+  assert.equal(setCalls, 1);
+  assert.deepEqual(storage.data.downloads.map((x) => [x.downloadId, x.state]), [["d1", "downloading"]]);
+
+  store.apply({ event: "progress", downloadId: "d1", percent: 50, speed: 1_000_000 });
+  store.apply({ event: "merging", downloadId: "d1" });
+  await tick();
+  assert.equal(setCalls, 1);
+
+  store.apply({ event: "cancelled", downloadId: "d1" });
+  await tick();
+  assert.equal(setCalls, 2);
+  assert.deepEqual(storage.data.downloads, []);
+});
+
+test("incognito downloads stay in memory across lifecycle and retry but are never persisted", async () => {
+  const { store, storage } = setup();
+  const normal = store.create({
+    item: ITEM,
+    tabId: 1,
+    height: null,
+    incognito: false,
+    request: { downloadId: "d-normal", url: ITEM.url, kind: "site" },
+  });
+  const secret = store.create({
+    item: ITEM,
+    tabId: 2,
+    height: null,
+    incognito: true,
+    request: { downloadId: "d-incog", url: "https://private.example/video", kind: "site" },
+  });
+  assert.equal(normal.incognito, false);
+  assert.equal(secret.incognito, true);
+  await tick();
+
+  assert.deepEqual(store.list().map((d) => d.downloadId), ["d-incog", "d-normal"]);
+  assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d-normal"]);
+
+  store.apply({ event: "error", downloadId: "d-incog", message: "HTTP Error 500" });
+  await tick();
+  assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d-normal"]);
+
+  const retried = store.replace("d-incog", {
+    item: ITEM,
+    tabId: 2,
+    height: null,
+    incognito: true,
+    request: { downloadId: "d-incog-2", url: "https://private.example/video", kind: "site" },
+  });
+  assert.equal(retried.incognito, true);
+  await tick();
+  assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d-normal"]);
+
+  store.apply({ event: "done", downloadId: "d-incog-2", path: "/private.mp4" });
+  await tick();
+  assert.equal(store.get("d-incog-2").state, "done");
+  assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d-normal"]);
+});
+
+test("persist strips transient cancellingFrom without mutating in-memory record", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1
+  store.markCancelling("d1");
+  assert.equal(store.get("d1").cancellingFrom, "downloading");
+
+  // Trigger a persist while d1 is cancelling.
+  create(); // d2
+  await tick();
+
+  assert.equal(store.get("d1").cancellingFrom, "downloading");
+  const savedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
+  assert.ok(savedD1);
+  assert.equal(savedD1.state, "cancelling");
+  assert.equal("cancellingFrom" in savedD1, false);
+});
+
+test("load turns interrupted downloads into retryable errors, drops ones being cancelled, and forgets old tab ids", async () => {
+  const saved = [
+    {
+      downloadId: "d-downloading",
+      itemKey: ITEM.key,
+      tabId: 3,
+      incognito: false,
+      title: "Clip 1",
+      thumbnail: null,
+      duration: 120,
+      height: 1080,
+      state: "downloading",
+      percent: 40,
+      speed: 2_000_000,
+      path: null,
+      error: null,
+      request: { downloadId: "d-downloading", url: ITEM.url, kind: "site" },
+      createdAt: 100,
+      finishedAt: null,
     },
-  });
-
-  const tabs = new TabStore();
-  tabs.addSite(10, { url: "https://vimeo.com/2", pageUrl: "https://vimeo.com/2", referer: null, extractor: "Vimeo" });
-  tabs.setProbe(10, "https://vimeo.com/2", {
-    ok: true,
-    info: { title: "Private Clip 2", thumbnail: null, duration: 30, heights: [1080], useCookies: true },
-  });
-
-  const downloads = new DownloadStore({ storage: new FakeStorage() });
-  const helperRequests = [];
-  let seq = 0;
-  const controller = createDownloadController({
-    tabs,
-    downloads,
-    helper: {
-      async request(method, payload) {
-        helperRequests.push({ method, payload });
-        return {};
-      },
+    {
+      downloadId: "d-merging",
+      itemKey: ITEM.key,
+      tabId: 3,
+      incognito: false,
+      title: "Clip 2",
+      thumbnail: null,
+      duration: 120,
+      height: 720,
+      state: "merging",
+      percent: 100,
+      speed: 500_000,
+      path: null,
+      error: null,
+      request: { downloadId: "d-merging", url: ITEM.url, kind: "site" },
+      createdAt: 200,
+      finishedAt: null,
     },
-    collectCookies,
-    resolveTabContext: async (tabId) => ({
-      cookieStoreId: await cookieStoreCache.get(tabId),
-      incognito: tabId === 10,
-    }),
-    randomUUID: () => `dl-${++seq}`,
-  });
-
-  await controller.startDownload(10, "https://vimeo.com/2", 1080);
-  downloads.apply({ event: "error", downloadId: "dl-1", message: "timeout" });
-
-  // Original Private tab 10 closes, but Private tab 11 keeps store "1" alive.
-  cookieStoreCache.clear(10);
-  tabs.removeTab(10);
-  activeStores = [
-    { id: "0", tabIds: [1] },
-    { id: "1", tabIds: [11] },
+    {
+      downloadId: "d-cancelling",
+      itemKey: ITEM.key,
+      tabId: 3,
+      incognito: false,
+      title: "Clip 3",
+      thumbnail: null,
+      duration: 120,
+      height: 720,
+      state: "cancelling",
+      cancellingFrom: "downloading",
+      percent: 15,
+      speed: 100_000,
+      path: null,
+      error: null,
+      request: { downloadId: "d-cancelling", url: ITEM.url, kind: "site" },
+      createdAt: 300,
+      finishedAt: null,
+    },
+    {
+      downloadId: "d-done",
+      itemKey: ITEM.key,
+      tabId: 3,
+      incognito: false,
+      title: "Clip 4",
+      thumbnail: null,
+      duration: 120,
+      height: 1080,
+      state: "done",
+      percent: 100,
+      speed: null,
+      path: "/done.mp4",
+      error: null,
+      request: { downloadId: "d-done", url: ITEM.url, kind: "site" },
+      createdAt: 50,
+      finishedAt: 60,
+    },
   ];
-  getAllCalls.length = 0;
+  const { store, storage } = setup({ downloads: saved });
 
-  await controller.retry("dl-1");
-  assert.ok(getAllCalls.length > 0);
-  assert.ok(getAllCalls.every((c) => c.storeId === "1"));
-  assert.deepEqual(helperRequests[1].payload.cookies.map((c) => c.value), ["still-active-private"]);
+  await store.load();
+  await tick();
+
+  // The user was cancelling this one when the browser closed: it is not brought back.
+  assert.equal(store.get("d-cancelling"), undefined);
+  assert.equal(storage.data.downloads.some((d) => d.downloadId === "d-cancelling"), false);
+
+  for (const id of ["d-downloading", "d-merging"]) {
+    const rec = store.get(id);
+    assert.equal(rec.state, "error");
+    assert.equal(rec.error, "This download was interrupted before it finished.");
+    assert.equal(rec.tabId, null);
+    assert.equal(typeof rec.error, "string");
+    assert.ok(rec.error.length > 0);
+    assert.equal(rec.speed, null);
+    assert.equal(typeof rec.finishedAt, "number");
+    assert.equal("cancellingFrom" in rec, false);
+
+    const persisted = storage.data.downloads.find((d) => d.downloadId === id);
+    assert.ok(persisted);
+    assert.equal(persisted.state, "error");
+    assert.equal(persisted.error, rec.error);
+    assert.equal(persisted.speed, null);
+    assert.equal(persisted.finishedAt, rec.finishedAt);
+    assert.equal("cancellingFrom" in persisted, false);
+  }
+
+  assert.equal(store.get("d-done").state, "done");
+  assert.equal(store.get("d-done").path, "/done.mp4");
+  assert.equal(store.get("d-done").tabId, null);
+});
+
+test("persist is deferred while load is in flight and in-memory active downloads are not reconciled", async () => {
+  let resolveGet;
+  let setCalls = 0;
+  const savedHistory = [
+    {
+      downloadId: "d-old-done",
+      itemKey: ITEM.key,
+      tabId: 1,
+      incognito: false,
+      title: "Old done",
+      thumbnail: null,
+      duration: 10,
+      height: 720,
+      state: "done",
+      percent: 100,
+      speed: null,
+      path: "/old.mp4",
+      error: null,
+      request: { downloadId: "d-old-done", url: ITEM.url, kind: "site" },
+      createdAt: 10,
+      finishedAt: 20,
+    },
+    {
+      downloadId: "d-old-active",
+      itemKey: ITEM.key,
+      tabId: 1,
+      incognito: false,
+      title: "Old active",
+      thumbnail: null,
+      duration: 10,
+      height: 720,
+      state: "downloading",
+      percent: 33,
+      speed: 1_000,
+      path: null,
+      error: null,
+      request: { downloadId: "d-old-active", url: ITEM.url, kind: "site" },
+      createdAt: 30,
+      finishedAt: null,
+    },
+  ];
+  let persisted = structuredClone(savedHistory);
+  const storage = {
+    get() {
+      return new Promise((resolve) => {
+        resolveGet = () => resolve({ downloads: structuredClone(savedHistory) });
+      });
+    },
+    async set(obj) {
+      setCalls += 1;
+      persisted = structuredClone(obj.downloads);
+    },
+  };
+  let clock = 1000;
+  const store = new DownloadStore({ storage, now: () => ++clock });
+
+  const loadPromise = store.load();
+  // Concurrent load() returns the same in-flight promise.
+  assert.equal(store.load(), loadPromise);
+
+  // Create a new active download while load() is still pending.
+  store.create({
+    item: ITEM,
+    tabId: 5,
+    height: 1080,
+    request: { downloadId: "d-new-active", url: ITEM.url, kind: "site" },
+  });
+  await tick();
+
+  // Storage must not be overwritten before load() finishes.
+  assert.equal(setCalls, 0);
+
+  resolveGet();
+  await loadPromise;
+  await tick();
+
+  assert.equal(setCalls, 1);
+  // New in-memory active download stays downloading; restored active download is reconciled.
+  assert.equal(store.get("d-new-active").state, "downloading");
+  assert.equal(store.get("d-old-active").state, "error");
+  assert.equal(store.get("d-old-done").state, "done");
+
+  assert.deepEqual(
+    persisted.map((d) => [d.downloadId, d.state]),
+    [["d-new-active", "downloading"], ["d-old-active", "error"], ["d-old-done", "done"]],
+  );
+});
+
+test("late error events do not overwrite already-finished error or done downloads", async () => {
+  const { store, storage, create } = setup();
+  create(); // d1 -> failed by helper disconnect
+  create(); // d2 -> completed done
+  store.failActive("The helper stopped, so this download stopped.");
+  store.apply({ event: "done", downloadId: "d2", path: "/x2.mp4" });
+  // Note: d2 was failed by failActive above; test with a fresh d3 for done state.
+  create(); // d3 -> done
+  store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
+  await tick();
+
+  const changes = [];
+  store.onChange((change) => changes.push(change));
+
+  // Late transport rejection from launch() must not overwrite HELPER_STOPPED or done.
+  store.apply({ event: "error", downloadId: "d1", message: "Helper stopped: Native host has exited." });
+  store.apply({ event: "error", downloadId: "d3", message: "Helper stopped: Native host has exited." });
+  await tick();
+
+  assert.equal(changes.length, 0);
+  assert.equal(store.get("d1").state, "error");
+  assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
+  assert.equal(store.get("d3").state, "done");
+  assert.equal(store.get("d3").error, null);
+  assert.equal(store.get("d3").path, "/x3.mp4");
+  const savedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
+  assert.equal(savedD1.error, "The helper stopped, so this download stopped.");
 });

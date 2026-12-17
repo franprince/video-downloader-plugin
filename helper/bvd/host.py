@@ -359,6 +359,11 @@ class Host:
         return {"dataUrl": fetch_thumbnail(msg.get("url"))}
 
 
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(0)
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="bvd-helper %(levelname)s %(name)s: %(message)s")
     out = sys.stdout.buffer
@@ -368,7 +373,7 @@ def main() -> int:
     target.mkdir(parents=True, exist_ok=True)
     work_base = cache_dir() / "work"
     sweep_stale_work_dirs(work_base)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # unwinds through Host.run's cleanup
+    signal.signal(signal.SIGTERM, _handle_sigterm)  # unwinds through Host.run's cleanup
     host = Host(sys.stdin.buffer, out, ytdlp_cmd=ytdlp_cmd, downloads_dir=target,
                 work_dir=work_base / str(os.getpid()))
     return host.run()

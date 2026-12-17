@@ -1203,6 +1203,54 @@ class HostTest(unittest.TestCase):
             self.assertEqual(replies[1]["info"]["title"], "Shared Normal Video")
             self.assertEqual(replies[2]["info"]["title"], "Shared Normal Video")
 
+    def test_repeated_sigterm_during_cleanup_completes_teardown(self):
+        pidfile = Path(self._tmp.name) / "ytdlp_repeat_sigterm.pid"
+        self.env.update({
+            "FAKE_YTDLP_MODE": "dl-slow-sigterm",
+            "FAKE_YTDLP_SIGTERM_DELAY": "0.8",
+            "FAKE_YTDLP_PIDFILE": str(pidfile),
+        })
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        try:
+            write_message(proc.stdin, {
+                "id": 1, "type": "download", "downloadId": "d1",
+                "url": "https://93.184.216.34/1", "kind": "site", "headers": {},
+                "cookies": [], "useCookies": False, "title": "Clip", "height": None,
+            })
+            while (frame := read_message(proc.stdout)) is not None and frame.get("event") not in ("progress", "error"):
+                pass
+            self.assertEqual((frame or {}).get("event"), "progress", frame)
+            ytdlp_pid = int(pidfile.read_text())
+
+            # First SIGTERM unwinds Host.run() into finally -> cancel_all() (~0.8s).
+            proc.send_signal(signal.SIGTERM)
+            # Send repeated SIGTERMs while Host.run() is inside its finally block.
+            time.sleep(0.15)
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.15)
+            proc.send_signal(signal.SIGTERM)
+
+            exit_code = proc.wait(timeout=10)
+            self.assertEqual(exit_code, 0)
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(ytdlp_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("yt-dlp still running after repeated SIGTERM")
+
+            work = Path(self.env["XDG_CACHE_HOME"]) / "brave-video-downloader" / "work"
+            self.assertEqual(list(work.iterdir()) if work.exists() else [], [])
+        finally:
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,10 +3,12 @@
 
 import { createActiveTabTracker } from "./lib/active-tabs.js";
 import { createCookieCollector, createCookieStoreCache } from "./lib/cookie-store.js";
-import { DownloadStore, createDownloadController } from "./lib/downloads.js";
+import { createDownloadController } from "./lib/download-controller.js";
+import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
+import { createNavigationController } from "./lib/navigation.js";
 import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
@@ -23,7 +25,8 @@ import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "./lib/requ
 import { TabStore } from "./lib/tabs.js";
 
 const HELPER_STOPPED = "The helper stopped, so this download stopped.";
-const BADGE_COLOR = "#c23314";
+const HELPER_STOPPED_CHECK = "The helper stopped before this video could be checked.";
+const BADGE_COLOR = "#c93722";
 const MAX_TRACKED_REQUESTS = 2000;
 const STREAM_REQUEST_FILTER = {
   urls: ["http://*/*", "https://*/*"],
@@ -51,8 +54,9 @@ helper.onStatus((status) => {
     reprobeAll();
     checkOpenTabs();
   } else {
-    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
-    probeController.clear();
+    siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED_CHECK);
+    probeController.onHelperDisconnected(HELPER_STOPPED_CHECK);
+    downloadController.clear();
     downloads.failActive(HELPER_STOPPED);
   }
   broadcast();
@@ -90,7 +94,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     const media = classifyRequest({
       url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
     });
-    if (!media || !tabs.canAddStream(d.tabId, media.url)) return;
+    if (!media || !tabs.canAddStream(d.tabId, media.url, media.kind)) return;
     probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
   },
   STREAM_REQUEST_FILTER,
@@ -147,33 +151,23 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 });
 
 chrome.webNavigation.onCommitted.addListener((d) => {
-  if (d.frameId === 0) {
-    thumbnailCache.clear(d.tabId);
-    matchScheduler.cancelTab(d.tabId);
-    probeController.cancelTab(d.tabId);
-    tabs.reset(d.tabId);
-  }
-  checkSite(d.tabId, d.frameId, d.url);
+  navigationController.onCommitted(d);
 });
 
-// Same-document navigations (YouTube moving between videos without a page load).
+// Same-document navigations (SPA history updates and hash-route transitions).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) {
-    thumbnailCache.clear(d.tabId);
-    matchScheduler.cancelTab(d.tabId);
-    probeController.cancelTab(d.tabId, { source: "site" });
-  }
-  probeController.onHistoryStateUpdated(d);
+  navigationController.onHistoryStateUpdated(d);
+});
+
+chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => {
+  navigationController.onReferenceFragmentUpdated(d);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
-  thumbnailCache.clear(tabId);
   cookieStoreCache.clear(tabId);
   activeTabs.onTabRemoved(tabId);
-  matchScheduler.cancelTab(tabId);
-  probeController.cancelTab(tabId);
-  tabs.removeTab(tabId);
+  navigationController.onTabRemoved(tabId);
 });
 
 // ---------------------------------------------------------------- probing
@@ -213,6 +207,15 @@ const probeController = createProbeController({
   checkSite,
 });
 
+const navigationController = createNavigationController({
+  tabs,
+  thumbnailCache,
+  matchScheduler,
+  probeController,
+  checkSite,
+});
+globalThis.bvd.navigationController = navigationController;
+
 function probe(tabId, item, options) {
   return probeController.probe(tabId, item, options);
 }
@@ -244,14 +247,6 @@ const downloadController = createDownloadController({
   resolveTabContext,
 });
 
-function startDownload(tabId, key, height) {
-  return downloadController.startDownload(tabId, key, height);
-}
-
-function retry(downloadId) {
-  return downloadController.retry(downloadId);
-}
-
 downloads.onChange((change) => {
   if (change?.type === "progress") broadcastProgress(popups, change);
   else broadcast();
@@ -280,13 +275,19 @@ function handlePopup(port, msg) {
       postToPopup(popups, port, stateFor(msg.tabId));
       break;
     case "download":
-      startDownload(msg.tabId, msg.key, msg.height);
+      // A dropped request (already downloading, no longer probed) still gets a state reply, so the
+      // popup's double-click guard is released.
+      downloadController.startDownload(msg.tabId, msg.key, msg.height).then((download) => {
+        if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
+      });
       break;
     case "cancel":
-      handleCancelRequest({ downloads, helper, popups, port, msg });
+      handleCancelRequest({ downloadController, popups, port, msg });
       break;
     case "retry":
-      retry(msg.downloadId);
+      if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
+        postToPopup(popups, port, stateFor(popups.get(port)));
+      }
       break;
     case "reprobe": {
       const item = tabs.get(msg.tabId, msg.key);
@@ -322,6 +323,14 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // ---------------------------------------------------------------- start
 
-downloads.load().catch((e) => console.error("loading downloads failed", e));
-activeTabs.syncActiveTabs().catch(() => {});
-startHelper();
+async function start() {
+  try {
+    await downloads.load();
+  } catch (e) {
+    console.error("loading downloads failed", e);
+  }
+  activeTabs.syncActiveTabs().catch(() => {});
+  startHelper();
+}
+
+start();

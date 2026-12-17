@@ -185,15 +185,56 @@ test("initial open with ok emits nothing and with connecting emits a polite stat
   );
 });
 
-test("formatBannerMessage matches missing and deps copy", () => {
+test("formatBannerMessage matches missing, stopped, and deps copy", () => {
   assert.equal(
     formatBannerMessage({ status: "missing", message: "Helper missing." }),
     "Helper missing. Run this in the brave-video-downloader folder:",
   );
   assert.equal(
+    formatBannerMessage({ status: "stopped", message: "The helper stopped unexpectedly (Native host has exited)." }),
+    "The helper stopped unexpectedly (Native host has exited).",
+  );
+  assert.equal(
+    formatBannerMessage({ status: "stopped", message: "" }),
+    "The helper stopped unexpectedly.",
+  );
+  assert.equal(
     formatBannerMessage({ status: "deps", message: "Missing: ffmpeg" }),
     "Missing: ffmpeg. Install with:",
   );
+});
+
+test("announces helper stopped assertively without install copy and recovers politely to ok", () => {
+  const connecting = makeState({ helper: { status: "connecting", message: null, fix: null } });
+  const stopped = makeState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+  });
+  const okEmpty = makeState({ helper: OK_HELPER });
+
+  assert.deepEqual(diffAnnouncements(null, stopped), [
+    {
+      politeness: "assertive",
+      text: "The helper stopped unexpectedly (Native host has exited).",
+    },
+  ]);
+  assert.deepEqual(diffAnnouncements(connecting, stopped), [
+    {
+      politeness: "assertive",
+      text: "The helper stopped unexpectedly (Native host has exited).",
+    },
+  ]);
+  assert.deepEqual(diffAnnouncements(stopped, stopped), []);
+  assert.deepEqual(diffAnnouncements(stopped, connecting), [
+    { politeness: "polite", text: CONNECTING_MESSAGE },
+  ]);
+  assert.deepEqual(diffAnnouncements(stopped, okEmpty), [
+    { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
 });
 
 // --------------------------------------------------------------- probe transitions
