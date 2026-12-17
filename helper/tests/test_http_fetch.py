@@ -18,7 +18,12 @@ from bvd.http_fetch import (
     fetch_pooled_get,
 )
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache, connect_pinned
-from tests._http_harness import patch_dns, patch_loopback_connect, start_http_server
+from tests._http_harness import (
+    make_get_handler,
+    patch_dns,
+    patch_loopback_connect,
+    start_http_server,
+)
 
 
 
@@ -268,20 +273,7 @@ class FetchPooledGetTest(unittest.TestCase):
         return resp.read(), final_url
 
     def test_retries_stale_pooled_socket_once_but_not_timeout(self):
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self):
-                body = b"fresh-ok"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        port = self._start_threaded_server(OkHandler)
+        port = self._start_threaded_server(make_get_handler(b"fresh-ok", protocol_version="HTTP/1.1"))
 
         stale_conn = mock.Mock()
         stale_conn.sock = mock.Mock()
@@ -427,22 +419,13 @@ class FetchPooledGetTest(unittest.TestCase):
     def test_connection_close_request_header_prevents_pooling(self):
         client_ports = []
 
-        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self):
-                client_ports.append(self.client_address[1])
-                payload = b"ok"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(payload)))
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *args):
-                pass
-
-        port = self._start_threaded_server(KeepAliveHandler)
+        port = self._start_threaded_server(
+            make_get_handler(
+                b"ok",
+                keep_alive=True,
+                on_request=lambda h: client_ports.append(h.client_address[1]),
+            ),
+        )
 
         with patch_loopback_connect(port):
             for _ in range(2):

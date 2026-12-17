@@ -1,6 +1,6 @@
 """Shared loopback HTTP server and netguard connection-routing helpers for tests."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import contextlib
 import errno
 import http.server
@@ -87,6 +87,52 @@ def start_tracking_server(
     return server
 
 
+def make_get_handler(
+    body: bytes | Mapping[str, bytes] | Callable[[str], bytes] = b"",
+    *,
+    status: int = 200,
+    headers: Mapping[str, str] | None = None,
+    protocol_version: str = "HTTP/1.0",
+    keep_alive: bool = False,
+    disable_nagle_algorithm: bool | None = None,
+    on_request: Callable[[http.server.BaseHTTPRequestHandler], None] | None = None,
+) -> type[http.server.BaseHTTPRequestHandler]:
+    """Build a BaseHTTPRequestHandler subclass serving GET responses with silenced logging."""
+    effective_protocol = "HTTP/1.1" if keep_alive else protocol_version
+    effective_disable_nagle = keep_alive if disable_nagle_algorithm is None else disable_nagle_algorithm
+    extra_headers = tuple(headers.items()) if headers is not None else ()
+    extra_header_names = {k.lower() for k, _ in extra_headers}
+
+    class GetHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = effective_protocol
+        disable_nagle_algorithm = effective_disable_nagle
+
+        def do_GET(self):
+            if on_request is not None:
+                on_request(self)
+            if callable(body):
+                payload = body(self.path)
+            elif isinstance(body, Mapping):
+                payload = body[self.path]
+            else:
+                payload = body
+            self.send_response(status)
+            for k, v in extra_headers:
+                self.send_header(k, v)
+            if effective_protocol == "HTTP/1.1" and "content-length" not in extra_header_names:
+                self.send_header("Content-Length", str(len(payload)))
+            if keep_alive and "connection" not in extra_header_names:
+                self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    return GetHandler
+
+
 def start_route_server(
     test_case: unittest.TestCase,
     routes: dict[str, tuple[int, dict[str, str], bytes]],
@@ -110,6 +156,67 @@ def start_route_server(
 
     port = start_http_server(test_case, Handler)
     return port, hits
+
+
+def start_stalled_tcp_server(
+    test_case: unittest.TestCase,
+    *,
+    read_request: bool = True,
+    partial_response: bytes | None = None,
+    canned_responses: Mapping[bytes, bytes] | None = None,
+    max_connections: int = 1,
+    stall_timeout: float = 5.0,
+) -> tuple[int, threading.Event, threading.Event]:
+    """Start a loopback TCP listener that stalls connections until released."""
+    accepted = threading.Event()
+    release = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(max(4, max_connections))
+    port = srv.getsockname()[1]
+
+    canned = tuple(canned_responses.items()) if canned_responses else ()
+
+    def serve() -> None:
+        for _ in range(max_connections):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                data = b""
+                if read_request or canned:
+                    conn.settimeout(2.0)
+                    try:
+                        data = conn.recv(4096)
+                    except OSError:
+                        if canned:
+                            return
+                if canned:
+                    matched_response = None
+                    for pattern, response in canned:
+                        if pattern in data:
+                            matched_response = response
+                            break
+                    if matched_response is not None:
+                        try:
+                            conn.sendall(matched_response)
+                        except OSError:
+                            return
+                        continue
+                if partial_response is not None:
+                    try:
+                        conn.sendall(partial_response)
+                    except OSError:
+                        pass
+                accepted.set()
+                release.wait(timeout=stall_timeout)
+
+    threading.Thread(target=serve, daemon=True).start()
+    test_case.addCleanup(release.set)
+    test_case.addCleanup(srv.close)
+    return port, accepted, release
 
 
 @contextlib.contextmanager

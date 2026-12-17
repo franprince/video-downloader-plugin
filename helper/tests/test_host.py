@@ -1061,6 +1061,148 @@ class HostTest(unittest.TestCase):
             self.assertFalse(h.thread.is_alive(), "Host.run hung waiting on stalled stdout writer")
             self.assertLess(elapsed, 1.0)
 
+    def test_probe_isolates_concurrent_requests_by_context_cookies_headers_and_incognito(self):
+        barrier_lock = threading.Lock()
+        seen_calls: list[dict] = []
+        two_entered = threading.Event()
+        release = threading.Event()
+
+        def fake_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+            with barrier_lock:
+                seen_calls.append(msg)
+                if len(seen_calls) >= 2:
+                    two_entered.set()
+            release.wait(timeout=2.0)
+            cookies = msg.get("cookies") or []
+            cookie_val = cookies[0]["value"] if cookies else "none"
+            hdr_val = (msg.get("headers") or {}).get("Origin", "none")
+            return {
+                "info": {
+                    "title": f"store={msg.get('cookieStoreId')}|incog={msg.get('incognito')}|c={cookie_val}|h={hdr_val}|r={msg.get('referer')}",
+                }
+            }
+
+        url = "https://93.184.216.34/shared-video.m3u8"
+        cases = [
+            # Different cookies for same URL.
+            (
+                {"id": 1, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "0", "incognito": False,
+                 "cookies": [{"name": "sid", "value": "normal-auth", "domain": "example.com", "path": "/"}], "headers": {}},
+                {"id": 2, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "0", "incognito": False,
+                 "cookies": [], "headers": {}},
+            ),
+            # Different headers / referer for same URL.
+            (
+                {"id": 3, "type": "probe", "url": url, "kind": "stream", "streamKind": "hls", "cookieStoreId": "0",
+                 "incognito": False, "headers": {"Origin": "https://a.example"}, "referer": "https://a.example/p"},
+                {"id": 4, "type": "probe", "url": url, "kind": "stream", "streamKind": "hls", "cookieStoreId": "0",
+                 "incognito": False, "headers": {"Origin": "https://b.example"}, "referer": "https://b.example/p"},
+            ),
+            # Different cookieStoreId for same URL.
+            (
+                {"id": 5, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "0", "incognito": False,
+                 "cookies": [], "headers": {}},
+                {"id": 6, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "1", "incognito": False,
+                 "cookies": [], "headers": {}},
+            ),
+            # Normal vs incognito for same URL (identical cookies/headers).
+            (
+                {"id": 7, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "0", "incognito": False,
+                 "cookies": [], "headers": {}},
+                {"id": 8, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "1", "incognito": True,
+                 "cookies": [], "headers": {}},
+            ),
+            # Two identical incognito probes must never coalesce.
+            (
+                {"id": 9, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "1", "incognito": True,
+                 "cookies": [], "headers": {}},
+                {"id": 10, "type": "probe", "url": url, "kind": "site", "cookieStoreId": "1", "incognito": True,
+                 "cookies": [], "headers": {}},
+            ),
+        ]
+
+        for req_a, req_b in cases:
+            seen_calls.clear()
+            two_entered.clear()
+            release.clear()
+            with (
+                mock.patch("bvd.host.run_probe", side_effect=fake_run_probe),
+                self._run_host(release_events=(release,), join_timeout=5) as h,
+            ):
+                write_message(h.c2h_out, req_a)
+                write_message(h.c2h_out, req_b)
+                self.assertTrue(
+                    two_entered.wait(timeout=2.0),
+                    f"expected separate probes for {req_a['id']} and {req_b['id']}, only saw {len(seen_calls)}",
+                )
+                release.set()
+                replies = {}
+                while len(replies) < 2:
+                    frame = read_message(h.h2c_in)
+                    self.assertIsNotNone(frame)
+                    replies[frame["id"]] = frame
+
+                self.assertEqual(len(seen_calls), 2)
+                self.assertTrue(replies[req_a["id"]]["ok"])
+                self.assertTrue(replies[req_b["id"]]["ok"])
+                if req_a["id"] != 9:
+                    self.assertNotEqual(
+                        replies[req_a["id"]]["info"]["title"],
+                        replies[req_b["id"]]["info"]["title"],
+                    )
+
+    def test_probe_still_deduplicates_identical_normal_profile_requests(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[dict] = []
+
+        def fake_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+            calls.append(msg)
+            started.set()
+            release.wait(timeout=2.0)
+            return {"info": {"title": "Shared Normal Video"}}
+
+        url = "https://93.184.216.34/shared-normal.m3u8"
+        req1 = {
+            "id": 1, "type": "probe", "url": url, "kind": "stream", "streamKind": "hls",
+            "extractor": None, "cookieStoreId": "0", "incognito": False, "referer": "https://example.com/",
+            "headers": {"Origin": "https://example.com", "User-Agent": "Brave/1"},
+            "cookies": [
+                {"name": "a", "value": "1", "domain": "example.com", "path": "/"},
+                {"name": "b", "value": "2", "domain": "example.com", "path": "/"},
+            ],
+        }
+        # Same auth inputs with different header key casing and cookie ordering.
+        req2 = {
+            "id": 2, "type": "probe", "url": url, "kind": "stream", "streamKind": "hls",
+            "extractor": None, "cookieStoreId": "0", "incognito": False, "referer": "https://example.com/",
+            "headers": {"user-agent": "Brave/1", "origin": "https://example.com"},
+            "cookies": [
+                {"name": "b", "value": "2", "domain": "example.com", "path": "/"},
+                {"name": "a", "value": "1", "domain": "example.com", "path": "/"},
+            ],
+        }
+
+        with (
+            mock.patch("bvd.host.run_probe", side_effect=fake_run_probe),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, req1)
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, req2)
+            time.sleep(0.1)
+            release.set()
+
+            replies = {}
+            while len(replies) < 2:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(replies[1]["info"]["title"], "Shared Normal Video")
+            self.assertEqual(replies[2]["info"]["title"], "Shared Normal Video")
+
     def test_repeated_sigterm_during_cleanup_completes_teardown(self):
         pidfile = Path(self._tmp.name) / "ytdlp_repeat_sigterm.pid"
         self.env.update({
@@ -1112,3 +1254,11 @@ class HostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeDedupKeyTest(unittest.TestCase):
+    def test_malformed_headers_do_not_raise(self):
+        from bvd.host import _probe_dedup_key
+        # Same header name in two cases with values that can't be sorted together.
+        self.assertIsNone(_probe_dedup_key({"url": "https://x/v", "headers": {"X": "1", "x": ["2"]}}))
+        self.assertIsNotNone(_probe_dedup_key({"url": "https://x/v", "headers": {"Referer": "https://x/"}}))

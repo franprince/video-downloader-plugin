@@ -6,6 +6,7 @@ import {
   LIVE_MESSAGE,
   PORT_DISCONNECTED_MESSAGE,
   PORT_RECONNECTED_MESSAGE,
+  RECONNECTING_MESSAGE,
   createLiveAnnouncer,
   diffAnnouncements,
   formatBannerMessage,
@@ -83,15 +84,10 @@ function disconnectCurrentPort() {
   }
 }
 
-function enterPortDisconnected({ announceIfAlreadyDisconnected = false } = {}) {
-  const wasDisconnected = portStatus === "disconnected";
+// Called once the automatic reconnects have run out.
+function enterPortDisconnected() {
+  if (portStatus === "disconnected") return;
   portStatus = "disconnected";
-  if (wasDisconnected) {
-    if (announceIfAlreadyDisconnected) {
-      liveAnnouncer.announce([{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }]);
-    }
-    return;
-  }
   const disconnectAnnouncement = [{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }];
   if (prevState) {
     render(prevState, { extraAnnouncements: disconnectAnnouncement });
@@ -134,7 +130,7 @@ function postToCurrentPort(msg) {
   }
 }
 
-function send(msg, { userAction = true } = {}) {
+function send(msg) {
   if (postToCurrentPort(msg)) return true;
   // The port is gone (service worker restarted). A click gets a fresh reconnect budget, and the
   // message goes out on the new port right after its subscribe, instead of being dropped.
@@ -145,9 +141,7 @@ function send(msg, { userAction = true } = {}) {
     disconnectCurrentPort();
     schedulePortReconnect();
   }
-  if (userAction) {
-    enterPortDisconnected({ announceIfAlreadyDisconnected: true });
-  }
+  // No banner yet: retries are still pending. schedulePortReconnect shows it once they run out.
   return false;
 }
 
@@ -215,7 +209,7 @@ function requestThumbnail(safeThumb, helperReady) {
   if (cached) return cached;
   if (!pendingThumbnails.has(safeThumb) && port) {
     // Mark it pending only once sent: a reconnect inside send() clears the pending set.
-    if (send({ type: "fetch_thumbnail", url: safeThumb }, { userAction: false })) pendingThumbnails.add(safeThumb);
+    if (send({ type: "fetch_thumbnail", url: safeThumb })) pendingThumbnails.add(safeThumb);
   }
   return null;
 }
@@ -310,20 +304,7 @@ function handleThumbnailResponse({ url, dataUrl }) {
   }
 }
 
-function card({
-  titleId,
-  dismissId = null,
-  thumbnail,
-  duration,
-  tag,
-  qualityTag = null,
-  live,
-  title,
-  actions,
-  onDismiss,
-  dismissDisabled = false,
-  dismissDisabledTitle = null,
-}) {
+function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, onDismiss }) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
@@ -338,14 +319,7 @@ function card({
         el("span", { id: titleId }, title)),
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null,
       el("div", { className: "actions" }, actions)),
-    onDismiss
-      ? button("×", "dismiss", dismissDisabled ? null : onDismiss, {
-          id: dismissId,
-          title: dismissDisabled ? dismissDisabledTitle : "Dismiss",
-          "aria-label": dismissLabel,
-          disabled: dismissDisabled,
-        })
-      : null);
+    onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
   return { element, thumbBox, thumbUrl: safeThumb };
 }
 
@@ -412,7 +386,17 @@ function syncErrorOverflowsBatch() {
   return pendingLayout;
 }
 
-function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperReady = true, helperDisabledTitle = null }) {
+function buildErrorActions({
+  key,
+  idPrefix,
+  titleId,
+  message,
+  onRetry,
+  helperReady = true,
+  helperDisabledTitle = null,
+  retryDisabled = false,
+  retryDisabledTitle = null,
+}) {
   const expanded = expandedErrors.has(key);
   const errorId = `${idPrefix}-error`;
   const errorEl = errorText(message, {
@@ -431,13 +415,15 @@ function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperRea
     },
   );
   toggleBtn.hidden = !expanded;
+  const isRetryDisabled = !helperReady || retryDisabled;
+  const disabledTitle = !helperReady ? helperDisabledTitle : retryDisabledTitle;
   const retryBtn = scopedButton(
     "Retry",
     "secondary",
-    helperReady ? onRetry : null,
+    isRetryDisabled ? null : onRetry,
     `${idPrefix}-retry`,
     titleId,
-    helperReady ? {} : { disabled: true, title: helperDisabledTitle },
+    isRetryDisabled ? { disabled: true, title: disabledTitle } : {},
   );
   return {
     actions: [errorEl, el("div", { className: "error-actions" }, toggleBtn, retryBtn)],
@@ -455,15 +441,21 @@ function progressLabelTarget(download) {
   return typeof download.request?.url === "string" ? download.request.url.trim() : "";
 }
 
-function progressBar({ label, percent, indeterminate = false }) {
+function progressBar({
+  label,
+  percent,
+  indeterminate = false,
+  indeterminateText = "Merging…",
+  indeterminateValueText = "Merging",
+}) {
   if (indeterminate) {
     const fill = el("div", { className: "fill", "aria-hidden": "true" });
-    const pct = el("span", { className: "pct" }, "Merging…");
+    const pct = el("span", { className: "pct" }, indeterminateText);
     const bar = el("div", {
       className: "bar indeterminate",
       role: "progressbar",
       "aria-label": label,
-      "aria-valuetext": "Merging",
+      "aria-valuetext": indeterminateValueText,
     }, fill, pct);
     return { bar, fill, pct };
   }
@@ -585,7 +577,7 @@ function itemActions(item, ctx) {
   return result;
 }
 
-function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null }) {
+function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null, activeItemKeys = null }) {
   const cancelError = cancelErrors.get(d.downloadId) || null;
   const cancelErrorEl = cancelError
     ? el("span", { className: "error cancel-error", title: cancelError }, cancelError)
@@ -631,6 +623,8 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         label,
         percent: d.percent,
         indeterminate: d.cancellingFrom === "merging",
+        indeterminateText: "Cancelling…",
+        indeterminateValueText: "Cancelling",
       });
       const cancellingBtn = scopedButton(
         "Cancelling…",
@@ -672,7 +666,9 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         refs: {},
       };
     }
-    default:
+    default: {
+      const retryDisabled = Boolean(d.itemKey && activeItemKeys?.has(d.itemKey));
+      const retryDisabledTitle = retryDisabled ? "Already downloading" : null;
       return buildErrorActions({
         key,
         idPrefix,
@@ -681,11 +677,15 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         onRetry: () => {
           if (pendingRetries.has(d.downloadId)) return;
           pendingRetries.add(d.downloadId);
+          if (d.itemKey) recentDownloadClicks.set(d.itemKey, Date.now());
           if (!send({ type: "retry", downloadId: d.downloadId })) pendingRetries.delete(d.downloadId);
         },
         helperReady,
         helperDisabledTitle,
+        retryDisabled,
+        retryDisabledTitle,
       });
+    }
   }
 }
 
@@ -735,7 +735,15 @@ function sameSnapshotValue(a, b) {
   return true;
 }
 
-function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle, portReady, portDisabledTitle) {
+function snapshotDownload(
+  d,
+  revealError,
+  cancelError,
+  helperReady,
+  helperDisabledTitle,
+  retryDisabled,
+  retryDisabledTitle,
+) {
   return {
     kind: "download",
     state: d.state,
@@ -750,8 +758,8 @@ function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabl
     cancelError,
     helperReady,
     helperDisabledTitle,
-    portReady,
-    portDisabledTitle,
+    retryDisabled,
+    retryDisabledTitle,
   };
 }
 
@@ -798,7 +806,7 @@ function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   };
 }
 
-function rowView(row, { helperReady = true, helperDisabledTitle = null, portReady = true, portDisabledTitle = null } = {}) {
+function rowView(row, { helperReady = true, helperDisabledTitle = null, activeItemKeys = null } = {}) {
   if (row.rowKind === "download") {
     const d = row.download;
     const key = `download:${d.downloadId}`;
@@ -807,7 +815,17 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null, portRead
     if (d.state !== "error") expandedErrors.delete(key);
     const revealError = revealErrors.get(d.downloadId) || null;
     const cancelError = cancelErrors.get(d.downloadId) || null;
-    const snapshot = snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle, portReady, portDisabledTitle);
+    const retryDisabled = d.state === "error" && Boolean(d.itemKey && activeItemKeys?.has(d.itemKey));
+    const retryDisabledTitle = retryDisabled ? "Already downloading" : null;
+    const snapshot = snapshotDownload(
+      d,
+      revealError,
+      cancelError,
+      helperReady,
+      helperDisabledTitle,
+      retryDisabled,
+      retryDisabledTitle,
+    );
     return {
       key,
       itemKey: d.itemKey ?? null,
@@ -819,7 +837,7 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null, portRead
           key,
           snapshot,
           buildActions: ({ idPrefix, titleId }) =>
-            downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle }),
+            downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle, activeItemKeys }),
           cardProps: {
             thumbnail: d.thumbnail,
             duration: d.duration,
@@ -827,8 +845,6 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null, portRead
             qualityTag: qualityLabel(d.height),
             title,
             onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
-            dismissDisabled: !portReady,
-            dismissDisabledTitle: portDisabledTitle,
           },
           extra: {
             lastPercent: d.state === "downloading" ? clampPercent(d.percent) : undefined,
@@ -869,35 +885,23 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null, portRead
   };
 }
 
-function sectionView(section, { portReady = true, portDisabledTitle = null } = {}) {
+function sectionView(section) {
   const titleId = `section-${section.id}-title`;
-  const snapshot = {
-    kind: "section",
-    id: section.id,
-    title: section.title,
-    portReady: section.id === "recent" ? portReady : true,
-    portDisabledTitle: section.id === "recent" ? portDisabledTitle : null,
-  };
   return {
     id: section.id,
-    matches: (prev) => sameSnapshotValue(prev, snapshot),
+    matches: (snapshot) => snapshot?.kind === "section" && snapshot.id === section.id && snapshot.title === section.title,
     build: () => {
       const header = el("div", { className: "section-header" },
         el("h2", { id: titleId, className: "section-title" }, section.title),
         section.id === "recent"
-          ? button(
-              "Clear finished",
-              "section-action",
-              portReady ? () => send({ type: "clearFinished" }) : null,
-              portReady ? {} : { disabled: true, title: portDisabledTitle },
-            )
+          ? button("Clear finished", "section-action", () => send({ type: "clearFinished" }))
           : null);
       const cardList = el("ul", { className: "card-list", role: "list" });
       const element = el("section", { className: "card-section", "aria-labelledby": titleId },
         header,
         cardList);
       return {
-        snapshot,
+        snapshot: { kind: "section", id: section.id, title: section.title },
         element,
         refs: { header, cardList },
       };
@@ -1133,7 +1137,7 @@ function renderBanner(helper) {
     return true;
   }
   const status = helper?.status;
-  const isError = status === "missing" || status === "deps" || status === "stopped";
+  const isError = status === "missing" || status === "deps" || status === "reconnecting" || status === "stopped";
   const isConnecting = status === "connecting";
   const show = isError || isConnecting;
   banner.hidden = !show;
@@ -1187,25 +1191,33 @@ function placeChildAt(parent, element, index) {
 function render(state, { extraAnnouncements = [] } = {}) {
   const focusCtx = captureFocusContext();
   const bannerVisible = renderBanner(state.helper);
-  const portDisconnected = portStatus === "disconnected";
-  const portReady = !portDisconnected;
-  const portDisabledTitle = portDisconnected ? PORT_DISCONNECTED_MESSAGE : null;
-  const helperReady = state.helper?.status === "ok" && portReady;
+  // A lost popup port doesn't disable anything: a click reconnects and is sent on the new port.
+  const helperReady = state.helper?.status === "ok";
   currentHelperReady = helperReady;
-  const helperDisabledTitle = portDisconnected
-    ? PORT_DISCONNECTED_MESSAGE
-    : (helperReady ? null : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable"));
+  const helperDisabledTitle = helperReady
+    ? null
+    : state.helper?.status === "connecting"
+      ? CONNECTING_MESSAGE
+      : state.helper?.status === "reconnecting"
+        ? RECONNECTING_MESSAGE
+        : "Helper unavailable";
   if (!helperReady) {
     menuController.close();
     pendingThumbnails.clear();
     clearThumbnailObservations();
   }
-  const sectionPlans = buildSections(state.items, state.downloads).map((section) => ({
+  const sections = buildSections(state.items, state.downloads);
+  const activeItemKeys = new Set();
+  for (const section of sections) {
+    if (section.id !== "active") continue;
+    for (const row of section.rows) {
+      if (row.download?.itemKey) activeItemKeys.add(row.download.itemKey);
+    }
+  }
+  const sectionPlans = sections.map((section) => ({
     section,
-    view: sectionView(section, { portReady, portDisabledTitle }),
-    rowViews: section.rows.map((row) =>
-      rowView(row, { helperReady, helperDisabledTitle, portReady, portDisabledTitle }),
-    ),
+    view: sectionView(section),
+    rowViews: section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle, activeItemKeys })),
   }));
   const allRowViews = sectionPlans.flatMap((plan) => plan.rowViews);
   const keepRows = new Set(allRowViews.map((v) => v.key));
@@ -1300,6 +1312,13 @@ function handleTransientDownloadError({ downloadId, message }, errorMap, fallbac
 
 function handleReconnectClick() {
   portReconnectAttempts = 0;
+  if (portStatus === "disconnected") {
+    // The popup lost the background, not the helper: reconnect the popup only. Sending
+    // "reconnect" would restart a working helper and fail the downloads in progress.
+    disconnectCurrentPort();
+    if (!connectPort()) liveAnnouncer.announce([{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }]);
+    return;
+  }
   send({ type: "reconnect" });
 }
 
@@ -1388,7 +1407,6 @@ function handlePopupClose() {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("pagehide", handlePopupClose);
-  window.addEventListener("unload", handlePopupClose);
 }
 
 async function resolveInitialTabId() {

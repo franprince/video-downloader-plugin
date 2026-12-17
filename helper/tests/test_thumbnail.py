@@ -22,9 +22,11 @@ from bvd.thumbnail import (
     fetch_thumbnail,
 )
 from tests._http_harness import (
+    make_get_handler,
     patch_dns,
     patch_loopback_connect,
     start_http_server,
+    start_stalled_tcp_server,
     start_tracking_server,
 )
 
@@ -148,17 +150,10 @@ class FetchThumbnailTest(unittest.TestCase):
                 fetch_thumbnail(f"http://cdn.example:{port}/empty", pinned_addrs=("93.184.216.34",))
 
     def test_pins_validated_ip_against_dns_rebinding(self):
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.end_headers()
-                self.wfile.write(PNG_1X1)
-
-            def log_message(self, *args):
-                pass
-
-        port = start_http_server(self, OkHandler)
+        port = start_http_server(
+            self,
+            make_get_handler(PNG_1X1, headers={"Content-Type": "image/png"}),
+        )
 
         getaddrinfo_calls = []
 
@@ -206,18 +201,14 @@ class FetchThumbnailTest(unittest.TestCase):
     def test_blocks_redirects_to_loopback_and_never_forwards_cookies(self):
         canary_hits = []
 
-        class CanaryHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                canary_hits.append(self.path)
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.end_headers()
-                self.wfile.write(PNG_1X1)
-
-            def log_message(self, *args):
-                pass
-
-        canary_port = start_http_server(self, CanaryHandler)
+        canary_port = start_http_server(
+            self,
+            make_get_handler(
+                PNG_1X1,
+                headers={"Content-Type": "image/png"},
+                on_request=lambda h: canary_hits.append(h.path),
+            ),
+        )
 
         status_holder = {"code": 302}
 
@@ -279,24 +270,7 @@ class FetchThumbnailTest(unittest.TestCase):
                 fetch_thumbnail(f"http://public.example:{port}/{MAX_REDIRECTS + 1}")
 
     def test_enforces_short_timeout(self):
-        release = threading.Event()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def stall():
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            with conn:
-                release.wait(timeout=5.0)
-
-        threading.Thread(target=stall, daemon=True).start()
-        self.addCleanup(release.set)
-        self.addCleanup(srv.close)
+        port, _accepted, _release = start_stalled_tcp_server(self, read_request=False)
 
         with patch_loopback_connect(port):
             with self.assertRaises(OSError):
@@ -353,23 +327,15 @@ class FetchThumbnailTest(unittest.TestCase):
     def test_keep_alive_reuses_single_tcp_connection_across_six_requests(self):
         seen_conn_headers = []
 
-        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            disable_nagle_algorithm = True
-
-            def do_GET(self):
-                seen_conn_headers.append(self.headers.get("Connection"))
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(PNG_1X1)))
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                self.wfile.write(PNG_1X1)
-
-            def log_message(self, *args):
-                pass
-
-        server = start_tracking_server(self, KeepAliveHandler)
+        server = start_tracking_server(
+            self,
+            make_get_handler(
+                PNG_1X1,
+                headers={"Content-Type": "image/png"},
+                keep_alive=True,
+                on_request=lambda h: seen_conn_headers.append(h.headers.get("Connection")),
+            ),
+        )
         port = server.port
         self.addCleanup(close_thumbnail_pool)
 
@@ -445,22 +411,10 @@ class FetchThumbnailTest(unittest.TestCase):
             self.assertEqual(server.accepted_connections, 3)
 
     def test_discards_pooled_connection_when_pinned_addrs_change(self):
-        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            disable_nagle_algorithm = True
-
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(PNG_1X1)))
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                self.wfile.write(PNG_1X1)
-
-            def log_message(self, *args):
-                pass
-
-        server = start_tracking_server(self, KeepAliveHandler)
+        server = start_tracking_server(
+            self,
+            make_get_handler(PNG_1X1, headers={"Content-Type": "image/png"}, keep_alive=True),
+        )
         port = server.port
         self.addCleanup(close_thumbnail_pool)
 
@@ -599,22 +553,11 @@ class FetchThumbnailTest(unittest.TestCase):
                     accepted.append(addr)
                     return server_ctx.wrap_socket(sock, server_side=True), addr
 
-            class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-                protocol_version = "HTTP/1.1"
-                disable_nagle_algorithm = True
-
-                def do_GET(self):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(PNG_1X1)))
-                    self.send_header("Connection", "keep-alive")
-                    self.end_headers()
-                    self.wfile.write(PNG_1X1)
-
-                def log_message(self, *args):
-                    pass
-
-            port = start_http_server(self, KeepAliveHandler, server_cls=TLSServer)
+            port = start_http_server(
+                self,
+                make_get_handler(PNG_1X1, headers={"Content-Type": "image/png"}, keep_alive=True),
+                server_cls=TLSServer,
+            )
             self.addCleanup(close_thumbnail_pool)
 
             expected = f"data:image/png;base64,{base64.b64encode(PNG_1X1).decode('ascii')}"

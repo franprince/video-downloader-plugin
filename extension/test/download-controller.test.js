@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createCookieCollector, createCookieStoreCache } from "../lib/cookie-store.js";
 import { createDownloadController } from "../lib/download-controller.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { TabStore } from "../lib/tabs.js";
@@ -249,4 +250,164 @@ test("startDownload records private-window downloads as incognito and retry keep
 
   const normal = await controller.startDownload(1, url, null);
   assert.equal(normal.incognito, false);
+});
+
+test("createDownloadController records cookieStoreId/incognito; a retry after the store closed falls back to the worker's own profile", async () => {
+  let activeStores = [
+    { id: "0", tabIds: [1] },
+    { id: "1", tabIds: [10] },
+  ];
+  const cookieStoreCache = createCookieStoreCache({
+    getAllCookieStores: async () => activeStores.map((s) => ({ id: s.id, tabIds: [...s.tabIds] })),
+  });
+  const getAllCalls = [];
+  const collectCookies = createCookieCollector({
+    cookieStoreCache,
+    getAllCookies: async (details) => {
+      getAllCalls.push(details);
+      if (details.storeId === "0") {
+        return [{ name: "sid", value: "normal-profile-cookie", domain: "vimeo.com", path: "/", secure: true }];
+      }
+      if (details.storeId === "1") {
+        return [{ name: "sid", value: "private-profile-cookie", domain: "vimeo.com", path: "/", secure: true }];
+      }
+      return [];
+    },
+  });
+
+  const tabs = new TabStore();
+  tabs.addSite(10, { url: "https://vimeo.com/1", pageUrl: "https://vimeo.com/1", referer: null, extractor: "Vimeo" });
+  tabs.setProbe(10, "https://vimeo.com/1", {
+    ok: true,
+    info: { title: "Private Clip", thumbnail: null, duration: 60, heights: [720], useCookies: true },
+  });
+
+  const storageData = {};
+  const storage = {
+    async get(key) { return key in storageData ? { [key]: structuredClone(storageData[key]) } : {}; },
+    async set(obj) { Object.assign(storageData, structuredClone(obj)); },
+  };
+  const downloads = new DownloadStore({ storage });
+  const helperRequests = [];
+  const helper = {
+    async request(method, payload) {
+      helperRequests.push({ method, payload });
+      return {};
+    },
+  };
+
+  let seq = 0;
+  const controller = createDownloadController({
+    tabs,
+    downloads,
+    helper,
+    collectCookies,
+    resolveTabContext: async (tabId) => ({
+      cookieStoreId: await cookieStoreCache.get(tabId),
+      incognito: tabId === 10,
+    }),
+    randomUUID: () => `dl-${++seq}`,
+  });
+
+  // Start download in Private tab 10.
+  await controller.startDownload(10, "https://vimeo.com/1", 720);
+  await tick();
+  const initial = downloads.get("dl-1");
+  assert.equal(initial.incognito, true);
+  assert.equal(initial.request.cookieStoreId, "1");
+  assert.equal(initial.request.incognito, true);
+  assert.equal("cookies" in initial.request, false);
+  assert.equal(helperRequests.length, 1);
+  assert.deepEqual(helperRequests[0].payload.cookies.map((c) => c.value), ["private-profile-cookie"]);
+  assert.ok(getAllCalls.every((c) => c.storeId === "1"));
+
+  // Download fails, and then the Private tab AND Private window close.
+  downloads.apply({ event: "error", downloadId: "dl-1", message: "network error" });
+  await tick();
+  assert.equal(JSON.stringify(storageData).includes("private-profile-cookie"), false);
+  assert.deepEqual(storageData.downloads, []);
+
+  cookieStoreCache.clear(10);
+  tabs.removeTab(10);
+  activeStores = [{ id: "0", tabIds: [1] }];
+  getAllCalls.length = 0;
+
+  // Retrying after the Private store is gone never names normal store "0": it asks without a
+  // storeId, which in split incognito mode the browser answers from this (Private) worker's profile.
+  const retried = controller.retry("dl-1");
+  assert.ok(retried);
+  assert.equal(retried.incognito, true);
+  await tick();
+  assert.ok(getAllCalls.length > 0);
+  assert.ok(getAllCalls.every((c) => !("storeId" in c)));
+  assert.equal(helperRequests.length, 2);
+  assert.equal(helperRequests[1].payload.cookieStoreId, "1");
+  assert.equal(helperRequests[1].payload.incognito, true);
+});
+
+test("createDownloadController retry reads recorded Private store when original tab closed but store remains active", async () => {
+  let activeStores = [
+    { id: "0", tabIds: [1] },
+    { id: "1", tabIds: [10, 11] },
+  ];
+  const cookieStoreCache = createCookieStoreCache({
+    getAllCookieStores: async () => activeStores.map((s) => ({ id: s.id, tabIds: [...s.tabIds] })),
+  });
+  const getAllCalls = [];
+  const collectCookies = createCookieCollector({
+    cookieStoreCache,
+    getAllCookies: async (details) => {
+      getAllCalls.push(details);
+      if (details.storeId === "1") {
+        return [{ name: "sid", value: "still-active-private", domain: "vimeo.com", path: "/", secure: true }];
+      }
+      return [{ name: "sid", value: "normal-secret", domain: "vimeo.com", path: "/", secure: true }];
+    },
+  });
+
+  const tabs = new TabStore();
+  tabs.addSite(10, { url: "https://vimeo.com/2", pageUrl: "https://vimeo.com/2", referer: null, extractor: "Vimeo" });
+  tabs.setProbe(10, "https://vimeo.com/2", {
+    ok: true,
+    info: { title: "Private Clip 2", thumbnail: null, duration: 30, heights: [1080], useCookies: true },
+  });
+
+  const downloads = new DownloadStore({ storage: { get: async () => ({}), set: async () => {} } });
+  const helperRequests = [];
+  let seq = 0;
+  const controller = createDownloadController({
+    tabs,
+    downloads,
+    helper: {
+      async request(method, payload) {
+        helperRequests.push({ method, payload });
+        return {};
+      },
+    },
+    collectCookies,
+    resolveTabContext: async (tabId) => ({
+      cookieStoreId: await cookieStoreCache.get(tabId),
+      incognito: tabId === 10,
+    }),
+    randomUUID: () => `dl-${++seq}`,
+  });
+
+  await controller.startDownload(10, "https://vimeo.com/2", 1080);
+  await tick();
+  downloads.apply({ event: "error", downloadId: "dl-1", message: "timeout" });
+
+  // Original Private tab 10 closes, but Private tab 11 keeps store "1" alive.
+  cookieStoreCache.clear(10);
+  tabs.removeTab(10);
+  activeStores = [
+    { id: "0", tabIds: [1] },
+    { id: "1", tabIds: [11] },
+  ];
+  getAllCalls.length = 0;
+
+  controller.retry("dl-1");
+  await tick();
+  assert.ok(getAllCalls.length > 0);
+  assert.ok(getAllCalls.every((c) => c.storeId === "1"));
+  assert.deepEqual(helperRequests[1].payload.cookies.map((c) => c.value), ["still-active-private"]);
 });
