@@ -29,6 +29,7 @@ export function createProbeController({
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
 }) {
   const navGenerations = new Map(); // tabId -> number
+  let nextNavGen = 1;
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
     maxConcurrentGlobal,
@@ -123,13 +124,34 @@ export function createProbeController({
     if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
     let navGen = null;
     if (d.frameId === 0) {
-      navGen = (navGenerations.get(d.tabId) ?? 0) + 1;
+      navGen = nextNavGen++;
       navGenerations.set(d.tabId, navGen);
       cancelTab(d.tabId, { source: "site" });
       tabs.resetSite(d.tabId);
     }
     await checkSite(d.tabId, d.frameId, d.url);
     if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
+      await flushDeferredStreams(d.tabId);
+    }
+  }
+
+  // A real same-document route change in a frame. In the main frame this is what develop did for
+  // any history update: drop the site rows and site probes, keep the streams (one fetched just
+  // before pushState is never requested again), recheck, and release streams if no site is left.
+  // In a subframe only that frame's site rows go; its streams are released the same way.
+  async function onRouteTransition(d) {
+    let navGen = null;
+    if (d.frameId === 0) {
+      navGen = nextNavGen++;
+      navGenerations.set(d.tabId, navGen);
+      cancelTab(d.tabId, { source: "site" });
+      tabs.resetSite(d.tabId);
+    } else {
+      tabs.resetFrame(d.tabId, d.frameId);
+    }
+    await checkSite(d.tabId, d.frameId, d.url);
+    const current = d.frameId !== 0 || navGenerations.get(d.tabId) === navGen;
+    if (current && !tabs.hasSite(d.tabId)) {
       await flushDeferredStreams(d.tabId);
     }
   }
@@ -177,6 +199,7 @@ export function createProbeController({
   return {
     onStreamFound,
     onHistoryStateUpdated,
+    onRouteTransition,
     flushDeferredStreams,
     probe,
     reprobeAll,

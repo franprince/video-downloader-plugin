@@ -803,3 +803,75 @@ test("numbered chunks of one rendition are recognised as a series and removed", 
   assert.equal(store.items(1).length, 5);
   assert.ok(changes.length > 0);
 });
+
+test("addSite records frameId and resetFrame clears only matching subframe site items", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const mainUrl = "https://blog.example.com/post";
+  const embedA = "https://player.vimeo.com/video/1";
+  const embedB = "https://player.vimeo.com/video/2";
+
+  const mainItem = store.addSite(1, { url: mainUrl, pageUrl: mainUrl, referer: null, extractor: "Generic" });
+  const subA = store.addSite(1, { url: embedA, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 5 });
+  const subB = store.addSite(1, { url: embedB, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 9 });
+  stream(store, MASTER, 1);
+
+  assert.equal(mainItem.frameId, 0);
+  assert.equal(subA.frameId, 5);
+  assert.equal(subB.frameId, 9);
+  changed.length = 0;
+
+  // Clearing frame 5 removes only embedA while keeping mainUrl, embedB, and streams.
+  store.resetFrame(1, 5);
+  assert.deepEqual(changed, [1]);
+  assert.equal(store.get(1, embedA), undefined);
+  assert.ok(store.get(1, mainUrl));
+  assert.ok(store.get(1, embedB));
+  assert.ok(store.get(1, MASTER));
+
+  // Clearing a frame with no items is a no-op.
+  store.resetFrame(1, 5);
+  store.resetFrame(99, 5);
+  assert.deepEqual(changed, [1]);
+
+  // Clearing the last item deletes the empty tab entry.
+  store.addSite(2, { url: embedA, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 3 });
+  store.resetFrame(2, 3);
+  assert.equal(store._tabs.has(2), false);
+});
+
+test("resetRoute clears the site items but keeps streams, while updatePageUrl and getFrameUrl track page metadata", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const mainUrl = "https://blog.example.com/post";
+  const cosmeticUrl = "https://blog.example.com/post?utm_source=share#comments";
+  const embedUrl = "https://player.vimeo.com/video/1";
+
+  store.addSite(1, { url: mainUrl, pageUrl: mainUrl, referer: null, extractor: "Generic", frameId: 0 });
+  store.addSite(1, { url: embedUrl, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 4 });
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  assert.equal(store.getFrameUrl(1, 0), mainUrl);
+  assert.equal(store.getFrameUrl(1, 4), embedUrl);
+  assert.equal(store.getFrameUrl(1, 99), null);
+  assert.equal(store.getFrameUrl(99, 0), null);
+
+  // updatePageUrl updates stored pageUrl metadata without emitting onChange.
+  store.updatePageUrl(1, cosmeticUrl);
+  assert.deepEqual(changed, []);
+  assert.equal(store.get(1, mainUrl).pageUrl, cosmeticUrl);
+  assert.equal(store.get(1, embedUrl).pageUrl, cosmeticUrl);
+  assert.equal(store.get(1, MASTER).pageUrl, cosmeticUrl);
+
+  // resetRoute clears the site items (main frame and iframes, as develop did) and emits onChange
+  // once; the stream stays.
+  store.resetRoute(1);
+  assert.deepEqual(changed, [1]);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+  assert.equal(store.canAddStream(1, MASTER), false);
+});

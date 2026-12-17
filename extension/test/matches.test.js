@@ -408,6 +408,7 @@ test("embedded player.vimeo.com/video/76979871 subframe calls tabs.addSite with 
   assert.equal(item.referer, "https://blog.example.com/");
   assert.equal(item.extractor, "Vimeo");
   assert.equal(item.title, "Vimeo Demo Post");
+  assert.equal(item.frameId, 42);
   assert.equal(probed.length, 1);
   assert.equal(probed[0].tabId, 7);
   assert.equal(probed[0].item.url, vimeoUrl);

@@ -291,6 +291,7 @@ export function createSiteMatcher({
       referer: frameId === 0 ? null : sanitizeReferer(tab.url, url),
       extractor,
       title: tab.title,
+      frameId,
     });
     if (item) probe(tabId, item);
   }
