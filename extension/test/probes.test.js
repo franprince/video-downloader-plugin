@@ -7,39 +7,55 @@ function item(url) {
   return { key: url, url, source: "stream", kind: "hls", pageUrl: "https://example.com" };
 }
 
-test("caps concurrent probes per tab and drains queued items", async () => {
+function makeProbeScheduler({
+  maxConcurrentPerTab,
+  maxConcurrentGlobal,
+  startRequestId = 1,
+  runProbe,
+} = {}) {
   const started = [];
   const pending = new Map();
+  const cancelled = [];
   const results = [];
-  let nextId = 1;
+  let nextId = startRequestId;
 
-  const scheduler = new ProbeScheduler({
-    maxConcurrentPerTab: 2,
-    runProbe: (_tabId, it, { onRequestId }) => {
-      const id = nextId++;
-      onRequestId(id);
-      started.push(it.url);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: () => {},
+  const defaultRunProbe = (tabId, it, { priority, onRequestId }) => {
+    const id = nextId++;
+    onRequestId(id);
+    started.push({ id, tabId, url: it.url, source: it.source, priority });
+    const d = deferred();
+    pending.set(it.url, d);
+    return d.promise;
+  };
+
+  const opts = {
+    runProbe: runProbe ?? defaultRunProbe,
+    cancelRequests: (ids) => cancelled.push(...ids),
     onResult: (tabId, key, result) => results.push({ tabId, key, result }),
-  });
+  };
+  if (maxConcurrentPerTab !== undefined) opts.maxConcurrentPerTab = maxConcurrentPerTab;
+  if (maxConcurrentGlobal !== undefined) opts.maxConcurrentGlobal = maxConcurrentGlobal;
+
+  const scheduler = new ProbeScheduler(opts);
+  return { scheduler, started, pending, cancelled, results };
+}
+
+test("caps concurrent probes per tab and drains queued items", async () => {
+  const { scheduler, started, pending, results } = makeProbeScheduler({ maxConcurrentPerTab: 2 });
 
   scheduler.enqueue(1, item("https://a/1.m3u8"));
   scheduler.enqueue(1, item("https://a/2.m3u8"));
   scheduler.enqueue(1, item("https://a/3.m3u8"));
   scheduler.enqueue(1, item("https://a/4.m3u8"));
 
-  assert.deepEqual(started, ["https://a/1.m3u8", "https://a/2.m3u8"]);
+  assert.deepEqual(started.map((s) => s.url), ["https://a/1.m3u8", "https://a/2.m3u8"]);
   assert.equal(scheduler.activeCount(1), 2);
   assert.equal(scheduler.queuedCount(1), 2);
 
   pending.get("https://a/1.m3u8").resolve({ info: { title: "1" } });
   await tick();
 
-  assert.deepEqual(started, ["https://a/1.m3u8", "https://a/2.m3u8", "https://a/3.m3u8"]);
+  assert.deepEqual(started.map((s) => s.url), ["https://a/1.m3u8", "https://a/2.m3u8", "https://a/3.m3u8"]);
   assert.equal(scheduler.activeCount(1), 2);
   assert.equal(scheduler.queuedCount(1), 1);
 
@@ -56,42 +72,19 @@ test("caps concurrent probes per tab and drains queued items", async () => {
 });
 
 test("per-tab concurrency cap isolates tabs from each other", () => {
-  const started = [];
-  const scheduler = new ProbeScheduler({
-    maxConcurrentPerTab: 1,
-    runProbe: (tabId, it, { onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push([tabId, it.url]);
-      return new Promise(() => {});
-    },
-    cancelRequests: () => {},
-    onResult: () => {},
-  });
+  const { scheduler, started } = makeProbeScheduler({ maxConcurrentPerTab: 1 });
 
   scheduler.enqueue(1, item("https://a/1.m3u8"));
   scheduler.enqueue(1, item("https://a/2.m3u8"));
   scheduler.enqueue(2, item("https://b/1.m3u8"));
 
-  assert.deepEqual(started, [[1, "https://a/1.m3u8"], [2, "https://b/1.m3u8"]]);
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [[1, "https://a/1.m3u8"], [2, "https://b/1.m3u8"]]);
 });
 
 test("cancelTab drops queued probes, cancels active request IDs, and ignores late replies", async () => {
-  const pending = new Map();
-  const cancelled = [];
-  const results = [];
-  let nextId = 10;
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, pending, cancelled, results } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
-    runProbe: (_tabId, it, { onRequestId }) => {
-      const id = nextId++;
-      onRequestId(id);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: (ids) => cancelled.push(...ids),
-    onResult: (tabId, key, result) => results.push({ tabId, key, result }),
+    startRequestId: 10,
   });
 
   scheduler.enqueue(5, item("https://a/1.m3u8"));
@@ -119,7 +112,7 @@ test("cancelTab during async cookie collection prevents helper dispatch", async 
   const cookieStep = deferred();
   let dispatched = 0;
 
-  const scheduler = new ProbeScheduler({
+  const { scheduler } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
     runProbe: async (_tabId, _it, { isCancelled, onRequestId }) => {
       await cookieStep.promise;
@@ -128,8 +121,6 @@ test("cancelTab during async cookie collection prevents helper dispatch", async 
       dispatched++;
       return { info: { title: "ok" } };
     },
-    cancelRequests: () => {},
-    onResult: () => {},
   });
 
   scheduler.enqueue(3, item("https://a/1.m3u8"));
@@ -141,17 +132,7 @@ test("cancelTab during async cookie collection prevents helper dispatch", async 
 });
 
 test("manual priority reprobe bypasses per-tab concurrency cap", () => {
-  const started = [];
-  const scheduler = new ProbeScheduler({
-    maxConcurrentPerTab: 2,
-    runProbe: (_tabId, it, { priority, onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push({ url: it.url, priority });
-      return new Promise(() => {});
-    },
-    cancelRequests: () => {},
-    onResult: () => {},
-  });
+  const { scheduler, started } = makeProbeScheduler({ maxConcurrentPerTab: 2 });
 
   scheduler.enqueue(1, item("https://a/1.m3u8"));
   scheduler.enqueue(1, item("https://a/2.m3u8"));
@@ -160,7 +141,7 @@ test("manual priority reprobe bypasses per-tab concurrency cap", () => {
 
   // Manual reprobe of queued item starts immediately with priority: true.
   scheduler.enqueue(1, item("https://a/3.m3u8"), { priority: true });
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map(({ url, priority }) => ({ url, priority })), [
     { url: "https://a/1.m3u8", priority: false },
     { url: "https://a/2.m3u8", priority: false },
     { url: "https://a/3.m3u8", priority: true },
@@ -173,24 +154,9 @@ function siteItem(url) {
 }
 
 test("cancelTab with source filter cancels only matching active and queued probes and drains remaining queue", async () => {
-  const started = [];
-  const pending = new Map();
-  const cancelled = [];
-  const results = [];
-  let nextId = 100;
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started, pending, cancelled, results } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
-    runProbe: (_tabId, it, { onRequestId }) => {
-      const id = nextId++;
-      onRequestId(id);
-      started.push({ id, url: it.url, source: it.source });
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: (ids) => cancelled.push(...ids),
-    onResult: (tabId, key, result) => results.push({ tabId, key, result }),
+    startRequestId: 100,
   });
 
   const site1Promise = scheduler.enqueue(7, siteItem("https://yt/1"));
@@ -236,21 +202,7 @@ test("cancelTab with source filter cancels only matching active and queued probe
 });
 
 test("cancelTab with source filter cleans up tab state when no non-matching probes remain", async () => {
-  const pending = new Map();
-  const cancelled = [];
-  let nextId = 1;
-
-  const scheduler = new ProbeScheduler({
-    maxConcurrentPerTab: 2,
-    runProbe: (_tabId, it, { onRequestId }) => {
-      onRequestId(nextId++);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: (ids) => cancelled.push(...ids),
-    onResult: () => {},
-  });
+  const { scheduler, pending, cancelled } = makeProbeScheduler({ maxConcurrentPerTab: 2 });
 
   const p1 = scheduler.enqueue(9, siteItem("https://yt/a"));
   const p2 = scheduler.enqueue(9, siteItem("https://yt/b"));
@@ -274,10 +226,8 @@ test("enforces global concurrency cap of 4 across tabs and drains all queued pro
   assert.equal(MAX_CONCURRENT_PROBES_GLOBAL, 4);
   let inFlight = 0;
   let peakInFlight = 0;
-  const pending = new Map();
-  const results = [];
 
-  const scheduler = new ProbeScheduler({
+  const { scheduler, pending, results } = makeProbeScheduler({
     runProbe: (_tabId, it, { onRequestId }) => {
       onRequestId(pending.size + 1);
       inFlight++;
@@ -286,8 +236,6 @@ test("enforces global concurrency cap of 4 across tabs and drains all queued pro
       pending.set(it.url, d);
       return d.promise.finally(() => { inFlight--; });
     },
-    cancelRequests: () => {},
-    onResult: (tabId, key, result) => results.push({ tabId, key, result }),
   });
 
   const promises = [];
@@ -315,21 +263,9 @@ test("enforces global concurrency cap of 4 across tabs and drains all queued pro
 });
 
 test("dequeues active-tab probes before background-tab probes with FIFO order within each tier", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started, pending } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
     maxConcurrentGlobal: 2,
-    runProbe: (tabId, it, { onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push([tabId, it.url]);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: () => {},
-    onResult: () => {},
   });
 
   scheduler.promoteTab(5);
@@ -345,7 +281,7 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
   scheduler.enqueue(5, item("https://t5/2.m3u8"));
   scheduler.enqueue(4, item("https://t4/1.m3u8"));
 
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/1.m3u8"],
     [1, "https://t1/2.m3u8"],
   ]);
@@ -355,7 +291,7 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
   pending.get("https://t1/2.m3u8").resolve({ info: { title: "2" } });
   await tick();
 
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/1.m3u8"],
     [1, "https://t1/2.m3u8"],
     [5, "https://t5/1.m3u8"],
@@ -367,7 +303,7 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
   pending.get("https://t5/2.m3u8").resolve({ info: { title: "5-2" } });
   await tick();
 
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/1.m3u8"],
     [1, "https://t1/2.m3u8"],
     [5, "https://t5/1.m3u8"],
@@ -378,25 +314,13 @@ test("dequeues active-tab probes before background-tab probes with FIFO order wi
 
   pending.get("https://t2/1.m3u8").resolve({ info: { title: "2-1" } });
   await tick();
-  assert.deepEqual(started[6], [4, "https://t4/1.m3u8"]);
+  assert.deepEqual([started[6].tabId, started[6].url], [4, "https://t4/1.m3u8"]);
 });
 
 test("promoteTab and demoteTab dynamically reprioritize queued probes on tab focus change", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started, pending } = makeProbeScheduler({
     maxConcurrentPerTab: 1,
     maxConcurrentGlobal: 1,
-    runProbe: (tabId, it, { onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push([tabId, it.url]);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: () => {},
-    onResult: () => {},
   });
 
   scheduler.promoteTab(2);
@@ -413,7 +337,7 @@ test("promoteTab and demoteTab dynamically reprioritize queued probes on tab foc
   await tick();
 
   // Tab 4 was promoted ahead of demoted tab 2 and tab 3.
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/busy.m3u8"],
     [4, "https://t4/1.m3u8"],
   ]);
@@ -421,28 +345,13 @@ test("promoteTab and demoteTab dynamically reprioritize queued probes on tab foc
   // Next, demoted tab 2 runs ahead of tab 3 by FIFO sequence order.
   pending.get("https://t4/1.m3u8").resolve({ info: { title: "ok" } });
   await tick();
-  assert.deepEqual(started[2], [2, "https://t2/1.m3u8"]);
+  assert.deepEqual([started[2].tabId, started[2].url], [2, "https://t2/1.m3u8"]);
 });
 
 test("cancelTab frees global slots and drains highest-priority eligible probes from other tabs", async () => {
-  const started = [];
-  const pending = new Map();
-  const cancelled = [];
-  let nextId = 1;
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started, cancelled } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
     maxConcurrentGlobal: 2,
-    runProbe: (tabId, it, { onRequestId }) => {
-      const id = nextId++;
-      onRequestId(id);
-      started.push([tabId, it.url]);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: (ids) => cancelled.push(...ids),
-    onResult: () => {},
   });
 
   scheduler.enqueue(1, item("https://t1/1.m3u8"));
@@ -457,7 +366,7 @@ test("cancelTab frees global slots and drains highest-priority eligible probes f
   // Cancelling tab 1 cancels its 2 requests and immediately drains tab 3 (active) and tab 2 (bg).
   scheduler.cancelTab(1);
   assert.deepEqual(cancelled, [1, 2]);
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/1.m3u8"],
     [1, "https://t1/2.m3u8"],
     [3, "https://t3/1.m3u8"],
@@ -468,21 +377,9 @@ test("cancelTab frees global slots and drains highest-priority eligible probes f
 });
 
 test("skips queued probes from a tab at its per-tab cap to fill an idle global slot", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started, pending } = makeProbeScheduler({
     maxConcurrentPerTab: 1,
     maxConcurrentGlobal: 2,
-    runProbe: (tabId, it, { onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push([tabId, it.url]);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: () => {},
-    onResult: () => {},
   });
 
   scheduler.promoteTab(1);
@@ -491,7 +388,7 @@ test("skips queued probes from a tab at its per-tab cap to fill an idle global s
   scheduler.enqueue(2, item("https://t2/1.m3u8")); // active slot 2
   scheduler.enqueue(3, item("https://t3/1.m3u8")); // queued (global cap 2)
 
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/1.m3u8"],
     [2, "https://t2/1.m3u8"],
   ]);
@@ -499,7 +396,7 @@ test("skips queued probes from a tab at its per-tab cap to fill an idle global s
   // Tab 2 finishes: tab 1 is still at its per-tab cap (1), so tab 3 fills the freed global slot.
   pending.get("https://t2/1.m3u8").resolve({ info: { title: "2" } });
   await tick();
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => [s.tabId, s.url]), [
     [1, "https://t1/1.m3u8"],
     [2, "https://t2/1.m3u8"],
     [3, "https://t3/1.m3u8"],
@@ -508,26 +405,13 @@ test("skips queued probes from a tab at its per-tab cap to fill an idle global s
   // Tab 1 finishes: tab 1's second item now becomes eligible and drains immediately.
   pending.get("https://t1/1.m3u8").resolve({ info: { title: "1" } });
   await tick();
-  assert.deepEqual(started[3], [1, "https://t1/2.m3u8"]);
+  assert.deepEqual([started[3].tabId, started[3].url], [1, "https://t1/2.m3u8"]);
 });
 
 test("clear() drops queued probes, cancels active probes, ignores late replies, and preserves active tabs", async () => {
-  const pending = new Map();
-  const results = [];
-  const started = [];
-
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started, pending, results } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
     maxConcurrentGlobal: 2,
-    runProbe: (tabId, it, { onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push([tabId, it.url]);
-      const d = deferred();
-      pending.set(it.url, d);
-      return d.promise;
-    },
-    cancelRequests: () => {},
-    onResult: (tabId, key, result) => results.push({ tabId, key, result }),
   });
 
   scheduler.promoteTab(2);
@@ -562,17 +446,9 @@ test("clear() drops queued probes, cancels active probes, ignores late replies, 
 });
 
 test("manual priority reprobe bypasses global concurrency cap and forwards priority: true", () => {
-  const started = [];
-  const scheduler = new ProbeScheduler({
+  const { scheduler, started } = makeProbeScheduler({
     maxConcurrentPerTab: 2,
     maxConcurrentGlobal: 4,
-    runProbe: (tabId, it, { priority, onRequestId }) => {
-      onRequestId(started.length + 1);
-      started.push({ tabId, url: it.url, priority });
-      return new Promise(() => {});
-    },
-    cancelRequests: () => {},
-    onResult: () => {},
   });
 
   // Fill all 4 global slots across tabs 1 and 2.
@@ -588,5 +464,8 @@ test("manual priority reprobe bypasses global concurrency cap and forwards prior
   scheduler.enqueue(3, item("https://t3/1.m3u8"), { priority: true });
   assert.equal(scheduler.activeCount(), 5);
   assert.equal(scheduler.queuedCount(), 0);
-  assert.deepEqual(started[4], { tabId: 3, url: "https://t3/1.m3u8", priority: true });
+  assert.deepEqual(
+    { tabId: started[4].tabId, url: started[4].url, priority: started[4].priority },
+    { tabId: 3, url: "https://t3/1.m3u8", priority: true },
+  );
 });
