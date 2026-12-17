@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMenuController } from "../popup/menu-controller.js";
+import { tick } from "./helpers/async.js";
 
 function createFakeDoc() {
   const doc = {
@@ -675,10 +676,6 @@ test("reattaching via attach during a live render keeps menu open when focusin t
   assert.equal(doc.activeElement, outside);
 });
 
-function flushMacrotask() {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
 test("outside pointerdown defers focusin close until click on a Download button", async () => {
   const doc = createFakeDoc();
   const controller = createMenuController({ doc });
@@ -715,7 +712,7 @@ test("outside pointerdown defers focusin close until click on a Download button"
   assert.equal(doc.activeElement, downloadBtn);
 
   // Trailing macrotask stays a clean no-op and subsequent keyboard focusin still closes immediately.
-  await flushMacrotask();
+  await tick();
   controller.open("video-1");
   doc.dispatch("focusin", { target: downloadBtn });
   assert.equal(controller.isOpen("video-1"), false);
@@ -750,7 +747,7 @@ test("outside pointerdown on another card caret keeps Card 1 open until click an
   assert.equal(second.menu.hidden, false);
 
   // Trailing pointerup macrotask must not close Card 2.
-  await flushMacrotask();
+  await tick();
   assert.equal(controller.isOpen("video-2"), true);
   assert.equal(second.menu.hidden, false);
 });
@@ -774,7 +771,7 @@ test("outside pointerdown on a non-focusable element stays open until click clos
   assert.equal(controller.isOpen("video-1"), false);
   assert.equal(first.menu.hidden, true);
 
-  await flushMacrotask();
+  await tick();
   assert.equal(controller.isOpen("video-1"), false);
 });
 
@@ -794,7 +791,7 @@ test("aborted outside drag with pointerup or pointercancel and no click closes m
   assert.equal(controller.isOpen("video-1"), true);
   assert.equal(first.menu.hidden, false);
 
-  await flushMacrotask();
+  await tick();
   assert.equal(controller.isOpen("video-1"), false);
   assert.equal(first.menu.hidden, true);
   assert.equal(first.caret.getAttribute("aria-expanded"), "false");
@@ -808,7 +805,7 @@ test("aborted outside drag with pointerup or pointercancel and no click closes m
 
   assert.equal(controller.isOpen("video-1"), true);
 
-  await flushMacrotask();
+  await tick();
   assert.equal(controller.isOpen("video-1"), false);
   assert.equal(first.menu.hidden, true);
 });

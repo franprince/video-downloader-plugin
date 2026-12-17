@@ -6,6 +6,7 @@ import { classifyRequest } from "../lib/media.js";
 import { createProbeController } from "../lib/probe.js";
 import { isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders } from "../lib/request.js";
 import { MAX_STREAMS_PER_TAB, TabStore } from "../lib/tabs.js";
+import { deferred, tick } from "./helpers/async.js";
 
 const SITE_A = "https://www.youtube.com/watch?v=aaa";
 const SITE_B = "https://www.youtube.com/watch?v=bbb";
@@ -277,13 +278,13 @@ test("flushed deferred streams respect per-tab concurrency cap, support cancelTa
   // Flush deferred streams after site removal: only 2 start concurrently.
   tabs.resetSite(1);
   const flushPromise = controller.flushDeferredStreams(1);
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(started.map((s) => s.url), [urls[0], urls[1]]);
   assert.equal(started[0].priority, false);
 
   // Manual priority reprobe of a queued item bypasses the cap with priority: true.
   const prioPromise = controller.probe(1, tabs.get(1, urls[2]), { priority: true });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(started.map((s) => s.url), [urls[0], urls[1], urls[2]]);
   assert.equal(started[2].priority, true);
 
@@ -428,15 +429,6 @@ test("hidden streams added via onStreamFound emit 0 onChange events on site-matc
   for (let i = 0; i < 10; i++) assert.ok(tabs.get(1, `https://cdn.example.com/hidden-${i}.m3u8`));
 });
 
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 test("rapid onHistoryStateUpdated calls do not prematurely flush deferred streams while newer navigation is matching", async () => {
   const pendingChecks = new Map();
   const { tabs, controller, thumbnails, probeCalls } = makeHarness({
@@ -569,7 +561,7 @@ test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandone
 
   // Start an active stream probe on tab 1 before site navigation.
   const streamFound = probeController.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(startedProbes, [{ id: 1, url: STREAM_1, kind: "stream" }]);
 
   // Navigate to SITE_A -> matches and starts active site probe (id 2).
@@ -603,7 +595,7 @@ test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandone
 
   // First rapid match (v1) finishes after being superseded -> only final match (v5) should run next.
   pendingMatches.get(urls[0]).resolve({ extractor: "Youtube" });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.equal(pendingMatches.has(urls[1]), false);
   assert.equal(pendingMatches.has(urls[2]), false);
   assert.equal(pendingMatches.has(urls[3]), false);
@@ -624,7 +616,7 @@ test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandone
   pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Stream 1" }) });
   pendingProbes.get(urls[4]).resolve({ info: okInfo({ title: "Final Video" }) });
   await streamFound;
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
   assert.equal(tabs.get(1, urls[4]).status, "ready");
@@ -675,7 +667,7 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
   tabs.onChange((tabId) => events.push(`change:${tabId}`));
 
   const reprobePromise = controller.reprobeAll();
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
 
   // Batched onChange fired once per tab before any probe started.
   const firstProbeIdx = events.findIndex((e) => e.startsWith("probe:"));
@@ -695,7 +687,7 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
     const batch = [...pending.entries()];
     pending.clear();
     for (const [, d] of batch) d.resolve({ info: okInfo() });
-    await new Promise((r) => setTimeout(r, 0));
+    await tick();
   }
   await reprobePromise;
   assert.equal(started.length, 8);
@@ -751,13 +743,13 @@ test("createProbeController coordinates with activeTabs on sync, activation, rem
       controller.probe(tabId, item);
     }
   }
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.equal(started.length, 4);
 
   // Manual priority reprobe on queued tab 4 bypasses the global cap and sends priority: true.
   const prioItem = tabs.get(4, "https://cdn.example.com/s-4-1.m3u8");
   controller.probe(4, prioItem, { priority: true });
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.equal(started.length, 5);
   assert.equal(started[4].url, "https://cdn.example.com/s-4-1.m3u8");
   assert.equal(started[4].priority, true);
@@ -770,7 +762,7 @@ test("createProbeController coordinates with activeTabs on sync, activation, rem
   // Removing tab 1 cancels its 2 active probes and drains tab 3 ahead of tab 4's remaining item.
   activeTabs.onTabRemoved(1);
   controller.cancelTab(1);
-  await new Promise((r) => setTimeout(r, 0));
+  await tick();
   assert.deepEqual(cancelledIds, [1, 2]);
   assert.equal(started[5].url, "https://cdn.example.com/s-3-1.m3u8");
   assert.equal(started[5].priority, false);
