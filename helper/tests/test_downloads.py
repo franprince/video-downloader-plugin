@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import json
 import os
@@ -981,6 +982,309 @@ class PlaceFileTest(unittest.TestCase):
                 self.assertTrue(src.exists())
                 self.assertEqual(src.read_bytes(), b"keep-source")
                 self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+
+    def test_same_fs_hardlink_unsupported_falls_back_to_renameat2(self):
+        for i, err in enumerate((errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK)):
+            with self.subTest(err=errno.errorcode.get(err, err), i=i):
+                dl = self.dl / f"same-{i}-{err}"
+                dl.mkdir()
+                existing = dl / "Clip.mp4"
+                existing.write_bytes(b"existing-video")
+                src = self.src_dir / f"src-{i}-{err}.mp4"
+                src.write_bytes(b"new-video")
+
+                with mock.patch("bvd.downloads.os.link", side_effect=OSError(err, "unsupported")):
+                    placed = place_file(src, dl, "Clip")
+
+                self.assertEqual(placed, dl / "Clip (1).mp4")
+                self.assertEqual(placed.read_bytes(), b"new-video")
+                self.assertEqual(existing.read_bytes(), b"existing-video")
+                self.assertFalse(src.exists())
+
+    def test_exdev_hardlink_unsupported_falls_back_to_renameat2_with_single_copy(self):
+        from bvd.downloads import _rename_noreplace
+
+        for i, err in enumerate((errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK)):
+            with self.subTest(err=errno.errorcode.get(err, err), i=i):
+                dl = self.dl / f"xfs-{i}-{err}"
+                dl.mkdir()
+                src = self.src_dir / f"xfs-src-{i}-{err}.mp4"
+                payload = f"payload-{err}".encode() * 512
+                src.write_bytes(payload)
+                os.chmod(src, 0o644)
+
+                def link_exdev_then_unsupported(link_src, link_dst):
+                    if Path(link_src).parent == self.src_dir:
+                        raise OSError(errno.EXDEV, "Invalid cross-device link")
+                    raise OSError(err, "hard links unsupported")
+
+                rename_attempts = 0
+
+                def rename_with_collision(r_src, r_dst):
+                    nonlocal rename_attempts
+                    rename_attempts += 1
+                    if rename_attempts == 1:
+                        Path(r_dst).write_bytes(b"racer")
+                    return _rename_noreplace(r_src, r_dst)
+
+                with mock.patch("bvd.downloads.os.link", side_effect=link_exdev_then_unsupported), \
+                     mock.patch("bvd.downloads._rename_noreplace", side_effect=rename_with_collision), \
+                     mock.patch("bvd.downloads.shutil.copyfile", wraps=shutil.copyfile) as copy_spy:
+                    placed = place_file(src, dl, "Clip")
+
+                self.assertEqual(copy_spy.call_count, 1)
+                self.assertEqual(rename_attempts, 2)
+                self.assertEqual(placed, dl / "Clip (1).mp4")
+                self.assertEqual(placed.read_bytes(), payload)
+                self.assertEqual((dl / "Clip.mp4").read_bytes(), b"racer")
+                self.assertEqual(stat.S_IMODE(placed.stat().st_mode), 0o644)
+                self.assertEqual(list(dl.glob(".bvd-partial-*")), [])
+                self.assertFalse(src.exists())
+
+    def test_same_fs_renameat2_exdev_delegates_to_cross_fs(self):
+        from bvd.downloads import _rename_noreplace
+
+        src = self.src_dir / "exdev-rename.mp4"
+        src.write_bytes(b"cross-fs-video")
+
+        def rename_exdev_for_src(r_src, r_dst):
+            if Path(r_src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return _rename_noreplace(r_src, r_dst)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EPERM, "Operation not permitted")), \
+             mock.patch("bvd.downloads._rename_noreplace", side_effect=rename_exdev_for_src), \
+             mock.patch("bvd.downloads.shutil.copyfile", wraps=shutil.copyfile) as copy_spy:
+            placed = place_file(src, self.dl, "Clip")
+
+        self.assertEqual(copy_spy.call_count, 1)
+        self.assertEqual(placed, self.dl / "Clip.mp4")
+        self.assertEqual(placed.read_bytes(), b"cross-fs-video")
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertFalse(src.exists())
+
+    def test_renameat2_unsupported_falls_back_to_exclusive_copy(self):
+        cases = [
+            ("same_EINVAL", False, errno.EINVAL),
+            ("same_ENOSYS", False, errno.ENOSYS),
+            ("same_EOPNOTSUPP", False, errno.EOPNOTSUPP),
+            ("same_ENOTSUP", False, errno.ENOTSUP),
+            ("same_no_symbol", False, None),
+            ("xfs_EINVAL", True, errno.EINVAL),
+            ("xfs_ENOSYS", True, errno.ENOSYS),
+            ("xfs_EOPNOTSUPP", True, errno.EOPNOTSUPP),
+            ("xfs_ENOTSUP", True, errno.ENOTSUP),
+            ("xfs_no_symbol", True, None),
+        ]
+        real_open = os.open
+
+        for label, cross_fs, rename_err in cases:
+            with self.subTest(case=label):
+                dl = self.dl / label
+                dl.mkdir()
+                src = self.src_dir / f"{label}.mp4"
+                payload = f"exclusive-{label}".encode() * 256
+                src.write_bytes(payload)
+                os.chmod(src, 0o644)
+
+                def link_side_effect(link_src, link_dst):
+                    if cross_fs and Path(link_src).parent == self.src_dir:
+                        raise OSError(errno.EXDEV, "EXDEV")
+                    raise OSError(errno.EPERM, "Operation not permitted")
+
+                open_attempts = 0
+
+                def open_with_collision(path, flags, mode=0o777):
+                    nonlocal open_attempts
+                    if Path(path).parent == dl and Path(path).suffix == ".mp4" and (flags & os.O_EXCL):
+                        open_attempts += 1
+                        if open_attempts == 1:
+                            Path(path).write_bytes(b"racer")
+                    return real_open(path, flags, mode)
+
+                rename_patch = (
+                    mock.patch("bvd.downloads._RENAMEAT2", None)
+                    if rename_err is None
+                    else mock.patch("bvd.downloads._rename_noreplace",
+                                    side_effect=OSError(rename_err, "unsupported"))
+                )
+
+                with mock.patch("bvd.downloads.os.link", side_effect=link_side_effect), \
+                     rename_patch, \
+                     mock.patch("bvd.downloads.os.open", side_effect=open_with_collision):
+                    placed = place_file(src, dl, "Clip")
+
+                self.assertEqual(open_attempts, 2)
+                self.assertEqual(placed, dl / "Clip (1).mp4")
+                self.assertEqual(placed.read_bytes(), payload)
+                self.assertEqual((dl / "Clip.mp4").read_bytes(), b"racer")
+                self.assertEqual(stat.S_IMODE(placed.stat().st_mode), 0o644)
+                self.assertEqual(list(dl.glob(".bvd-partial-*")), [])
+                self.assertFalse(src.exists())
+
+    def test_exclusive_copy_tolerates_copymode_eperm(self):
+        src = self.src_dir / "fat-copy.mp4"
+        src.write_bytes(b"fat-video")
+        with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EPERM, "EPERM")), \
+             mock.patch("bvd.downloads._RENAMEAT2", None), \
+             mock.patch("bvd.downloads.shutil.copymode", side_effect=PermissionError(errno.EPERM, "EPERM")):
+            placed = place_file(src, self.dl, "Clip")
+        self.assertEqual(placed, self.dl / "Clip.mp4")
+        self.assertEqual(placed.read_bytes(), b"fat-video")
+        self.assertFalse(src.exists())
+
+    def test_exclusive_copy_enospc_cleans_target_and_keeps_src(self):
+        for cross_fs in (False, True):
+            with self.subTest(cross_fs=cross_fs):
+                dl = self.dl / f"enospc-{cross_fs}"
+                dl.mkdir()
+                src = self.src_dir / f"enospc-{cross_fs}.mp4"
+                src.write_bytes(b"keep-me-intact")
+
+                def link_side_effect(link_src, link_dst):
+                    if cross_fs and Path(link_src).parent == self.src_dir:
+                        raise OSError(errno.EXDEV, "EXDEV")
+                    raise OSError(errno.EPERM, "EPERM")
+
+                def fail_mid_copy(in_f, out_f, *args, **kwargs):
+                    out_f.write(in_f.read(4))
+                    raise OSError(errno.ENOSPC, "No space left on device")
+
+                with mock.patch("bvd.downloads.os.link", side_effect=link_side_effect), \
+                     mock.patch("bvd.downloads._RENAMEAT2", None), \
+                     mock.patch("bvd.downloads.shutil.copyfileobj", side_effect=fail_mid_copy):
+                    with self.assertRaises(OSError) as ctx:
+                        place_file(src, dl, "FullDisk")
+
+                self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                self.assertTrue(src.exists())
+                self.assertEqual(src.read_bytes(), b"keep-me-intact")
+                self.assertEqual(list(dl.iterdir()), [])
+
+    def test_eacces_propagates_without_fallback(self):
+        # Same-FS os.link EACCES
+        src1 = self.src_dir / "eacces-link.mp4"
+        src1.write_bytes(b"src1")
+        with mock.patch("bvd.downloads.os.link", side_effect=PermissionError(errno.EACCES, "Permission denied")), \
+             mock.patch("bvd.downloads._rename_noreplace") as rename_spy:
+            with self.assertRaises(PermissionError) as ctx:
+                place_file(src1, self.dl, "Denied1")
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+        rename_spy.assert_not_called()
+        self.assertTrue(src1.exists())
+
+        # Same-FS renameat2 EACCES
+        src2 = self.src_dir / "eacces-rename.mp4"
+        src2.write_bytes(b"src2")
+        with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EPERM, "EPERM")), \
+             mock.patch("bvd.downloads._rename_noreplace",
+                        side_effect=PermissionError(errno.EACCES, "Permission denied")), \
+             mock.patch("bvd.downloads._copy_exclusive") as copy_spy:
+            with self.assertRaises(PermissionError) as ctx:
+                place_file(src2, self.dl, "Denied2")
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+        copy_spy.assert_not_called()
+        self.assertTrue(src2.exists())
+
+        # Cross-FS renameat2 EACCES cleans staging file and keeps src
+        src3 = self.src_dir / "eacces-xfs-rename.mp4"
+        src3.write_bytes(b"src3")
+
+        def link_xfs_eperm(link_src, link_dst):
+            if Path(link_src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "EXDEV")
+            raise OSError(errno.EPERM, "EPERM")
+
+        with mock.patch("bvd.downloads.os.link", side_effect=link_xfs_eperm), \
+             mock.patch("bvd.downloads._rename_noreplace",
+                        side_effect=PermissionError(errno.EACCES, "Permission denied")), \
+             mock.patch("bvd.downloads._copy_exclusive") as copy_spy:
+            with self.assertRaises(PermissionError) as ctx:
+                place_file(src3, self.dl, "Denied3")
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+        copy_spy.assert_not_called()
+        self.assertTrue(src3.exists())
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+
+    def test_concurrent_non_hardlink_same_stem_preserves_bytes_and_distinct_paths(self):
+        from bvd.downloads import _rename_noreplace
+
+        for mode in ("same_fs_renameat2", "xfs_renameat2", "exclusive_copy"):
+            with self.subTest(mode=mode):
+                dl = self.dl / f"conc-{mode}"
+                dl.mkdir()
+                payloads = [bytes([0x41 + i]) * (128 * 1024) for i in range(4)]
+                sources = []
+                for i, payload in enumerate(payloads):
+                    src = self.src_dir / f"{mode}-{i}.mp4"
+                    src.write_bytes(payload)
+                    sources.append(src)
+
+                barrier = threading.Barrier(len(sources), timeout=10)
+                waited = threading.local()
+                real_copyfile = shutil.copyfile
+                real_copyfileobj = shutil.copyfileobj
+
+                def synced_rename(r_src, r_dst):
+                    if not getattr(waited, "done", False):
+                        waited.done = True
+                        barrier.wait()
+                    return _rename_noreplace(r_src, r_dst)
+
+                def synced_copyfile(c_src, c_dst, *args, **kwargs):
+                    barrier.wait()
+                    return real_copyfile(c_src, c_dst, *args, **kwargs)
+
+                def synced_copyfileobj(in_f, out_f, *args, **kwargs):
+                    barrier.wait()
+                    return real_copyfileobj(in_f, out_f, *args, **kwargs)
+
+                def link_side_effect(link_src, link_dst):
+                    if mode == "xfs_renameat2" and Path(link_src).parent == self.src_dir:
+                        raise OSError(errno.EXDEV, "EXDEV")
+                    raise OSError(errno.EPERM, "EPERM")
+
+                results: list[Path] = []
+                errors: list[BaseException] = []
+                lock = threading.Lock()
+
+                def worker(src: Path):
+                    try:
+                        placed = place_file(src, dl, "My Video")
+                        with lock:
+                            results.append(placed)
+                    except BaseException as exc:  # noqa: BLE001
+                        with lock:
+                            errors.append(exc)
+
+                patches = [mock.patch("bvd.downloads.os.link", side_effect=link_side_effect)]
+                if mode == "same_fs_renameat2":
+                    patches.append(mock.patch("bvd.downloads._rename_noreplace", side_effect=synced_rename))
+                elif mode == "xfs_renameat2":
+                    patches.append(mock.patch("bvd.downloads.shutil.copyfile", side_effect=synced_copyfile))
+                else:
+                    patches.append(mock.patch("bvd.downloads._RENAMEAT2", None))
+                    patches.append(mock.patch("bvd.downloads.shutil.copyfileobj", side_effect=synced_copyfileobj))
+
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    threads = [threading.Thread(target=worker, args=(src,)) for src in sources]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=15)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), len(sources))
+                self.assertEqual(len(set(results)), len(sources))
+                expected_names = {"My Video.mp4", "My Video (1).mp4", "My Video (2).mp4", "My Video (3).mp4"}
+                self.assertEqual({p.name for p in results}, expected_names)
+                self.assertEqual({p.read_bytes() for p in results}, set(payloads))
+                self.assertEqual(list(dl.glob(".bvd-partial-*")), [])
+                self.assertEqual(sorted(p.name for p in dl.iterdir()), sorted(expected_names))
+                for src in sources:
+                    self.assertFalse(src.exists())
 
 
 class SweepTest(unittest.TestCase):
