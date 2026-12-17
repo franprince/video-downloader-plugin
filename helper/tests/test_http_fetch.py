@@ -15,6 +15,7 @@ from bvd.http_fetch import (
     _PinnedHTTPSConnection,
     _can_reuse_connection,
     _get_default_https_context,
+    _teardown_connection,
     fetch_pooled_get,
 )
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache, connect_pinned
@@ -543,6 +544,43 @@ class FetchPooledGetTest(unittest.TestCase):
         self.assertEqual(len(client_ports), 2)
         self.assertNotEqual(client_ports[0], client_ports[1])
         self.assertIsNone(self.pool.acquire("http", "cdn.example", port, None, ("93.184.216.34",)))
+
+    def test_teardown_connection_preserves_order_and_handles_none(self):
+        events = []
+        sock = object()
+
+        class FakeCancelState:
+            def detach_socket(self, detached_sock):
+                events.append(("detach", detached_sock, conn._cancel_state))
+                return True
+
+        class FakeConn:
+            def __init__(self, cancel_state):
+                self._cancel_state = cancel_state
+                self.sock = sock
+
+            def close(self):
+                events.append(("close", self._cancel_state, self.sock))
+                self.sock = None
+
+        cancel_state = FakeCancelState()
+        conn = FakeConn(cancel_state)
+        _teardown_connection(conn, cancel_state)  # type: ignore[arg-type]
+
+        self.assertIsNone(conn._cancel_state)
+        self.assertIsNone(conn.sock)
+        self.assertEqual(
+            events,
+            [
+                ("detach", sock, None),
+                ("close", None, sock),
+            ],
+        )
+
+        # None conn is a no-op and does not touch cancel_state.
+        events.clear()
+        _teardown_connection(None, cancel_state)  # type: ignore[arg-type]
+        self.assertEqual(events, [])
 
     def test_error_paths_missing_location_non_2xx_and_redirect_limit_policies(self):
         class ErrorHandler(http.server.BaseHTTPRequestHandler):

@@ -236,6 +236,18 @@ def _get_default_https_context() -> ssl.SSLContext:
         return context
 
 
+def _teardown_connection(
+    conn: _PinnedConn | None,
+    cancel_state: _FetchCancelState | None,
+) -> None:
+    if conn is None:
+        return
+    conn._cancel_state = None
+    if cancel_state is not None and conn.sock is not None:
+        cancel_state.detach_socket(conn.sock)
+    _close_connection(conn)
+
+
 def _release_if_clean(
     pool: PinnedConnectionPool,
     scheme: str,
@@ -318,17 +330,28 @@ def fetch_pooled_get(
             lower_keys = {k.lower() for k in hop_headers}
             if "connection" not in lower_keys:
                 hop_headers["Connection"] = "keep-alive"
-            caller_requested_close = "close" in {
-                token.strip().lower()
-                for k, v in hop_headers.items()
-                if k.lower() == "connection"
-                for token in str(v).split(",")
-                if token.strip()
-            }
+            caller_requested_close = "close" in _connection_header_tokens(hop_headers)
             skip_host = "host" in lower_keys
             skip_accept_encoding = "accept-encoding" in lower_keys
 
             ssl_context = _get_default_https_context() if scheme == "https" else None
+
+            def release_hop_connection(
+                active_conn: _PinnedConn | None,
+                response: http.client.HTTPResponse,
+            ) -> bool:
+                return _release_if_clean(
+                    pool,
+                    scheme,
+                    host,
+                    port,
+                    ssl_context,
+                    active_conn,
+                    response,
+                    cancel_state,
+                    caller_requested_close=caller_requested_close,
+                )
+
             conn = pool.acquire(scheme, host, port, ssl_context, addrs)
             reused = conn is not None
 
@@ -374,10 +397,7 @@ def fetch_pooled_get(
                         resp = conn.getresponse()
                         break
                     except (OSError, http.client.HTTPException) as e:
-                        conn._cancel_state = None
-                        if cancel_state is not None and conn.sock is not None:
-                            cancel_state.detach_socket(conn.sock)
-                        _close_connection(conn)
+                        _teardown_connection(conn, cancel_state)
                         conn = None
                         if cancel_state is not None and cancel_state.is_cancelled():
                             raise FetchCancelled("HTTP fetch cancelled") from e
@@ -425,17 +445,7 @@ def fetch_pooled_get(
                     ):
                         try:
                             drained = resp.read(_READ_CHUNK_BYTES + 1)
-                            if len(drained) <= _READ_CHUNK_BYTES and _release_if_clean(
-                                pool,
-                                scheme,
-                                host,
-                                port,
-                                ssl_context,
-                                conn,
-                                resp,
-                                cancel_state,
-                                caller_requested_close=caller_requested_close,
-                            ):
+                            if len(drained) <= _READ_CHUNK_BYTES and release_hop_connection(conn, resp):
                                 conn = None
                         except (OSError, http.client.HTTPException) as e:
                             if cancel_state is not None and cancel_state.is_cancelled():
@@ -457,26 +467,12 @@ def fetch_pooled_get(
                 result = consume(resp, current_url, check_cancelled)
                 check_cancelled()
 
-                if _release_if_clean(
-                    pool,
-                    scheme,
-                    host,
-                    port,
-                    ssl_context,
-                    conn,
-                    resp,
-                    cancel_state,
-                    caller_requested_close=caller_requested_close,
-                ):
+                if release_hop_connection(conn, resp):
                     conn = None
 
                 return result
             finally:
-                if conn is not None:
-                    conn._cancel_state = None
-                    if cancel_state is not None and conn.sock is not None:
-                        cancel_state.detach_socket(conn.sock)
-                    _close_connection(conn)
+                _teardown_connection(conn, cancel_state)
     except FetchCancelled:
         raise
     except Exception as e:
