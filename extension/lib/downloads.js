@@ -133,11 +133,7 @@ export class DownloadStore {
 
   replace(oldDownloadId, params) {
     this._downloads.delete(oldDownloadId);
-    const download = this._build(params);
-    this._downloads.set(download.downloadId, download);
-    this._persist();
-    this._changed();
-    return download;
+    return this.create(params);
   }
 
   get(downloadId) {
