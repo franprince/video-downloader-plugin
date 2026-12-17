@@ -214,3 +214,106 @@ export function handleFetchThumbnailRequest({
     return dataUrl;
   });
 }
+
+export async function validateTabId(tabId, { getTab, inIncognitoContext } = {}) {
+  if (!Number.isInteger(tabId) || tabId < 0 || typeof getTab !== "function") {
+    return false;
+  }
+  try {
+    const tab = await getTab(tabId);
+    if (!tab || tab.id !== tabId) return false;
+    if (
+      typeof inIncognitoContext === "boolean" &&
+      typeof tab.incognito === "boolean" &&
+      tab.incognito !== inIncognitoContext
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createPopupMessageHandler({
+  popups,
+  tabs,
+  downloads,
+  downloadController,
+  helper,
+  fetchedThumbnails,
+  stateFor,
+  startDownload,
+  retry,
+  probe,
+  startHelper,
+  getTab,
+  inIncognitoContext,
+}) {
+  return async function handlePopup(port, msg) {
+    if (!msg || typeof msg !== "object") return;
+    switch (msg.type) {
+      case "subscribe": {
+        const valid = await validateTabId(msg.tabId, { getTab, inIncognitoContext });
+        if (!popups.has(port)) return;
+        if (valid) {
+          popups.set(port, msg.tabId);
+          postToPopup(popups, port, stateFor(msg.tabId));
+        } else {
+          popups.set(port, -1);
+          postToPopup(popups, port, stateFor(-1, []));
+        }
+        break;
+      }
+      case "download": {
+        const valid = await validateTabId(msg.tabId, { getTab, inIncognitoContext });
+        if (!valid) return;
+        // A dropped request (already downloading, no longer probed) still gets a state reply, so the
+        // popup's double-click guard is released.
+        if (downloadController) {
+          const download = await downloadController.startDownload(msg.tabId, msg.key, msg.height);
+          if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
+        } else if (startDownload) {
+          startDownload(msg.tabId, msg.key, msg.height);
+        }
+        break;
+      }
+      case "cancel":
+        handleCancelRequest({ downloadController, downloads, helper, popups, port, msg });
+        break;
+      case "retry":
+        if (downloadController) {
+          if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
+            postToPopup(popups, port, stateFor(popups.get(port)));
+          }
+        } else if (retry) {
+          retry(msg.downloadId);
+        }
+        break;
+      case "reprobe": {
+        const valid = await validateTabId(msg.tabId, { getTab, inIncognitoContext });
+        if (!valid) return;
+        const item = tabs.get(msg.tabId, msg.key);
+        if (!item) break;
+        tabs.setProbing(msg.tabId, msg.key);
+        probe(msg.tabId, item, { priority: true });
+        break;
+      }
+      case "reveal":
+        handleRevealRequest({ helper, downloads, popups, port, msg });
+        break;
+      case "fetch_thumbnail":
+        handleFetchThumbnailRequest({ helper, popups, port, msg, cache: fetchedThumbnails });
+        break;
+      case "dismiss":
+        downloads.dismiss(msg.downloadId);
+        break;
+      case "clearFinished":
+        downloads.clearFinished();
+        break;
+      case "reconnect":
+        startHelper();
+        break;
+    }
+  };
+}

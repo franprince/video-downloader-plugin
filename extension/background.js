@@ -4,7 +4,7 @@
 import { createActiveTabTracker } from "./lib/active-tabs.js";
 import { createCookieStoreCache } from "./lib/cookie-store.js";
 import { createDownloadController } from "./lib/download-controller.js";
-import { DownloadStore } from "./lib/downloads.js";
+import { DownloadStore, selectDownloadStorage } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
@@ -15,10 +15,7 @@ import {
   broadcastState,
   buildPopupState,
   createBadgeUpdater,
-  handleCancelRequest,
-  handleFetchThumbnailRequest,
-  handleRevealRequest,
-  postToPopup,
+  createPopupMessageHandler,
 } from "./lib/popup-state.js";
 import { createProbeController } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
@@ -34,8 +31,11 @@ const STREAM_REQUEST_FILTER = {
 };
 const TRACKED_REQUEST_HEADERS = new Set(["referer", "origin", "user-agent", "range"]);
 
+const inIncognitoContext = Boolean(chrome.extension?.inIncognitoContext);
 const tabs = new TabStore();
-const downloads = new DownloadStore({ storage: chrome.storage.local });
+const downloads = new DownloadStore({
+  storage: selectDownloadStorage({ inIncognitoContext, storage: chrome.storage }),
+});
 const helper = new HelperClient({
   connect: () => chrome.runtime.connectNative(HOST_NAME),
   lastError: () => chrome.runtime.lastError?.message,
@@ -270,57 +270,27 @@ function broadcast(targetTabId = null, items = undefined) {
   broadcastState(popups, getState, targetTabId);
 }
 
-function handlePopup(port, msg) {
-  switch (msg.type) {
-    case "subscribe":
-      popups.set(port, msg.tabId);
-      postToPopup(popups, port, stateFor(msg.tabId));
-      break;
-    case "download":
-      // A dropped request (already downloading, no longer probed) still gets a state reply, so the
-      // popup's double-click guard is released.
-      downloadController.startDownload(msg.tabId, msg.key, msg.height).then((download) => {
-        if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
-      });
-      break;
-    case "cancel":
-      handleCancelRequest({ downloadController, popups, port, msg });
-      break;
-    case "retry":
-      if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
-        postToPopup(popups, port, stateFor(popups.get(port)));
-      }
-      break;
-    case "reprobe": {
-      const item = tabs.get(msg.tabId, msg.key);
-      if (!item) break;
-      tabs.setProbing(msg.tabId, msg.key);
-      probe(msg.tabId, item, { priority: true });
-      break;
-    }
-    case "reveal":
-      handleRevealRequest({ helper, downloads, popups, port, msg });
-      break;
-    case "fetch_thumbnail":
-      handleFetchThumbnailRequest({ helper, popups, port, msg, cache: fetchedThumbnails });
-      break;
-    case "dismiss":
-      downloads.dismiss(msg.downloadId);
-      break;
-    case "clearFinished":
-      downloads.clearFinished();
-      break;
-    case "reconnect":
-      startHelper();
-      break;
-  }
-}
+const handlePopup = createPopupMessageHandler({
+  popups,
+  tabs,
+  downloads,
+  downloadController,
+  helper,
+  fetchedThumbnails,
+  stateFor,
+  probe,
+  startHelper,
+  getTab: (tabId) => chrome.tabs.get(tabId),
+  inIncognitoContext,
+});
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "popup") return;
   popups.set(port, null);
   port.onDisconnect.addListener(() => popups.delete(port));
-  port.onMessage.addListener((msg) => handlePopup(port, msg));
+  port.onMessage.addListener((msg) => {
+    Promise.resolve(handlePopup(port, msg)).catch((e) => console.error("popup message failed", e));
+  });
 });
 
 // ---------------------------------------------------------------- start
