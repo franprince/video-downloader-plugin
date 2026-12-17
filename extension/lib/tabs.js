@@ -181,21 +181,15 @@ export class TabStore {
     return { pattern, entry: tab?.series?.get(pattern) ?? null };
   }
 
-  _canAdd(tabId, key, source, kind, mediaElement = false) {
+  canAddStream(tabId, url, kind, mediaElement = false) {
     const existing = this._tabs.get(tabId);
-    if (existing?.items.has(key)) return false;
-    if (source === "stream") {
-      if (this._maxStreams <= 0) return false;
-      if (this._seriesState(existing, { source, kind, url: key, mediaElement })?.entry?.confirmed) return false;
-      if (existing && this._streamCount(existing) >= this._maxStreams) {
-        return this._evictionKey(existing, kind) !== null;
-      }
+    if (existing?.items.has(url)) return false;
+    if (this._maxStreams <= 0) return false;
+    if (this._seriesState(existing, { source: "stream", kind, url, mediaElement })?.entry?.confirmed) return false;
+    if (existing && this._streamCount(existing) >= this._maxStreams) {
+      return this._evictionKey(existing, kind) !== null;
     }
     return true;
-  }
-
-  canAddStream(tabId, url, kind, mediaElement = false) {
-    return this._canAdd(tabId, url, "stream", kind, mediaElement);
   }
 
   _add(tabId, item) {
