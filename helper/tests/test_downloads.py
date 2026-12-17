@@ -1,15 +1,19 @@
+import errno
 import json
 import os
 import queue
+import shutil
 import signal
+import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.downloads import DownloadManager, sweep_stale_work_dirs
+from bvd.downloads import DownloadManager, place_file, sweep_stale_work_dirs
 from bvd.netguard import clear_dns_cache
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
@@ -507,6 +511,143 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "done")
         self.assertTrue(Path(events[-1]["path"]).exists())
 
+
+
+class PlaceFileTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.src_dir = root / "cache"
+        self.src_dir.mkdir()
+        self.dl = root / "downloads"
+        self.dl.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _exdev_from_src(self, real_link):
+        def link(src, dst):
+            if Path(src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst)
+        return link
+
+    def test_concurrent_exdev_same_stem_preserves_bytes_and_distinct_paths(self):
+        payloads = [bytes([0x41 + i]) * (128 * 1024) for i in range(4)]
+        sources = []
+        for i, payload in enumerate(payloads):
+            src = self.src_dir / f"src-{i}.mp4"
+            src.write_bytes(payload)
+            sources.append(src)
+
+        real_link = os.link
+        real_copyfile = shutil.copyfile
+        barrier = threading.Barrier(len(sources), timeout=10)
+
+        def synced_copyfile(src, dst, *args, **kwargs):
+            barrier.wait()
+            return real_copyfile(src, dst, *args, **kwargs)
+
+        results: list[Path] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker(src: Path):
+            try:
+                placed = place_file(src, self.dl, "My Video")
+                with lock:
+                    results.append(placed)
+            except BaseException as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(exc)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=self._exdev_from_src(real_link)), \
+             mock.patch("bvd.downloads.shutil.copyfile", side_effect=synced_copyfile):
+            threads = [threading.Thread(target=worker, args=(src,)) for src in sources]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), len(sources))
+        self.assertEqual(len(set(results)), len(sources))
+        expected_names = {"My Video.mp4", "My Video (1).mp4", "My Video (2).mp4", "My Video (3).mp4"}
+        self.assertEqual({p.name for p in results}, expected_names)
+        self.assertEqual({p.read_bytes() for p in results}, set(payloads))
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertEqual(sorted(p.name for p in self.dl.iterdir()), sorted(expected_names))
+        for src in sources:
+            self.assertFalse(src.exists())
+
+    def test_exdev_collision_retries_link_without_recopying(self):
+        src = self.src_dir / "source.mp4"
+        payload = b"unique-video-payload" * 1024
+        src.write_bytes(payload)
+        real_link = os.link
+        staged_link_attempts = 0
+
+        def link_with_collision(link_src, link_dst):
+            nonlocal staged_link_attempts
+            if Path(link_src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            staged_link_attempts += 1
+            if staged_link_attempts == 1:
+                # Simulate another writer claiming target between unique_path() and os.link().
+                Path(link_dst).write_bytes(b"racer")
+                raise FileExistsError(errno.EEXIST, "File exists", str(link_dst))
+            return real_link(link_src, link_dst)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=link_with_collision), \
+             mock.patch("bvd.downloads.shutil.copyfile", wraps=shutil.copyfile) as copy_spy:
+            placed = place_file(src, self.dl, "Clip")
+
+        self.assertEqual(copy_spy.call_count, 1)
+        self.assertEqual(staged_link_attempts, 2)
+        self.assertEqual(placed, self.dl / "Clip (1).mp4")
+        self.assertEqual(placed.read_bytes(), payload)
+        self.assertEqual((self.dl / "Clip.mp4").read_bytes(), b"racer")
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertFalse(src.exists())
+
+    def test_exdev_preserves_source_permissions(self):
+        src = self.src_dir / "readable.mp4"
+        src.write_bytes(b"video-data")
+        os.chmod(src, 0o644)
+        real_link = os.link
+
+        with mock.patch("bvd.downloads.os.link", side_effect=self._exdev_from_src(real_link)):
+            placed = place_file(src, self.dl, "Readable")
+
+        self.assertEqual(stat.S_IMODE(placed.stat().st_mode), 0o644)
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+
+    def test_exdev_cleans_staging_file_and_keeps_src_on_failure(self):
+        for failure_stage in ("copy", "link"):
+            with self.subTest(failure_stage=failure_stage):
+                src = self.src_dir / f"fail-{failure_stage}.mp4"
+                src.write_bytes(b"keep-source")
+                if failure_stage == "copy":
+                    with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EXDEV, "EXDEV")), \
+                         mock.patch("bvd.downloads.shutil.copyfile",
+                                    side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                        with self.assertRaises(OSError) as ctx:
+                            place_file(src, self.dl, "FailCopy")
+                    self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                else:
+                    def fail_staged_link(link_src, link_dst):
+                        if Path(link_src).parent == self.src_dir:
+                            raise OSError(errno.EXDEV, "EXDEV")
+                        raise OSError(errno.EACCES, "Permission denied")
+
+                    with mock.patch("bvd.downloads.os.link", side_effect=fail_staged_link):
+                        with self.assertRaises(OSError) as ctx:
+                            place_file(src, self.dl, "FailLink")
+                    self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+                self.assertTrue(src.exists())
+                self.assertEqual(src.read_bytes(), b"keep-source")
+                self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
 
 
 class SweepTest(unittest.TestCase):

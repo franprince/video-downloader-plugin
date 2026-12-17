@@ -9,6 +9,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
@@ -284,6 +285,27 @@ def _validate_done_path(output: str, temp_dir: Path) -> Path:
     return resolved
 
 
+def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
+    """Copy src into a unique hidden staging file in directory, then atomically link it."""
+    fd, partial_name = tempfile.mkstemp(dir=directory, prefix=".bvd-partial-", suffix=".tmp")
+    partial = Path(partial_name)
+    try:
+        os.close(fd)
+        shutil.copyfile(src, partial)
+        shutil.copymode(src, partial)
+        while True:
+            target = unique_path(directory, stem)
+            try:
+                os.link(partial, target)
+            except FileExistsError:
+                continue
+            break
+    finally:
+        partial.unlink(missing_ok=True)
+    src.unlink(missing_ok=True)
+    return target
+
+
 def place_file(src: Path, directory: Path, stem: str) -> Path:
     """Move src into directory as "<stem>.mp4" (or "<stem> (N).mp4"), never overwriting anything.
 
@@ -298,15 +320,8 @@ def place_file(src: Path, directory: Path, stem: str) -> Path:
         except OSError as e:
             if e.errno != errno.EXDEV:
                 raise
-            # ~/.cache and Downloads are on different filesystems: copy next to the target first.
-            partial = directory / f".{target.name}.bvd-partial"
-            try:
-                shutil.copyfile(src, partial)
-                os.link(partial, target)
-            except FileExistsError:
-                continue
-            finally:
-                partial.unlink(missing_ok=True)
+            # ~/.cache and Downloads are on different filesystems: stage once in a unique file.
+            return _place_across_filesystems(src, directory, stem)
         src.unlink(missing_ok=True)
         return target
 
