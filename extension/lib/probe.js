@@ -55,8 +55,13 @@ export function createProbeController({
       helper.request("cancel_probe", { requestIds }).catch(() => {});
     },
     onResult: async (tabId, key, result) => {
+      const isSite = tabs.get(tabId, key)?.source === "site";
       tabs.setProbe(tabId, key, result);
-      if (result.ok && result.info?.isPlaylist) {
+      if (
+        isSite &&
+        ((result.ok && result.info?.isPlaylist) || (!result.ok && !result.drm)) &&
+        !tabs.hasSite(tabId)
+      ) {
         await flushDeferredStreams(tabId);
       }
     },
@@ -138,7 +143,7 @@ export function createProbeController({
     const activeItems = [];
     const backgroundItems = [];
     tabs.batch(() => {
-      for (const [tabId, item] of tabs.visibleAllItems()) {
+      for (const [tabId, item] of tabs.reprobeCandidates()) {
         if (item.status === "ready") continue;
         tabs.setProbing(tabId, item.key);
         if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, item]);

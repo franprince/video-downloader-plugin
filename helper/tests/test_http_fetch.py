@@ -18,7 +18,7 @@ from bvd.http_fetch import (
     fetch_pooled_get,
 )
 from bvd.netguard import clear_dns_cache, clear_failed_addr_cache, connect_pinned
-from tests._http_harness import patch_loopback_connect, start_http_server
+from tests._http_harness import patch_dns, patch_loopback_connect, start_http_server
 
 
 
@@ -264,17 +264,6 @@ class FetchPooledGetTest(unittest.TestCase):
         return port
 
     @staticmethod
-    def _patch_example_dns():
-        real_getaddrinfo = socket.getaddrinfo
-
-        def fake_getaddrinfo(host, port_arg, *args, **kwargs):
-            if isinstance(host, str) and host.endswith(".example"):
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port_arg or 80))]
-            return real_getaddrinfo(host, port_arg, *args, **kwargs)
-
-        return mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo)
-
-    @staticmethod
     def _read_all(resp, final_url, _check_cancelled):
         return resp.read(), final_url
 
@@ -362,7 +351,7 @@ class FetchPooledGetTest(unittest.TestCase):
 
         port = self._start_threaded_server(RedirectHandler)
 
-        with patch_loopback_connect(port), self._patch_example_dns():
+        with patch_loopback_connect(port), patch_dns(suffixes={".example": "93.184.216.34"}):
             body, final_url = fetch_pooled_get(
                 f"http://cdn.example:{port}/start",
                 pool=self.pool,
@@ -417,7 +406,7 @@ class FetchPooledGetTest(unittest.TestCase):
 
         port = self._start_threaded_server(HostEchoHandler)
 
-        with patch_loopback_connect(port), self._patch_example_dns():
+        with patch_loopback_connect(port), patch_dns(suffixes={".example": "93.184.216.34"}):
             body, final_url = fetch_pooled_get(
                 f"http://origin.example:{port}/start",
                 pool=self.pool,
@@ -502,7 +491,7 @@ class FetchPooledGetTest(unittest.TestCase):
 
         port = self._start_threaded_server(ErrorHandler)
 
-        with patch_loopback_connect(port), self._patch_example_dns():
+        with patch_loopback_connect(port), patch_dns(suffixes={".example": "93.184.216.34"}):
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 fetch_pooled_get(
                     f"http://cdn.example:{port}/missing-loc",
