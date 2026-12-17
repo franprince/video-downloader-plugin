@@ -252,7 +252,7 @@ test("startDownload records private-window downloads as incognito and retry keep
   assert.equal(normal.incognito, false);
 });
 
-test("createDownloadController records cookieStoreId/incognito and fails closed on retry after Private tab and store close", async () => {
+test("createDownloadController records cookieStoreId/incognito; a retry after the store closed falls back to the worker's own profile", async () => {
   let activeStores = [
     { id: "0", tabIds: [1] },
     { id: "1", tabIds: [10] },
@@ -332,14 +332,15 @@ test("createDownloadController records cookieStoreId/incognito and fails closed 
   activeStores = [{ id: "0", tabIds: [1] }];
   getAllCalls.length = 0;
 
-  // Retrying after the Private store is gone must fail closed with [] and never read normal store "0".
+  // Retrying after the Private store is gone never names normal store "0": it asks without a
+  // storeId, which in split incognito mode the browser answers from this (Private) worker's profile.
   const retried = controller.retry("dl-1");
   assert.ok(retried);
   assert.equal(retried.incognito, true);
   await tick();
-  assert.equal(getAllCalls.length, 0);
+  assert.ok(getAllCalls.length > 0);
+  assert.ok(getAllCalls.every((c) => !("storeId" in c)));
   assert.equal(helperRequests.length, 2);
-  assert.deepEqual(helperRequests[1].payload.cookies, []);
   assert.equal(helperRequests[1].payload.cookieStoreId, "1");
   assert.equal(helperRequests[1].payload.incognito, true);
 });

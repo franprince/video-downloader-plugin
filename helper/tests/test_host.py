@@ -1254,3 +1254,11 @@ class HostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeDedupKeyTest(unittest.TestCase):
+    def test_malformed_headers_do_not_raise(self):
+        from bvd.host import _probe_dedup_key
+        # Same header name in two cases with values that can't be sorted together.
+        self.assertIsNone(_probe_dedup_key({"url": "https://x/v", "headers": {"X": "1", "x": ["2"]}}))
+        self.assertIsNotNone(_probe_dedup_key({"url": "https://x/v", "headers": {"Referer": "https://x/"}}))

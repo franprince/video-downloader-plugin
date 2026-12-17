@@ -88,28 +88,19 @@ export function createCookieCollector({ cookieStoreCache, getAllCookies }) {
     const urls = cookieUrlsForRequest({ targetUrl, pageUrl });
     if (!urls.length) return [];
 
-    let storeId;
-    if (verifyStore) {
-      if (typeof explicitStoreId === "string" && explicitStoreId) {
-        const active = await cookieStoreCache.hasStore(explicitStoreId);
-        if (!active) return [];
-        storeId = explicitStoreId;
-      } else if (explicitStoreId === undefined) {
-        storeId = await cookieStoreCache.get(tabId);
-        if (storeId == null) return [];
-      } else {
-        return [];
-      }
-    } else if (explicitStoreId !== undefined) {
-      if (typeof explicitStoreId !== "string" || !explicitStoreId) return [];
-      storeId = explicitStoreId;
-    } else {
-      storeId = await cookieStoreCache.get(tabId);
-      if (storeId == null) return [];
+    // With "incognito": "split" each profile has its own worker, which only sees its own tabs, and
+    // getAll without a storeId reads that worker's own profile. So when no store resolves (a row
+    // saved before store ids were recorded, a retry after a restart, a failed lookup), fall back to
+    // that instead of sending no cookies, which broke login-gated videos.
+    let storeId = null;
+    if (typeof explicitStoreId === "string" && explicitStoreId) {
+      if (!verifyStore || (await cookieStoreCache.hasStore(explicitStoreId))) storeId = explicitStoreId;
     }
+    if (storeId == null && tabId != null) storeId = await cookieStoreCache.get(tabId);
 
     const lists = await Promise.all(
-      urls.map((url) => Promise.resolve().then(() => getAllCookies({ url, storeId })).catch(() => [])),
+      urls.map((url) =>
+        Promise.resolve().then(() => getAllCookies(storeId == null ? { url } : { url, storeId })).catch(() => [])),
     );
     return wireCookies(lists.flat(), { targetUrl, pageUrl });
   };

@@ -42,6 +42,16 @@ def _hashable_field(value: object) -> object:
 
 
 def _probe_dedup_key(msg: dict) -> tuple | None:
+    """Key for sharing one yt-dlp probe between identical concurrent requests, or None to run alone.
+
+    Runs on the reader loop, so a malformed message must not raise here: it just isn't shared."""
+    try:
+        return _compute_probe_dedup_key(msg)
+    except Exception:  # noqa: BLE001 - e.g. unsortable header values; probe it on its own
+        return None
+
+
+def _compute_probe_dedup_key(msg: dict) -> tuple | None:
     if bool(msg.get("incognito")):
         return None
     url = msg.get("url")

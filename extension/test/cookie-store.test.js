@@ -331,7 +331,7 @@ test("createCookieStoreCache hasStore verifies active stores freshly and fails c
   assert.equal(await cache.hasStore("0"), false);
 });
 
-test("createCookieCollector fails closed with [] and never calls getAllCookies when cookieStoreId is null", async () => {
+test("createCookieCollector falls back to the calling profile (no storeId) when no store resolves, and uses a known store otherwise", async () => {
   const getAllCalls = [];
   const cookieStoreCache = createCookieStoreCache({
     getAllCookieStores: async () => [{ id: "0", tabIds: [1] }],
@@ -344,24 +344,31 @@ test("createCookieCollector fails closed with [] and never calls getAllCookies w
     },
   });
 
-  // Unknown / closed tab resolves to null -> must return [] and never call getAllCookies.
-  const closedCookies = await collectCookies({
-    targetUrl: "https://example.com/video.mp4",
-    pageUrl: "https://example.com/watch",
-    tabId: 999,
-  });
-  assert.deepEqual(closedCookies, []);
-  assert.equal(getAllCalls.length, 0);
+  // Unknown / closed tab, or a retry after a restart (no tab): getAll without storeId, which in
+  // split incognito mode reads the calling worker's own profile (as before store ids existed).
+  for (const tabId of [999, null]) {
+    getAllCalls.length = 0;
+    const cookies = await collectCookies({
+      targetUrl: "https://example.com/video.mp4",
+      pageUrl: "https://example.com/watch",
+      tabId,
+    });
+    assert.equal(cookies.length, 1);
+    assert.ok(getAllCalls.length > 0);
+    for (const call of getAllCalls) assert.equal("storeId" in call, false);
+  }
 
-  // Explicit null storeId -> must return [] and never call getAllCookies.
-  const explicitNullCookies = await collectCookies({
+  // Explicit null storeId (the store lookup failed when the download started) with the tab still
+  // open: the tab's store is looked up again.
+  getAllCalls.length = 0;
+  await collectCookies({
     targetUrl: "https://example.com/video.mp4",
     pageUrl: "https://example.com/watch",
     tabId: 1,
     cookieStoreId: null,
   });
-  assert.deepEqual(explicitNullCookies, []);
-  assert.equal(getAllCalls.length, 0);
+  for (const call of getAllCalls) assert.equal(call.storeId, "0");
+  getAllCalls.length = 0;
 
   // Known tab -> passes explicit storeId on every getAllCookies call.
   const normalCookies = await collectCookies({
