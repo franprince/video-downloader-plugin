@@ -11,13 +11,12 @@ import secrets
 import selectors
 import socket
 import threading
-import time
 import urllib.parse
-from collections import OrderedDict
 from collections.abc import Mapping
-from typing import NamedTuple
 
 from . import netguard
+from .http_fetch import _PinnedHTTPConnection
+from .http_pool import _KeepAliveConnectionPool, _connection_header_tokens
 
 _CLIENT_HEADER_TIMEOUT = 30.0  # a client that connects must send its request promptly
 _UPSTREAM_READ_TIMEOUT = 60.0  # per read, once the upstream connection is established
@@ -87,56 +86,7 @@ def redact_proxy_credentials(text: str, proxy_url: str | None) -> str:
     return redacted
 
 
-class _PinnedUpstreamHTTPConnection(http.client.HTTPConnection):
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        *,
-        pinned_addrs: tuple[str, ...],
-        timeout: float = netguard._CONNECT_TIMEOUT,
-    ):
-        self._pinned_addrs = pinned_addrs
-        self.connected_addr: str | None = None
-        super().__init__(host, port, timeout=timeout)
-
-    def connect(self) -> None:
-        self.sock, self.connected_addr = netguard.connect_pinned_with_addr(
-            self._pinned_addrs,
-            self.port,
-            timeout=self.timeout,
-        )
-
-
-class _PooledUpstream(NamedTuple):
-    conn: _PinnedUpstreamHTTPConnection
-    addr: str
-    expires_at: float
-
-
-def _is_idle_socket_alive(sock: socket.socket) -> bool:
-    """Return True if an idle TCP socket has no EOF/error or unsolicited buffered bytes."""
-    try:
-        if sock.fileno() < 0:
-            return False
-    except OSError:
-        return False
-
-    prev_timeout = sock.gettimeout()
-    try:
-        sock.setblocking(False)
-        # EOF (b"") means peer closed; non-empty bytes mean unsolicited data/desync.
-        sock.recv(1, socket.MSG_PEEK)
-        return False
-    except BlockingIOError:
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            sock.settimeout(prev_timeout)
-        except OSError:
-            pass
+_PROXY_CONNECTION_HEADERS = ("Connection", "Proxy-Connection")
 
 
 def _parse_connect_target(authority: str) -> tuple[str, int, str]:
@@ -162,19 +112,6 @@ def _parse_connect_target(authority: str) -> tuple[str, int, str]:
     return host, port, f"https://{url_host}:{port}"
 
 
-def _connection_header_tokens(headers: Mapping[str, str]) -> set[str]:
-    tokens: set[str] = set()
-    for header_name in ("Connection", "Proxy-Connection"):
-        for value in headers.get_all(header_name, []) if hasattr(headers, "get_all") else [headers.get(header_name, "")]:
-            if not value:
-                continue
-            for item in value.split(","):
-                token = item.strip().lower()
-                if token:
-                    tokens.add(token)
-    return tokens
-
-
 class _GuardingProxyServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -191,8 +128,18 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
         self.expected_auth = expected_auth
         self._sockets_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
-        self._upstream_pool: OrderedDict[tuple[str, int], list[_PooledUpstream]] = OrderedDict()
         self._closed = False
+        self._upstream_pool: _KeepAliveConnectionPool[tuple[str, int], _PinnedHTTPConnection] = (
+            _KeepAliveConnectionPool(
+                max_per_host=_UPSTREAM_POOL_MAX_PER_HOST,
+                max_total=_UPSTREAM_POOL_MAX_TOTAL,
+                idle_timeout=_UPSTREAM_POOL_IDLE_TIMEOUT,
+                lock=self._sockets_lock,
+                can_accept_locked=self._can_accept_upstream_locked,
+                on_discard_locked=self._on_discard_upstream_locked,
+                close_conn=self._close_upstream_conn,
+            )
+        )
         limit = _MAX_CONCURRENT_CONNECTIONS if max_connections is None else max_connections
         self._conn_semaphore = threading.BoundedSemaphore(max(1, limit))
         super().__init__(server_address, handler_cls)
@@ -234,125 +181,40 @@ class _GuardingProxyServer(http.server.ThreadingHTTPServer):
         with self._sockets_lock:
             self._active_sockets.discard(sock)
 
-    def _discard_pooled_locked(self, entry: _PooledUpstream, to_close: list[_PinnedUpstreamHTTPConnection]) -> None:
-        if entry.conn.sock is not None:
-            self._active_sockets.discard(entry.conn.sock)
-        to_close.append(entry.conn)
+    def _can_accept_upstream_locked(self, conn: _PinnedHTTPConnection) -> bool:
+        return not self._closed and conn.sock is not None and conn.sock in self._active_sockets
 
-    def _close_conns(self, conns: list[_PinnedUpstreamHTTPConnection]) -> None:
-        for conn in conns:
-            sock = conn.sock
-            if sock is not None:
-                netguard.abort_socket(sock)
-            try:
-                conn.close()
-            except OSError:
-                pass
+    def _on_discard_upstream_locked(self, conn: _PinnedHTTPConnection) -> None:
+        if conn.sock is not None:
+            self._active_sockets.discard(conn.sock)
+
+    @staticmethod
+    def _close_upstream_conn(conn: _PinnedHTTPConnection) -> None:
+        sock = conn.sock
+        if sock is not None:
+            netguard.abort_socket(sock)
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     def acquire_upstream(
         self,
         host: str,
         port: int,
         allowed_addrs: tuple[str, ...],
-    ) -> _PinnedUpstreamHTTPConnection | None:
-        key = (host.lower(), port)
-        allowed = set(allowed_addrs)
-        while True:
-            now = time.monotonic()
-            candidate: _PinnedUpstreamHTTPConnection | None = None
-            to_close: list[_PinnedUpstreamHTTPConnection] = []
-            with self._sockets_lock:
-                if self._closed:
-                    return None
-                bucket = self._upstream_pool.get(key)
-                if bucket:
-                    kept: list[_PooledUpstream] = []
-                    for entry in bucket:
-                        if entry.expires_at <= now or entry.addr not in allowed or entry.conn.sock is None:
-                            self._discard_pooled_locked(entry, to_close)
-                        else:
-                            kept.append(entry)
-                    if kept:
-                        candidate = kept.pop().conn
-                    if kept:
-                        self._upstream_pool[key] = kept
-                        self._upstream_pool.move_to_end(key)
-                    else:
-                        self._upstream_pool.pop(key, None)
+    ) -> _PinnedHTTPConnection | None:
+        return self._upstream_pool.acquire((host.lower(), port), allowed_addrs)
 
-            if to_close:
-                self._close_conns(to_close)
-
-            if candidate is None:
-                return None
-
-            if candidate.sock is not None and _is_idle_socket_alive(candidate.sock):
-                return candidate
-
-            if candidate.sock is not None:
-                self.unregister_socket(candidate.sock)
-            self._close_conns([candidate])
-
-    def release_upstream(self, host: str, port: int, conn: _PinnedUpstreamHTTPConnection) -> None:
-        sock = conn.sock
-        addr = conn.connected_addr
-        if sock is None or addr is None:
-            if sock is not None:
-                self.unregister_socket(sock)
-            self._close_conns([conn])
-            return
-
-        key = (host.lower(), port)
-        now = time.monotonic()
-        to_close: list[_PinnedUpstreamHTTPConnection] = []
-        with self._sockets_lock:
-            if self._closed or sock not in self._active_sockets:
-                self._active_sockets.discard(sock)
-                to_close.append(conn)
-            else:
-                # Purge expired idle entries first.
-                empty_keys: list[tuple[str, int]] = []
-                for k, bucket in self._upstream_pool.items():
-                    alive = []
-                    for entry in bucket:
-                        if entry.expires_at <= now or entry.conn.sock is None:
-                            self._discard_pooled_locked(entry, to_close)
-                        else:
-                            alive.append(entry)
-                    if alive:
-                        self._upstream_pool[k] = alive
-                    else:
-                        empty_keys.append(k)
-                for k in empty_keys:
-                    del self._upstream_pool[k]
-
-                bucket = self._upstream_pool.setdefault(key, [])
-                while len(bucket) >= _UPSTREAM_POOL_MAX_PER_HOST:
-                    self._discard_pooled_locked(bucket.pop(0), to_close)
-
-                total = sum(len(b) for b in self._upstream_pool.values())
-                while total >= _UPSTREAM_POOL_MAX_TOTAL and self._upstream_pool:
-                    oldest_key, oldest_bucket = next(iter(self._upstream_pool.items()))
-                    self._discard_pooled_locked(oldest_bucket.pop(0), to_close)
-                    total -= 1
-                    if not oldest_bucket:
-                        del self._upstream_pool[oldest_key]
-                        if oldest_key == key:
-                            bucket = self._upstream_pool.setdefault(key, [])
-
-                bucket.append(_PooledUpstream(conn=conn, addr=addr, expires_at=now + _UPSTREAM_POOL_IDLE_TIMEOUT))
-                self._upstream_pool.move_to_end(key)
-
-        if to_close:
-            self._close_conns(to_close)
+    def release_upstream(self, host: str, port: int, conn: _PinnedHTTPConnection) -> None:
+        self._upstream_pool.release((host.lower(), port), conn)
 
     def close_active_sockets(self) -> None:
         with self._sockets_lock:
             self._closed = True
             sockets = list(self._active_sockets)
             self._active_sockets.clear()
-            pooled_conns = [entry.conn for bucket in self._upstream_pool.values() for entry in bucket]
-            self._upstream_pool.clear()
+            pooled_conns = self._upstream_pool.drain_locked()
         for sock in sockets:
             netguard.abort_socket(sock)
         for conn in pooled_conns:
@@ -577,7 +439,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             raise ValueError("truncated request body")
         return data
 
-    def _discard_upstream(self, conn: _PinnedUpstreamHTTPConnection) -> None:
+    def _discard_upstream(self, conn: _PinnedHTTPConnection) -> None:
         if conn.sock is not None:
             self.server.unregister_socket(conn.sock)
         conn.close()
@@ -615,7 +477,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
         host = parsed.hostname or ""
         target_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
 
-        req_conn_tokens = _connection_header_tokens(self.headers)
+        req_conn_tokens = _connection_header_tokens(self.headers, _PROXY_CONNECTION_HEADERS)
         hop_by_hop = _HOP_BY_HOP_HEADERS | req_conn_tokens
         out_headers: list[tuple[str, str]] = []
         has_host = False
@@ -640,13 +502,13 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             else ("keep-alive" in req_conn_tokens and "close" not in req_conn_tokens)
         )
 
-        conn: _PinnedUpstreamHTTPConnection | None = self.server.acquire_upstream(host, port, addrs)
+        conn: _PinnedHTTPConnection | None = self.server.acquire_upstream(host, port, addrs)
         reused = conn is not None
         keep_client_alive = False
         try:
             while True:
                 if conn is None:
-                    conn = _PinnedUpstreamHTTPConnection(
+                    conn = _PinnedHTTPConnection(
                         host,
                         port,
                         pinned_addrs=addrs,
@@ -690,7 +552,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
             keep_client_alive = client_wants_keepalive and response_self_delimited
 
             self.send_response(resp.status, resp.reason)
-            resp_conn_tokens = _connection_header_tokens(resp.headers)
+            resp_conn_tokens = _connection_header_tokens(resp.headers, _PROXY_CONNECTION_HEADERS)
             resp_hop_by_hop = _HOP_BY_HOP_HEADERS | resp_conn_tokens
             for name, value in resp.getheaders():
                 if name.lower() in resp_hop_by_hop:

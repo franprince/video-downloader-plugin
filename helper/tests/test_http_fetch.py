@@ -188,7 +188,7 @@ class PinnedConnectionPoolTest(unittest.TestCase):
             return conn
 
         c1, c2, c3, c4, c5 = (make_fake_conn() for _ in range(5))
-        with mock.patch("bvd.http_fetch._is_idle_socket_alive", return_value=True):
+        with mock.patch("bvd.http_pool._is_idle_socket_alive", return_value=True):
             pool.release("https", "a.example", 443, None, c1)
             pool.release("https", "a.example", 443, None, c2)
             pool.release("https", "a.example", 443, None, c3)
@@ -209,7 +209,7 @@ class PinnedConnectionPoolTest(unittest.TestCase):
             self.assertIs(acquired, c3)
 
             # Expired entries are purged on acquire.
-            with mock.patch("bvd.http_fetch.time.monotonic", return_value=1e12):
+            with mock.patch("bvd.http_pool.time.monotonic", return_value=1e12):
                 self.assertIsNone(pool.acquire("https", "c.example", 443, None, ("93.184.216.34",)))
             c5.close.assert_called_once()
 
