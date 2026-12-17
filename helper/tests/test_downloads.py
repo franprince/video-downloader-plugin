@@ -1,9 +1,12 @@
+import errno
 import json
 import os
 import queue
+import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -506,6 +509,155 @@ class DownloadManagerTest(unittest.TestCase):
 
         self.assertEqual(events[-1]["event"], "done")
         self.assertTrue(Path(events[-1]["path"]).exists())
+
+    def test_cancel_all_from_other_thread_waits_for_place_file_and_cleans_partial(self):
+        real_link = os.link
+        real_copyfile = shutil.copyfile
+        entered_copy = threading.Event()
+        allow_copy = threading.Event()
+        cancel_done = threading.Event()
+        link_calls = 0
+
+        def exdev_first_link(src, dst):
+            nonlocal link_calls
+            link_calls += 1
+            if link_calls == 1:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst)
+
+        def paused_copyfile(src, dst):
+            real_copyfile(src, dst)
+            entered_copy.set()
+            self.assertTrue(allow_copy.wait(timeout=5))
+            return dst
+
+        with mock.patch("bvd.downloads.os.link", side_effect=exdev_first_link), \
+             mock.patch("bvd.downloads.shutil.copyfile", side_effect=paused_copyfile):
+            self.start("dl-ok", download_id="d-xdev-shutdown", title="CrossFsClip")
+            self.assertTrue(entered_copy.wait(timeout=5))
+
+            def run_cancel_all():
+                self.manager.cancel_all()
+                cancel_done.set()
+
+            cancel_thread = threading.Thread(target=run_cancel_all, daemon=True)
+            cancel_thread.start()
+            try:
+                self.assertFalse(cancel_done.wait(timeout=0.15), "cancel_all returned before place_file finished")
+            finally:
+                allow_copy.set()
+            cancel_thread.join(timeout=5)
+            self.assertTrue(cancel_done.is_set())
+
+        events = wait_for(self.events, "done")
+        self.assertEqual(events[-1]["path"], str(self.dl / "CrossFsClip.mp4"))
+        self.assertEqual((self.dl / "CrossFsClip.mp4").read_bytes(), b"video")
+        self.assertEqual(sorted(p.name for p in self.dl.iterdir()), ["CrossFsClip.mp4"])
+        self.assertFalse((self.work / "d-xdev-shutdown").exists())
+
+    def test_host_run_shutdown_during_place_file_keeps_finished_file_and_cleans_partial(self):
+        from bvd.framing import read_message, write_message
+        from bvd.host import Host
+
+        real_link = os.link
+        real_copyfile = shutil.copyfile
+        entered_copy = threading.Event()
+        allow_copy = threading.Event()
+        link_calls = 0
+
+        def exdev_first_link(src, dst):
+            nonlocal link_calls
+            link_calls += 1
+            if link_calls == 1:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_link(src, dst)
+
+        def paused_copyfile(src, dst):
+            real_copyfile(src, dst)
+            entered_copy.set()
+            self.assertTrue(allow_copy.wait(timeout=5))
+            return dst
+
+        host_work = Path(self._tmp.name) / "host-work"
+        c2h_r, c2h_w = os.pipe()
+        h2c_r, h2c_w = os.pipe()
+        c2h_in = os.fdopen(c2h_r, "rb")
+        c2h_out = os.fdopen(c2h_w, "wb")
+        h2c_in = os.fdopen(h2c_r, "rb")
+        h2c_out = os.fdopen(h2c_w, "wb")
+        host_result: list[int] = []
+
+        os.environ["FAKE_YTDLP_MODE"] = "dl-ok"
+        host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=host_work)
+        host_thread = threading.Thread(target=lambda: host_result.append(host.run()), daemon=True)
+        try:
+            with mock.patch("bvd.downloads.os.link", side_effect=exdev_first_link), \
+                 mock.patch("bvd.downloads.shutil.copyfile", side_effect=paused_copyfile):
+                host_thread.start()
+                write_message(c2h_out, {
+                    "id": 1, "type": "download", "downloadId": "d-host-shutdown",
+                    "url": "https://vimeo.com/1", "kind": "site", "streamKind": None,
+                    "extractor": "Vimeo", "referer": None, "headers": {},
+                    "cookies": [], "useCookies": False, "title": "HostClip", "height": None,
+                })
+                reply = read_message(h2c_in)
+                self.assertEqual(reply, {"id": 1, "ok": True})
+                self.assertTrue(entered_copy.wait(timeout=5))
+
+                # Trigger Host.run shutdown (EOF on stdin) while place_file is mid-EXDEV copy.
+                c2h_out.close()
+                host_thread.join(timeout=0.15)
+                self.assertTrue(host_thread.is_alive(), "Host.run exited before place_file finished")
+                self.assertTrue(host_work.exists(), "Host.run deleted work_dir while place_file was running")
+
+                allow_copy.set()
+                host_thread.join(timeout=5)
+                self.assertFalse(host_thread.is_alive())
+        finally:
+            allow_copy.set()
+            if not c2h_out.closed:
+                c2h_out.close()
+            host_thread.join(timeout=5)
+            for stream in (c2h_in, h2c_out, h2c_in):
+                if not stream.closed:
+                    stream.close()
+
+        self.assertEqual(host_result, [0])
+        self.assertEqual((self.dl / "HostClip.mp4").read_bytes(), b"video")
+        self.assertEqual(sorted(p.name for p in self.dl.iterdir()), ["HostClip.mp4"])
+        self.assertFalse(host_work.exists())
+
+    def test_cancel_all_times_out_for_stalled_download_thread(self):
+        from bvd import downloads as downloads_mod
+
+        real_place = downloads_mod.place_file
+        entered_place = threading.Event()
+        release_place = threading.Event()
+
+        def stalled_place(src, directory, stem):
+            entered_place.set()
+            release_place.wait(timeout=5)
+            return real_place(src, directory, stem)
+
+        stalled_thread = None
+        try:
+            with mock.patch("bvd.downloads._THREAD_JOIN_GRACE_SECONDS", 0.2), \
+                 mock.patch("bvd.downloads.place_file", side_effect=stalled_place):
+                self.start("dl-ok", download_id="d-stalled", title="StalledClip")
+                self.assertTrue(entered_place.wait(timeout=5))
+                with self.manager._lock:
+                    stalled_thread = self.manager._active["d-stalled"].thread
+                with self.assertLogs("bvd.downloads", level="WARNING") as logs:
+                    t0 = time.monotonic()
+                    self.manager.cancel_all()
+                    elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 1.5, f"cancel_all blocked for {elapsed:.3f}s")
+            self.assertTrue(any("download-d-stalled" in msg for msg in logs.output))
+        finally:
+            release_place.set()
+            if stalled_thread is not None:
+                stalled_thread.join(timeout=5)
 
 
 

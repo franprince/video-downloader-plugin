@@ -27,6 +27,7 @@ from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+_THREAD_JOIN_GRACE_SECONDS = 5
 _MAX_CANCEL_TOMBSTONES = 256
 _DOWNLOAD_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 DRM_MESSAGE = "DRM-protected — can't be downloaded"
@@ -37,6 +38,7 @@ class _Download:
         self.req = req
         self.temp = temp
         self.process: subprocess.Popen | None = None
+        self.thread: threading.Thread | None = None
         self.cancelled = False
         # Only a cancel the user asked for, not cancel_all() at helper shutdown: a file that
         # finishes just as the browser closes is still placed and kept.
@@ -65,15 +67,21 @@ class DownloadManager:
             if download_id in self._cancelled_before_start:
                 del self._cancelled_before_start[download_id]
                 cancelled_early = True
-                download = None
             else:
                 cancelled_early = False
                 download = _Download(req, temp_dir)
+                thread = threading.Thread(
+                    target=self._run,
+                    args=(download,),
+                    name=f"download-{download_id}",
+                    daemon=True,
+                )
+                download.thread = thread
+                thread.start()
                 self._active[download_id] = download
         if cancelled_early:
             self._emit({"event": "cancelled", "downloadId": download_id})
             return
-        threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
     def cancel(self, download_id: str) -> None:
         process = None
@@ -102,9 +110,12 @@ class DownloadManager:
     def cancel_all(self) -> None:
         processes: list[subprocess.Popen] = []
         to_signal: list[subprocess.Popen] = []
+        threads: list[threading.Thread] = []
         with self._lock:
             for download in self._active.values():
                 download.cancelled = True
+                if download.thread is not None:
+                    threads.append(download.thread)
                 if download.process is not None:
                     processes.append(download.process)
                     if not download.kill_started:
@@ -123,6 +134,17 @@ class DownloadManager:
                 signal_process_group(process, signal.SIGKILL)
         for process in processes:
             process.wait()
+        current = threading.current_thread()
+        join_deadline = time.monotonic() + _THREAD_JOIN_GRACE_SECONDS
+        for thread in threads:
+            if thread is current:
+                continue
+            remaining = join_deadline - time.monotonic()
+            if remaining > 0:
+                thread.join(timeout=remaining)
+            if thread.is_alive():
+                log.warning("download thread %s did not finish within %.1fs during shutdown",
+                            thread.name, _THREAD_JOIN_GRACE_SECONDS)
 
     def _send(self, download: _Download, event: dict) -> None:
         self._emit({**event, "downloadId": download.req["downloadId"]})
