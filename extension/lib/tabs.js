@@ -386,10 +386,6 @@ export class TabStore {
     return visibleItems([...(this._tabs.get(tabId)?.items.values() ?? [])]);
   }
 
-  visibleAllItems() {
-    return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
-  }
-
   // What to probe again after the helper reconnects: the visible items, plus failed (non-DRM) site
   // items that a stream now hides, since their failure may only have been the helper being down.
   reprobeCandidates() {

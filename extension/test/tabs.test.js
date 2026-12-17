@@ -210,18 +210,6 @@ test("hasSite reports whether a tab has a site item", () => {
   assert.equal(store.hasSite(1), false);
 });
 
-test("visibleAllItems excludes streams hidden behind a site match", () => {
-  const store = new TabStore();
-  const siteUrl = "https://vimeo.com/1";
-  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
-  stream(store, MASTER, 1);
-  stream(store, MEDIA, 2);
-  assert.deepEqual(
-    store.visibleAllItems().map(([tabId, item]) => [tabId, item.url]),
-    [[1, siteUrl], [2, MEDIA]],
-  );
-});
-
 test("takeDeferredVisibleStreams claims visible deferred streams once and respects site visibility", () => {
   const store = new TabStore();
   const siteUrl = "https://www.youtube.com/@x/videos";
