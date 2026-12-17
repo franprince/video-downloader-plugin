@@ -233,8 +233,6 @@ export function createPopupMessageHandler({
   helper,
   fetchedThumbnails,
   stateFor,
-  startDownload,
-  retry,
   probe,
   startHelper,
   getTab,
@@ -260,24 +258,16 @@ export function createPopupMessageHandler({
         if (!valid) return;
         // A dropped request (already downloading, no longer probed) still gets a state reply, so the
         // popup's double-click guard is released.
-        if (downloadController) {
-          const download = await downloadController.startDownload(msg.tabId, msg.key, msg.height);
-          if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
-        } else if (startDownload) {
-          startDownload(msg.tabId, msg.key, msg.height);
-        }
+        const download = await downloadController.startDownload(msg.tabId, msg.key, msg.height);
+        if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
         break;
       }
       case "cancel":
         handleCancelRequest({ downloadController, popups, port, msg });
         break;
       case "retry":
-        if (downloadController) {
-          if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
-            postToPopup(popups, port, stateFor(popups.get(port)));
-          }
-        } else if (retry) {
-          retry(msg.downloadId);
+        if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
+          postToPopup(popups, port, stateFor(popups.get(port)));
         }
         break;
       case "reprobe": {
