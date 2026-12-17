@@ -976,3 +976,27 @@ test("late error events do not overwrite already-finished error or done download
   const savedD1 = storage.data.downloads.find((d) => d.downloadId === "d1");
   assert.equal(savedD1.error, "The helper stopped, so this download stopped.");
 });
+
+test("in the private worker, rows go to neither storage.local nor storage.session", async () => {
+  const writes = { local: [], session: [] };
+  const area = (name) => ({
+    get: async () => ({}),
+    set: async (items) => {
+      writes[name].push(items);
+    },
+  });
+  const storage = selectDownloadStorage({ inIncognitoContext: true, storage: { local: area("local"), session: area("session") } });
+  const store = new DownloadStore({ storage, now: () => 1000 });
+  await store.load();
+  store.create({
+    item: ITEM,
+    tabId: 9,
+    height: 720,
+    incognito: true,
+    request: { downloadId: "p1", url: ITEM.url, kind: "site" },
+  });
+  store.apply({ event: "done", downloadId: "p1", path: "/private.mp4" });
+  assert.equal(store.get("p1").state, "done"); // shown in this session's popup
+  assert.deepEqual(writes.local, []);
+  assert.ok(writes.session.every((items) => items.downloads.length === 0));
+});
