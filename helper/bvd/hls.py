@@ -11,7 +11,6 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 
-from .commands import sanitize_headers_for_target
 from .cookiefile import build_cookie_jar
 from .http_fetch import (
     _READ_CHUNK_BYTES,
@@ -324,12 +323,13 @@ def probe_hls(
         return None
     use_variant_cookies = cookie_jar is not None and same_site is not None and same_site(url, best_url)
     variant_cookies = cookie_jar if use_variant_cookies else None
-    variant_headers = sanitize_headers_for_target(headers, url, final_url)
-    variant_headers = sanitize_headers_for_target(variant_headers, final_url, best_url)
+    # The variant isn't a redirect: the page's player requests it itself, with the page's Referer
+    # and Origin, whatever host it is on. So the captured headers go out as sent (redirects
+    # inside each fetch are still handled like a browser would, in http_fetch).
 
     variant_fetched = _fetch_probe_playlist(
         best_url,
-        variant_headers,
+        headers,
         variant_cookies,
         deadline=deadline,
         pinned_addrs=variant_addrs,

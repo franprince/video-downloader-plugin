@@ -1,3 +1,4 @@
+import http.server
 import json
 import os
 import sys
@@ -288,31 +289,9 @@ class RunProbeTest(unittest.TestCase):
                 },
                 None,
             )
-        # Cross-origin child playlist strips Origin and reduces Referer to origin-only.
         self.assertEqual(
             fetch.call_args.args[1],
-            {"User-Agent": "UA", "Referer": "https://www.bitfan.net/"},
-        )
-
-        # Same-origin child playlist canonicalizes and preserves Origin.
-        same_origin_info = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
-                                         "url": "https://www.bitfan.net/hls/720.m3u8"}]}
-        same_origin_summary = {"childUrls": ["https://www.bitfan.net/hls/720.m3u8"], "live": False, "duration": None, "drm": False}
-        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
-            _add_hls_details(
-                same_origin_summary,
-                same_origin_info,
-                {
-                    "url": "https://www.bitfan.net/live/1",
-                    "kind": "stream",
-                    "headers": {"origin": "https://bitfan.net", "user-agent": "UA"},
-                    "referer": "https://www.bitfan.net/live/1",
-                },
-                None,
-            )
-        self.assertEqual(
-            fetch.call_args.args[1],
-            {"Origin": "https://bitfan.net", "User-Agent": "UA", "Referer": "https://www.bitfan.net/live/1"},
+            {"Origin": "https://bitfan.net", "User-Agent": "UA", "Referer": "https://www.bitfan.net/"},
         )
 
         with mock.patch("bvd.probe.fetch_text") as fetch:
@@ -631,14 +610,16 @@ class RunProbeTest(unittest.TestCase):
             )
         self.assertEqual(fetch.call_args.args[1]["Referer"], "https://www.bitfan.net/live/1?t=9")
 
-    def test_hls_details_sanitizes_captured_headers_on_cross_origin_and_downgraded_child(self):
+    def test_hls_details_sends_captured_headers_to_child_playlists_unchanged(self):
+        # The page's player requests variants itself, with the page's Referer and Origin, on any
+        # host: they aren't redirects, so nothing is reduced or dropped (see probe_hls).
         from bvd.probe import _add_hls_details
 
         marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
         marker_origin = "https://origin-a.test"
         captured = {"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"}
 
-        # Cross-origin HTTPS->HTTP child drops Referer and Origin.
+        # Cross-origin HTTPS->HTTP child.
         info_http = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
                                   "url": "http://origin-b.test/child.m3u8"}]}
         summary_http = {"childUrls": ["http://origin-b.test/child.m3u8"], "live": False, "duration": None, "drm": False}
@@ -649,9 +630,9 @@ class RunProbeTest(unittest.TestCase):
                 {"url": "https://origin-a.test/master.m3u8", "kind": "stream", "headers": captured},
                 None,
             )
-        self.assertEqual(fetch.call_args.args[1], {"User-Agent": "UA/1"})
+        self.assertEqual(fetch.call_args.args[1], captured)
 
-        # Cross-origin HTTPS->HTTPS child reduces Referer to origin-only and drops Origin.
+        # Cross-origin HTTPS->HTTPS child.
         info_https = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
                                    "url": "https://origin-b.test/child.m3u8"}]}
         summary_https = {"childUrls": ["https://origin-b.test/child.m3u8"], "live": False, "duration": None, "drm": False}
@@ -662,9 +643,9 @@ class RunProbeTest(unittest.TestCase):
                 {"url": "https://origin-a.test/master.m3u8", "kind": "stream", "headers": captured},
                 None,
             )
-        self.assertEqual(fetch.call_args.args[1], {"User-Agent": "UA/1", "Referer": "https://origin-a.test/"})
+        self.assertEqual(fetch.call_args.args[1], captured)
 
-        # Same-origin child preserves captured Referer and Origin verbatim.
+        # Same-origin child.
         info_same = {"formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
                                   "url": "https://origin-a.test/child.m3u8"}]}
         summary_same = {"childUrls": ["https://origin-a.test/child.m3u8"], "live": False, "duration": None, "drm": False}
@@ -1148,7 +1129,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
                     reply = run_probe(stream_req, self.work, FAKE)
                 self.assertTrue(reply["ok"])
 
-    def test_hls_fast_path_sanitizes_headers_on_cross_origin_variant(self):
+    def test_hls_fast_path_sends_captured_headers_to_cross_origin_variant(self):
         from bvd.hls import close_hls_pool
 
         seen = []
@@ -1204,7 +1185,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             seen,
             [
                 ("/master.m3u8", f"origin-a.test:{port}", marker_referer, marker_origin),
-                ("/variant.m3u8", f"origin-b.test:{port}", None, None),
+                ("/variant.m3u8", f"origin-b.test:{port}", marker_referer, marker_origin),
             ],
         )
 

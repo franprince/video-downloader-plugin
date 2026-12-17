@@ -460,9 +460,9 @@ def _add_hls_details(
     url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
     hls_cookies = cookie_jar if is_same_site(req["url"], url) else None
     try:
-        headers, referer = validate_headers(
-            req.get("headers"), req.get("referer"), target_url=url, source_url=req["url"],
-        )
+        # A variant or child playlist is requested by the page's player, not reached by a redirect:
+        # it gets the captured headers as sent (see probe_hls).
+        headers, referer = validate_headers(req.get("headers"), req.get("referer"), target_url=url)
         if referer:
             headers["Referer"] = referer
         addrs = validated_addrs if (validated_addrs and url == req["url"]) else validate_public_url(url)

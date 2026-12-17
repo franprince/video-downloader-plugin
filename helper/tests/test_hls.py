@@ -954,7 +954,9 @@ class ProbeHlsTest(unittest.TestCase):
             any("in-process HLS variant host unresolvable for https://93.184.216.35/720.m3u8" in m for m in logs.output)
         )
 
-    def test_variant_fetch_sanitizes_referer_and_drops_origin_cross_origin(self):
+    def test_variant_fetch_sends_captured_headers_unchanged(self):
+        # Variants are requested by the page's player, not reached by a redirect: the captured headers
+        # go out as sent even on another host or after the master redirected.
         marker_referer = "https://origin-a.test/private/watch?token=INERT_MARKER_TOKEN"
         marker_origin = "https://origin-a.test"
         captured_headers = {"Referer": marker_referer, "Origin": marker_origin, "User-Agent": "UA/1"}
@@ -966,14 +968,14 @@ class ProbeHlsTest(unittest.TestCase):
                 "http://origin-a.test/master.m3u8",
                 "http://origin-a.test/master.m3u8",
                 "http://origin-b.test/variant.m3u8",
-                {"User-Agent": "UA/1"},
+                captured_headers,
             ),
             (
                 "https_to_https_cross_origin",
                 "https://origin-a.test/master.m3u8",
                 "https://origin-a.test/master.m3u8",
                 "https://origin-b.test/variant.m3u8",
-                {"Referer": "https://origin-a.test/", "User-Agent": "UA/1"},
+                captured_headers,
             ),
             (
                 "same_origin_preserved",
@@ -987,7 +989,7 @@ class ProbeHlsTest(unittest.TestCase):
                 "https://origin-a.test/master.m3u8",
                 "https://origin-b.test/master.m3u8",
                 "variant.m3u8",
-                {"Referer": "https://origin-a.test/", "User-Agent": "UA/1"},
+                captured_headers,
             ),
         )
 
