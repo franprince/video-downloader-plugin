@@ -1295,7 +1295,6 @@ function handlePopupClose() {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("pagehide", handlePopupClose);
-  window.addEventListener("unload", handlePopupClose);
 }
 
 async function resolveInitialTabId() {
