@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DownloadStore, resolveDownloadHeight } from "../lib/downloads.js";
+import { createMemoryStorage, DownloadStore, resolveDownloadHeight, selectDownloadStorage } from "../lib/downloads.js";
 import { tick } from "./helpers/async.js";
 
 class FakeStorage {
@@ -492,4 +492,101 @@ test("failActive transitions cancelling downloads to error", () => {
   assert.equal(store.get("d1").error, "The helper stopped, so this download stopped.");
   assert.equal("cancellingFrom" in store.get("d1"), false);
   assert.equal(store.get("d2").state, "done");
+});
+
+test("selectDownloadStorage uses storage.local in normal contexts and storage.session in Private contexts", async () => {
+  const local = new FakeStorage();
+  const session = new FakeStorage();
+
+  const normalStorage = selectDownloadStorage({ inIncognitoContext: false, storage: { local, session } });
+  assert.equal(normalStorage, local);
+
+  const privateStorage = selectDownloadStorage({
+    inIncognitoContext: true,
+    storage: {
+      get local() {
+        throw new Error("Private context must never access chrome.storage.local");
+      },
+      session,
+    },
+  });
+  assert.equal(privateStorage, session);
+});
+
+test("selectDownloadStorage falls back to in-memory storage in Private contexts when storage.session is unavailable", async () => {
+  const privateStorage = selectDownloadStorage({
+    inIncognitoContext: true,
+    storage: {
+      get local() {
+        throw new Error("Private context must never access chrome.storage.local");
+      },
+      session: undefined,
+    },
+  });
+
+  await privateStorage.set({ downloads: [{ downloadId: "p1" }] });
+  assert.deepEqual(await privateStorage.get("downloads"), { downloads: [{ downloadId: "p1" }] });
+  assert.deepEqual(await privateStorage.get("missing"), {});
+});
+
+test("Private DownloadStore persists only to ephemeral storage and never reads or writes chrome.storage.local", async () => {
+  let localGets = 0;
+  let localSets = 0;
+  const local = {
+    async get() {
+      localGets += 1;
+      return { downloads: [{ downloadId: "normal-dl", state: "done", path: "/normal.mp4" }] };
+    },
+    async set() {
+      localSets += 1;
+    },
+  };
+  const session = new FakeStorage();
+
+  const privateStore = new DownloadStore({
+    storage: selectDownloadStorage({ inIncognitoContext: true, storage: { local, session } }),
+    now: () => 2000,
+  });
+
+  await privateStore.load();
+  assert.deepEqual(privateStore.list(), []);
+
+  privateStore.create({
+    item: ITEM,
+    tabId: 9,
+    height: 1080,
+    request: { downloadId: "priv-1", url: ITEM.url, kind: "site" },
+  });
+  privateStore.apply({ event: "done", downloadId: "priv-1", path: "/tmp/private.mp4" });
+  await tick();
+
+  assert.equal(localGets, 0);
+  assert.equal(localSets, 0);
+  assert.deepEqual(session.data.downloads.map((d) => d.downloadId), ["priv-1"]);
+
+  // Reloading in the same Private session restores from session storage, still without touching local.
+  const reloadedPrivate = new DownloadStore({
+    storage: selectDownloadStorage({ inIncognitoContext: true, storage: { local, session } }),
+    now: () => 2001,
+  });
+  await reloadedPrivate.load();
+  assert.deepEqual(reloadedPrivate.list().map((d) => d.downloadId), ["priv-1"]);
+  assert.equal(localGets, 0);
+  assert.equal(localSets, 0);
+
+  // In-memory fallback also isolates Private downloads from local storage.
+  const memoryStore = new DownloadStore({
+    storage: createMemoryStorage(),
+    now: () => 3000,
+  });
+  memoryStore.create({
+    item: ITEM,
+    tabId: 10,
+    height: 720,
+    request: { downloadId: "mem-1", url: ITEM.url, kind: "site" },
+  });
+  memoryStore.apply({ event: "done", downloadId: "mem-1", path: "/tmp/mem.mp4" });
+  await tick();
+  assert.equal(localGets, 0);
+  assert.equal(localSets, 0);
 });

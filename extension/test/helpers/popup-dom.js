@@ -314,20 +314,30 @@ export function createFakeDom() {
   return { doc, main, list, empty, banner, bannerFix, bannerActions, copyCommand, reconnect, livePolite, liveAssertive, counts, resetCounts };
 }
 
-export async function mountPopup({ IntersectionObserver: intersectionObserver = undefined } = {}) {
+export async function mountPopup({
+  IntersectionObserver: intersectionObserver = undefined,
+  search = "?tab=7",
+  tabs = undefined,
+  extension = undefined,
+} = {}) {
   const dom = createFakeDom();
   const sent = [];
   const messageListeners = [];
 
   globalThis.document = dom.doc;
-  globalThis.location = { search: "?tab=7" };
+  globalThis.location = { search };
   if (intersectionObserver === undefined) {
     delete globalThis.IntersectionObserver;
   } else {
     globalThis.IntersectionObserver = intersectionObserver;
   }
   globalThis.chrome = {
-    tabs: { query: async () => [{ id: 7 }] },
+    ...(extension !== undefined ? { extension } : {}),
+    tabs: {
+      query: async () => [{ id: 7 }],
+      get: async (id) => ({ id }),
+      ...tabs,
+    },
     runtime: {
       connect() {
         return {
@@ -345,8 +355,8 @@ export async function mountPopup({ IntersectionObserver: intersectionObserver = 
   };
 
   const module = await import(`../../popup/popup.js?case=${++instanceCounter}`);
-  // Flush microtasks for init() to connect and subscribe.
-  await Promise.resolve();
+  // Flush microtasks for init() to validate tab, connect, and subscribe.
+  for (let i = 0; i < 4; i++) await Promise.resolve();
 
   function emitState({ helper = { status: "ok" }, items = [], downloads = [] }) {
     const msg = { type: "state", helper, items, downloads };

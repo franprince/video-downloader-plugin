@@ -2778,3 +2778,60 @@ test("completing cancel restores focus to the item row in On this tab instead of
   emitState({ downloads: [betaDl], items: [betaItem] });
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
+
+test("popup init validates ?tab=<id> against chrome.tabs.get and rejects missing or cross-context tabs", async () => {
+  const valid = await mountPopup({
+    search: "?tab=12",
+    extension: { inIncognitoContext: false },
+    tabs: {
+      get: async (id) => ({ id, incognito: false }),
+    },
+  });
+  assert.deepEqual(valid.sent[0], { type: "subscribe", tabId: 12 });
+
+  const missing = await mountPopup({
+    search: "?tab=999",
+    extension: { inIncognitoContext: false },
+    tabs: {
+      get: async () => {
+        throw new Error("No tab with id: 999");
+      },
+    },
+  });
+  assert.deepEqual(missing.sent[0], { type: "subscribe", tabId: -1 });
+
+  const crossContext = await mountPopup({
+    search: "?tab=42",
+    extension: { inIncognitoContext: false },
+    tabs: {
+      get: async (id) => ({ id, incognito: true }),
+    },
+  });
+  assert.deepEqual(crossContext.sent[0], { type: "subscribe", tabId: -1 });
+
+  let getCalls = 0;
+  for (const badSearch of ["?tab=abc", "?tab=-5", "?tab=", "?tab=1.5"]) {
+    const invalid = await mountPopup({
+      search: badSearch,
+      tabs: {
+        get: async (id) => {
+          getCalls += 1;
+          return { id };
+        },
+      },
+    });
+    assert.deepEqual(invalid.sent[0], { type: "subscribe", tabId: -1 });
+  }
+  assert.equal(getCalls, 0);
+
+  const activeFallback = await mountPopup({
+    search: "",
+    tabs: {
+      query: async () => [{ id: 23 }],
+      get: async () => {
+        throw new Error("should not call chrome.tabs.get without ?tab");
+      },
+    },
+  });
+  assert.deepEqual(activeFallback.sent[0], { type: "subscribe", tabId: 23 });
+});

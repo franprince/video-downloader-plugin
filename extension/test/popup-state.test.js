@@ -5,12 +5,14 @@ import {
   broadcastState,
   buildPopupState,
   createBadgeUpdater,
+  createPopupMessageHandler,
   handleCancelRequest,
   handleFetchThumbnailRequest,
   handleRevealRequest,
   projectDownload,
   projectItem,
   safeThumbnailDataUrl,
+  validateTabId,
 } from "../lib/popup-state.js";
 import { DownloadStore } from "../lib/downloads.js";
 import { qualityLabel, typeTag } from "../lib/format.js";
@@ -1077,4 +1079,137 @@ test("handleFetchThumbnailRequest skips postMessage when port is absent from pop
   const inflightResult = await pending;
   assert.equal(inflightResult, sampleData);
   assert.equal(called, 0);
+});
+
+test("validateTabId validates tab existence and incognito context", async () => {
+  const getCalls = [];
+  const tabsById = new Map([
+    [5, { id: 5, incognito: false }],
+    [9, { id: 9, incognito: true }],
+  ]);
+  const getTab = async (id) => {
+    getCalls.push(id);
+    if (!tabsById.has(id)) throw new Error(`No tab with id: ${id}`);
+    return tabsById.get(id);
+  };
+
+  assert.equal(await validateTabId(5, { getTab, inIncognitoContext: false }), true);
+  assert.equal(await validateTabId(9, { getTab, inIncognitoContext: true }), true);
+  assert.equal(await validateTabId(9, { getTab, inIncognitoContext: false }), false);
+  assert.equal(await validateTabId(5, { getTab, inIncognitoContext: true }), false);
+  assert.equal(await validateTabId(99, { getTab, inIncognitoContext: false }), false);
+
+  const callsBeforeInvalid = getCalls.length;
+  for (const invalid of [-1, NaN, 1.5, null, undefined, "5"]) {
+    assert.equal(await validateTabId(invalid, { getTab, inIncognitoContext: false }), false);
+  }
+  assert.equal(getCalls.length, callsBeforeInvalid);
+});
+
+test("createPopupMessageHandler validates tabId on subscribe, download, and reprobe", async () => {
+  const tabs = new TabStore();
+  tabs.addSite(5, {
+    url: "https://example.com/normal",
+    pageUrl: "https://example.com/normal",
+    referer: null,
+    extractor: "Generic",
+  });
+  tabs.addSite(9, {
+    url: "https://example.com/private",
+    pageUrl: "https://example.com/private",
+    referer: null,
+    extractor: "Generic",
+  });
+
+  const startedDownloads = [];
+  const probed = [];
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  const helper = { status: { status: "ok", message: null, fix: null }, request: async () => ({ ok: true }) };
+  const popups = new Map();
+  const stateFor = (tabId, items = tabs.items(tabId)) =>
+    buildPopupState({ helper: helper.status, items, downloads: downloads.list() });
+
+  const knownTabs = new Map([
+    [5, { id: 5, incognito: false }],
+    [9, { id: 9, incognito: true }],
+  ]);
+
+  const handlePopup = createPopupMessageHandler({
+    popups,
+    tabs,
+    downloads,
+    helper,
+    fetchedThumbnails: new Map(),
+    stateFor,
+    startDownload: (tabId, key, height) => startedDownloads.push({ tabId, key, height }),
+    retry: () => {},
+    probe: (tabId, item, opts) => probed.push({ tabId, key: item.key, opts }),
+    startHelper: () => {},
+    getTab: async (id) => {
+      if (!knownTabs.has(id)) throw new Error(`No tab with id: ${id}`);
+      return knownTabs.get(id);
+    },
+    inIncognitoContext: false,
+  });
+
+  const received = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  popups.set(port, null);
+
+  // 1. Subscribing to a valid normal tab succeeds and returns its items.
+  await handlePopup(port, { type: "subscribe", tabId: 5 });
+  assert.equal(popups.get(port), 5);
+  assert.equal(received.at(-1).items.length, 1);
+  assert.equal(received.at(-1).items[0].key, "https://example.com/normal");
+
+  // 2. Subscribing to a cross-context Private tab returns empty items and binds to -1.
+  await handlePopup(port, { type: "subscribe", tabId: 9 });
+  assert.equal(popups.get(port), -1);
+  assert.deepEqual(received.at(-1).items, []);
+
+  // 3. Subscribing to a non-existent tab returns empty items without throwing.
+  await handlePopup(port, { type: "subscribe", tabId: 404 });
+  assert.equal(popups.get(port), -1);
+  assert.deepEqual(received.at(-1).items, []);
+
+  // 4. Download and reprobe refuse cross-context and non-existent tabIds.
+  await handlePopup(port, { type: "download", tabId: 9, key: "https://example.com/private", height: 1080 });
+  await handlePopup(port, { type: "download", tabId: 404, key: "https://example.com/missing", height: 1080 });
+  await handlePopup(port, { type: "reprobe", tabId: 9, key: "https://example.com/private" });
+  await handlePopup(port, { type: "reprobe", tabId: 404, key: "https://example.com/missing" });
+  assert.deepEqual(startedDownloads, []);
+  assert.deepEqual(probed, []);
+
+  // 5. Download and reprobe succeed for a valid same-context tabId.
+  await handlePopup(port, { type: "download", tabId: 5, key: "https://example.com/normal", height: 720 });
+  await handlePopup(port, { type: "reprobe", tabId: 5, key: "https://example.com/normal" });
+  assert.deepEqual(startedDownloads, [{ tabId: 5, key: "https://example.com/normal", height: 720 }]);
+  assert.deepEqual(probed, [{ tabId: 5, key: "https://example.com/normal", opts: { priority: true } }]);
+
+  // 6. Port disconnecting before subscribe resolves is not re-added or sent state.
+  let resolveSlowTab;
+  const slowPortMessages = [];
+  const slowPort = { postMessage: (msg) => slowPortMessages.push(msg) };
+  popups.set(slowPort, null);
+  const slowHandler = createPopupMessageHandler({
+    popups,
+    tabs,
+    downloads,
+    helper,
+    fetchedThumbnails: new Map(),
+    stateFor,
+    startDownload: () => {},
+    retry: () => {},
+    probe: () => {},
+    startHelper: () => {},
+    getTab: () => new Promise((resolve) => { resolveSlowTab = resolve; }),
+    inIncognitoContext: false,
+  });
+  const pendingSub = slowHandler(slowPort, { type: "subscribe", tabId: 5 });
+  popups.delete(slowPort);
+  resolveSlowTab({ id: 5, incognito: false });
+  await pendingSub;
+  assert.equal(popups.has(slowPort), false);
+  assert.deepEqual(slowPortMessages, []);
 });
