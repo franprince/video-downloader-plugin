@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -131,10 +131,8 @@ class HostTest(unittest.TestCase):
                 if not stream.closed:
                     stream.close()
             for fd in raw_fds:
-                try:
+                with suppress(OSError):
                     os.close(fd)
-                except OSError:
-                    pass
 
     def test_hello(self):
         r = self.reply(self.converse([{"id": 1, "type": "hello"}]), 1)

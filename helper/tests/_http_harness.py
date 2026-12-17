@@ -206,10 +206,8 @@ def start_stalled_tcp_server(
                             return
                         continue
                 if partial_response is not None:
-                    try:
+                    with contextlib.suppress(OSError):
                         conn.sendall(partial_response)
-                    except OSError:
-                        pass
                 accepted.set()
                 release.wait(timeout=stall_timeout)
 

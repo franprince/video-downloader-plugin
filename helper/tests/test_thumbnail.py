@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import http.server
 import os
 import pathlib
@@ -390,10 +391,8 @@ class FetchThumbnailTest(unittest.TestCase):
             self.assertEqual(server.accepted_connections, 1)
 
             # 2. Close the server-side socket while idle; liveness check discards it and opens a fresh one.
-            try:
+            with contextlib.suppress(OSError):
                 server.sockets[0].shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
             server.sockets[0].close()
 
             self.assertEqual(
