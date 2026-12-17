@@ -145,10 +145,18 @@ export function handleRevealRequest({ helper, downloads, popups, port, msg, warn
   });
 }
 
-export function handleCancelRequest({ downloads, helper, popups, port, msg, warn = console.warn }) {
-  downloads.markCancelling(msg.downloadId);
-  return helper.request("cancel", { downloadId: msg.downloadId }).catch((e) => {
-    downloads.revertCancelling(msg.downloadId);
+export function handleCancelRequest({ downloadController, downloads, helper, popups, port, msg, warn = console.warn }) {
+  let request;
+  if (downloadController) {
+    request = downloadController.cancel(msg.downloadId);
+  } else {
+    if (!downloads.markCancelling(msg.downloadId)) return Promise.resolve();
+    request = helper.request("cancel", { downloadId: msg.downloadId }).catch((e) => {
+      downloads.revertCancelling(msg.downloadId);
+      throw e;
+    });
+  }
+  return request.catch((e) => {
     const message = e?.message || "Could not cancel download";
     warn("cancel failed:", message);
     postToPopup(popups, port, { type: "cancel_error", downloadId: msg.downloadId, message });
@@ -231,6 +239,7 @@ export function createPopupMessageHandler({
   popups,
   tabs,
   downloads,
+  downloadController,
   helper,
   fetchedThumbnails,
   stateFor,
@@ -259,14 +268,27 @@ export function createPopupMessageHandler({
       case "download": {
         const valid = await validateTabId(msg.tabId, { getTab, inIncognitoContext });
         if (!valid) return;
-        startDownload(msg.tabId, msg.key, msg.height);
+        // A dropped request (already downloading, no longer probed) still gets a state reply, so the
+        // popup's double-click guard is released.
+        if (downloadController) {
+          const download = await downloadController.startDownload(msg.tabId, msg.key, msg.height);
+          if (!download && popups.has(port)) postToPopup(popups, port, stateFor(popups.get(port)));
+        } else if (startDownload) {
+          startDownload(msg.tabId, msg.key, msg.height);
+        }
         break;
       }
       case "cancel":
-        handleCancelRequest({ downloads, helper, popups, port, msg });
+        handleCancelRequest({ downloadController, downloads, helper, popups, port, msg });
         break;
       case "retry":
-        retry(msg.downloadId);
+        if (downloadController) {
+          if (!downloadController.retry(msg.downloadId) && popups.has(port)) {
+            postToPopup(popups, port, stateFor(popups.get(port)));
+          }
+        } else if (retry) {
+          retry(msg.downloadId);
+        }
         break;
       case "reprobe": {
         const valid = await validateTabId(msg.tabId, { getTab, inIncognitoContext });

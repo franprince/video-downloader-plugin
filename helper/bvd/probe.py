@@ -305,7 +305,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         return {"ok": False, "error": "Probe cancelled", "drm": False, "cancelled": True}
     try:
         req_addrs = validate_public_url(req["url"])
-        headers, referer = validate_headers(req.get("headers"), req.get("referer"))
+        headers, referer = validate_headers(req.get("headers"), req.get("referer"), target_url=req["url"])
     except ValueError as e:
         log.warning("refusing to probe %s: %s", req.get("url"), e)
         return {"ok": False, "error": str(e), "drm": False}
@@ -372,7 +372,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
                     "childUrls": hls_info["childUrls"],
                     "useCookies": use_cookies,
                     "url": req["url"],
-                    "referer": req.get("referer"),
+                    "referer": referer,
                 }
                 return {"ok": True, "info": summary}
             remaining = deadline - time.monotonic()
@@ -396,6 +396,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             )
         used = req
         used_addrs = req_addrs
+        used_referer = referer
         player_url = vimeo_player_url(req["url"]) if info is None else None
         player_addrs = None
         if player_url:
@@ -408,12 +409,16 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             # yt-dlp needs a Vimeo login (or browser impersonation) for vimeo.com pages,
             # but public videos still work through the embed player.
             player_req = {**req, "url": player_url, "referer": req.get("referer") or req["url"]}
+            _, player_referer = validate_headers(
+                player_req.get("headers"), player_req.get("referer"), target_url=player_url,
+            )
+            player_req["referer"] = player_referer
             player_info, _ = _ytdlp_json(
                 build_probe_cmd(player_req, get_cookie_file() if use_cookies else None, ytdlp_cmd),
                 timeout, cancel_event, proxy_url=active_proxy_url,
             )
             if player_info is not None:
-                info, used, used_addrs = player_info, player_req, player_addrs
+                info, used, used_addrs, used_referer = player_info, player_req, player_addrs, player_referer
         if info is None:
             safe_error = short_error(redact_proxy_credentials(output, active_proxy_url))
             return {"ok": False, "error": safe_error, "drm": is_drm_error(output)}
@@ -421,7 +426,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         summary = parse_probe(info, req.get("kind", "site"), req.get("title"))
         summary["useCookies"] = use_cookies
         summary["url"] = used["url"]  # downloads must use the URL and Referer that worked
-        summary["referer"] = used.get("referer")
+        summary["referer"] = used_referer
         if cancel_event and cancel_event.is_set():
             raise _Cancelled
         if summary["childUrls"] or req.get("streamKind") == "hls":
@@ -467,7 +472,7 @@ def _add_hls_details(
     url = max(hls_video, key=lambda f: f["height"])["url"] if hls_video else (summary["childUrls"] or [req["url"]])[0]
     hls_cookies = cookie_jar if is_same_site(req["url"], url) else None
     try:
-        headers, referer = validate_headers(req.get("headers"), req.get("referer"))
+        headers, referer = validate_headers(req.get("headers"), req.get("referer"), target_url=url)
         if referer:
             headers["Referer"] = referer
         addrs = validated_addrs if (validated_addrs and url == req["url"]) else validate_public_url(url)

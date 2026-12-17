@@ -551,3 +551,327 @@ test("canAddStream checks unknown tabs, duplicate keys, site collisions, cap wit
   assert.equal(store.canAddStream(2, MASTER), true);
 });
 
+test("stream cap evicts oldest hidden child streams before failed streams and stops when only active streams remain", () => {
+  const store = new TabStore({ maxStreams: 4 });
+  const failed1 = "https://cdn/failed-1.m3u8";
+  const child1 = "https://cdn/child-1.m3u8";
+  const master = "https://cdn/master.m3u8";
+  const child2 = "https://cdn/child-2.m3u8";
+
+  assert.ok(stream(store, failed1, 1));
+  assert.ok(stream(store, child1, 1));
+  assert.ok(stream(store, master, 1));
+  assert.ok(stream(store, child2, 1));
+
+  store.setProbe(1, failed1, { ok: false, error: "403", drm: false });
+  store.setProbe(1, master, { ok: true, info: info({ childUrls: [child1, child2] }) });
+  store.setProbe(1, child1, { ok: true, info: info() });
+  store.setProbe(1, child2, { ok: true, info: info() });
+
+  // Duplicates are still rejected without evicting anything.
+  assert.equal(store.canAddStream(1, failed1, "hls"), false);
+  assert.equal(stream(store, failed1, 1), null);
+  assert.ok(store.get(1, child1));
+
+  // First new stream evicts the oldest hidden child (child1), not the older failed stream (failed1).
+  const next1 = "https://cdn/new-1.m3u8";
+  assert.equal(store.canAddStream(1, next1, "hls"), true);
+  assert.ok(stream(store, next1, 1));
+  assert.equal(store.get(1, child1), undefined);
+  assert.ok(store.get(1, failed1));
+  assert.ok(store.get(1, child2));
+
+  // Second new stream evicts the remaining hidden child (child2).
+  const next2 = "https://cdn/new-2.m3u8";
+  assert.equal(store.canAddStream(1, next2, "hls"), true);
+  assert.ok(stream(store, next2, 1));
+  assert.equal(store.get(1, child2), undefined);
+  assert.ok(store.get(1, failed1));
+
+  // Third new stream evicts the oldest failed stream (failed1).
+  const next3 = "https://cdn/new-3.m3u8";
+  assert.equal(store.canAddStream(1, next3, "hls"), true);
+  assert.ok(stream(store, next3, 1));
+  assert.equal(store.get(1, failed1), undefined);
+
+  // All 4 slots are now active (ready master + 3 probing streams): cap blocks further additions.
+  const overflow = "https://cdn/overflow.m3u8";
+  assert.equal(store.canAddStream(1, overflow, "hls"), false);
+  assert.equal(stream(store, overflow, 1), null);
+  assert.deepEqual(
+    store.items(1).map((i) => i.url),
+    [master, next1, next2, next3],
+  );
+});
+
+test("stream cap evicts oldest failed stream at default MAX_STREAMS_PER_TAB and never evicts self-referencing streams or failed sites", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  store.setProbe(1, siteUrl, { ok: false, error: "unavailable", drm: false });
+
+  for (let i = 0; i < MAX_STREAMS_PER_TAB; i++) {
+    const url = `https://cdn/stream-${i}.m3u8`;
+    assert.ok(stream(store, url, 1));
+    // Self-referencing standalone media playlist is not hidden by another master.
+    store.setProbe(1, url, { ok: true, info: info({ childUrls: [url] }) });
+  }
+
+  // No hidden child or failed stream exists (failed site item is never evicted).
+  assert.equal(store.canAddStream(1, "https://cdn/new-a.m3u8", "hls"), false);
+  assert.equal(stream(store, "https://cdn/new-a.m3u8", 1), null);
+  assert.ok(store.get(1, siteUrl));
+
+  // Mark two streams as failed; eviction should remove the older one first.
+  store.setProbe(1, "https://cdn/stream-5.m3u8", { ok: false, error: "404", drm: false });
+  store.setProbe(1, "https://cdn/stream-2.m3u8", { ok: false, error: "404", drm: false });
+
+  assert.equal(store.canAddStream(1, "https://cdn/new-a.m3u8", "hls"), true);
+  assert.ok(stream(store, "https://cdn/new-a.m3u8", 1));
+  assert.equal(store.get(1, "https://cdn/stream-2.m3u8"), undefined);
+  assert.ok(store.get(1, "https://cdn/stream-5.m3u8"));
+
+  assert.equal(store.canAddStream(1, "https://cdn/new-b.m3u8", "hls"), true);
+  assert.ok(stream(store, "https://cdn/new-b.m3u8", 1));
+  assert.equal(store.get(1, "https://cdn/stream-5.m3u8"), undefined);
+
+  // Now all MAX_STREAMS_PER_TAB streams are active again.
+  assert.equal(store.canAddStream(1, "https://cdn/new-c.m3u8", "hls"), false);
+  assert.equal(stream(store, "https://cdn/new-c.m3u8", 1), null);
+  assert.ok(store.get(1, siteUrl));
+});
+
+test("non-DRM failed site falls back to deduplicated streams while preserving master-playlist hiding", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  stream(store, MEDIA, 1);
+  store.setProbe(1, MASTER, { ok: true, info: info({ childUrls: [MEDIA] }) });
+
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => i.url), [siteUrl]);
+
+  store.setProbe(1, siteUrl, { ok: false, error: "Extractor failed", drm: false });
+  assert.equal(store.hasSite(1), false);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+});
+
+test("non-DRM failed site stays visible when zero streams exist and switches when a stream arrives", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  store.setProbe(1, siteUrl, { ok: false, error: "Unsupported", drm: false });
+  assert.equal(store.hasSite(1), false);
+  assert.deepEqual(store.items(1).map((i) => [i.url, i.status, i.error, i.drm]), [
+    [siteUrl, "failed", "Unsupported", false],
+  ]);
+
+  changed.length = 0;
+  stream(store, MASTER, 1);
+  assert.deepEqual(changed, [1]);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+
+  // Subsequent stream updates continue emitting onChange once site has failed non-DRM.
+  changed.length = 0;
+  store.setItemMeta(1, MASTER, { thumbnail: "https://cdn/thumb.jpg" });
+  store.setProbe(1, MASTER, { ok: false, error: "timeout", drm: false });
+  store.setProbing(1, MASTER);
+  store.setProbe(1, MASTER, { ok: true, info: info() });
+  assert.deepEqual(changed, [1, 1, 1, 1]);
+});
+
+test("DRM site failure keeps site visible, suppresses streams, and skips stream onChange", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/drm";
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  store.setDeferred(1, MASTER, true);
+  store.setProbe(1, siteUrl, { ok: false, error: "DRM protected", drm: true });
+
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => [i.url, i.drm]), [[siteUrl, true]]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+
+  changed.length = 0;
+  stream(store, MEDIA, 1);
+  store.setItemMeta(1, MEDIA, { thumbnail: "https://cdn/thumb.jpg" });
+  assert.deepEqual(changed, []);
+
+  // Ready site with info.drm: true also suppresses streams.
+  const readyDrmUrl = "https://vimeo.com/ready-drm";
+  store.addSite(2, { url: readyDrmUrl, pageUrl: readyDrmUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 2);
+  store.setProbe(2, readyDrmUrl, { ok: true, info: info({ drm: true }) });
+  assert.equal(store.hasSite(2), true);
+  assert.deepEqual(store.items(2).map((i) => i.url), [readyDrmUrl]);
+
+  // Direct visibleItems check for info.drm: true even on a failed site item.
+  const failedWithInfoDrm = { source: "site", url: siteUrl, status: "failed", drm: false, info: { drm: true } };
+  const s = { source: "stream", url: MASTER, info: null };
+  assert.deepEqual(visibleItems([failedWithInfoDrm, s]).map((i) => i.url), [siteUrl]);
+});
+
+test("multi-site tab falls back to streams only after every site item fails non-DRM", () => {
+  const store = new TabStore();
+  const siteA = "https://vimeo.com/a";
+  const siteB = "https://vimeo.com/b";
+
+  // Tab 1: one non-DRM failed site + one probing/ready site -> stays on sites.
+  store.addSite(1, { url: siteA, pageUrl: siteA, referer: null, extractor: "Vimeo" });
+  store.addSite(1, { url: siteB, pageUrl: siteB, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  store.setDeferred(1, MASTER, true);
+
+  store.setProbe(1, siteA, { ok: false, error: "failed", drm: false });
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => i.url), [siteA, siteB]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+
+  store.setProbe(1, siteB, { ok: true, info: info() });
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => i.url), [siteA, siteB]);
+
+  // Tab 2: both sites fail non-DRM -> falls back to streams and claims deferred stream once.
+  store.addSite(2, { url: siteA, pageUrl: siteA, referer: null, extractor: "Vimeo" });
+  store.addSite(2, { url: siteB, pageUrl: siteB, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 2);
+  store.setDeferred(2, MASTER, true);
+  store.setProbe(2, siteA, { ok: false, error: "failed", drm: false });
+  store.setProbe(2, siteB, { ok: false, error: "failed", drm: false });
+  assert.equal(store.hasSite(2), false);
+  assert.deepEqual(store.items(2).map((i) => i.url), [MASTER]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(2).map((i) => i.url), [MASTER]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(2), []);
+
+  // Tab 3: one non-DRM failure + one DRM failure -> stays on sites.
+  store.addSite(3, { url: siteA, pageUrl: siteA, referer: null, extractor: "Vimeo" });
+  store.addSite(3, { url: siteB, pageUrl: siteB, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 3);
+  store.setProbe(3, siteA, { ok: false, error: "failed", drm: false });
+  store.setProbe(3, siteB, { ok: false, error: "DRM protected", drm: true });
+  assert.equal(store.hasSite(3), true);
+  assert.deepEqual(store.items(3).map((i) => i.url), [siteA, siteB]);
+});
+
+function fileStream(store, url, tabId = 1) {
+  return store.addStream(tabId, { kind: "file", url, size: 2_000_000, headers: {}, pageUrl: PAGE });
+}
+
+test("at the cap, only an HLS/DASH manifest makes room, a few times per tab at most", () => {
+  const names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"];
+  const store = new TabStore({ maxStreams: names.length });
+  for (const name of names) assert.ok(fileStream(store, `https://cdn/${name}.mp4`));
+  // More progressive files don't push anything out (no re-probe storm from junk).
+  assert.equal(store.canAddStream(1, "https://cdn/other.mp4", "file"), false);
+  assert.equal(fileStream(store, "https://cdn/other.mp4"), null);
+  // The real playlist does.
+  assert.equal(store.canAddStream(1, "https://cdn/master.m3u8", "hls"), true);
+  assert.ok(stream(store, "https://cdn/master.m3u8"));
+  assert.equal(store.items(1).length, names.length);
+
+  // A live stream whose playlist URL changes on every reload stops evicting after 5 times.
+  let admitted = 1;
+  for (let i = 0; i < 20; i++) if (stream(store, `https://cdn/live.m3u8?token=${i}`)) admitted++;
+  assert.equal(admitted, 5);
+});
+
+test("numbered chunks of one rendition are recognised as a series and removed", () => {
+  const store = new TabStore();
+  const changes = [];
+  store.onChange((tabId) => changes.push(tabId));
+  assert.ok(fileStream(store, "https://cdn/v/720p/12.m4v?sig=a"));
+  assert.ok(fileStream(store, "https://cdn/v/720p/13.m4v?sig=b"));
+  // The third member confirms the series: it isn't added and the first two go away.
+  assert.equal(fileStream(store, "https://cdn/v/720p/14.m4v?sig=c"), null);
+  assert.deepEqual(store.items(1), []);
+  assert.equal(store.canAddStream(1, "https://cdn/v/720p/15.m4v", "file"), false);
+  assert.equal(fileStream(store, "https://cdn/v/720p/15.m4v"), null);
+
+  // Another rendition or a differently named file is unaffected; so are playlists.
+  assert.ok(fileStream(store, "https://cdn/v/1080p/12.m4v"));
+  assert.ok(fileStream(store, "https://cdn/v/720p/intro.mp4"));
+  assert.ok(stream(store, "https://cdn/v/720p/16.m3u8"));
+  assert.ok(stream(store, "https://cdn/v/720p/17.m3u8"));
+  assert.ok(stream(store, "https://cdn/v/720p/18.m3u8"));
+  assert.equal(store.items(1).length, 5);
+  assert.ok(changes.length > 0);
+});
+
+test("addSite records frameId and resetFrame clears only matching subframe site items", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const mainUrl = "https://blog.example.com/post";
+  const embedA = "https://player.vimeo.com/video/1";
+  const embedB = "https://player.vimeo.com/video/2";
+
+  const mainItem = store.addSite(1, { url: mainUrl, pageUrl: mainUrl, referer: null, extractor: "Generic" });
+  const subA = store.addSite(1, { url: embedA, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 5 });
+  const subB = store.addSite(1, { url: embedB, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 9 });
+  stream(store, MASTER, 1);
+
+  assert.equal(mainItem.frameId, 0);
+  assert.equal(subA.frameId, 5);
+  assert.equal(subB.frameId, 9);
+  changed.length = 0;
+
+  // Clearing frame 5 removes only embedA while keeping mainUrl, embedB, and streams.
+  store.resetFrame(1, 5);
+  assert.deepEqual(changed, [1]);
+  assert.equal(store.get(1, embedA), undefined);
+  assert.ok(store.get(1, mainUrl));
+  assert.ok(store.get(1, embedB));
+  assert.ok(store.get(1, MASTER));
+
+  // Clearing a frame with no items is a no-op.
+  store.resetFrame(1, 5);
+  store.resetFrame(99, 5);
+  assert.deepEqual(changed, [1]);
+
+  // Clearing the last item deletes the empty tab entry.
+  store.addSite(2, { url: embedA, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 3 });
+  store.resetFrame(2, 3);
+  assert.equal(store._tabs.has(2), false);
+});
+
+test("resetRoute clears the site items but keeps streams, while updatePageUrl and getFrameUrl track page metadata", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const mainUrl = "https://blog.example.com/post";
+  const cosmeticUrl = "https://blog.example.com/post?utm_source=share#comments";
+  const embedUrl = "https://player.vimeo.com/video/1";
+
+  store.addSite(1, { url: mainUrl, pageUrl: mainUrl, referer: null, extractor: "Generic", frameId: 0 });
+  store.addSite(1, { url: embedUrl, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 4 });
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  assert.equal(store.getFrameUrl(1, 0), mainUrl);
+  assert.equal(store.getFrameUrl(1, 4), embedUrl);
+  assert.equal(store.getFrameUrl(1, 99), null);
+  assert.equal(store.getFrameUrl(99, 0), null);
+
+  // updatePageUrl updates stored pageUrl metadata without emitting onChange.
+  store.updatePageUrl(1, cosmeticUrl);
+  assert.deepEqual(changed, []);
+  assert.equal(store.get(1, mainUrl).pageUrl, cosmeticUrl);
+  assert.equal(store.get(1, embedUrl).pageUrl, cosmeticUrl);
+  assert.equal(store.get(1, MASTER).pageUrl, cosmeticUrl);
+
+  // resetRoute clears the site items (main frame and iframes, as develop did) and emits onChange
+  // once; the stream stays.
+  store.resetRoute(1);
+  assert.deepEqual(changed, [1]);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+  assert.equal(store.canAddStream(1, MASTER), false);
+});
