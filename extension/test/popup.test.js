@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { PORT_DISCONNECTED_MESSAGE, PORT_RECONNECTED_MESSAGE } from "../lib/announcements.js";
 import { mountPopup } from "./helpers/popup-dom.js";
 
 function makeDownload(id, extra = {}) {
@@ -3082,9 +3083,9 @@ test("pending port reconnect timer is cleared on pagehide and unload", async (t)
     assert.equal(ports.length, 1, `should not reconnect after ${eventType}`);
   }
 });
-test("a click while the port is down reconnects and sends the click on the new port", async (t) => {
+test("a click while the port is down reconnects during backoff, and after exhaustion disables stale controls until #reconnect", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { list, ports, emitState, disconnectPort, setConnectBehavior, window: win } = await mountPopup();
+  const { list, banner, reconnect, ports, emitState, disconnectPort, setConnectBehavior, window: win } = await mountPopup();
   try {
     emitState({ items: [makeItem("v1")] });
 
@@ -3099,7 +3100,7 @@ test("a click while the port is down reconnects and sends the click on the new p
     t.mock.timers.tick(5000);
     assert.equal(ports.length, 2); // the pending timer was cancelled, no extra port
 
-    // 2. Clicked after every automatic retry has failed (the background answered the first click).
+    // 2. After every automatic retry fails, stale controls are disabled and #banner offers #reconnect.
     emitState({ items: [makeItem("v1")] });
     setConnectBehavior(() => {
       throw new Error("Service worker unavailable");
@@ -3107,11 +3108,18 @@ test("a click while the port is down reconnects and sends the click on the new p
     disconnectPort(ports[1]);
     for (let i = 0; i < 15; i++) t.mock.timers.tick(2000);
     setConnectBehavior(null);
-    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(banner.hidden, false);
+    const staleBtn = getCards(list)[0].querySelector("button.primary");
+    assert.equal(staleBtn.getAttribute("disabled"), "");
+    staleBtn.click();
+    assert.equal(ports.length, 2);
+
+    // Clicking #reconnect establishes a fresh port and re-subscribes.
+    reconnect.click();
     assert.equal(ports.length, 3);
     assert.deepEqual(ports[2].sent, [
       { type: "subscribe", tabId: 7 },
-      { type: "download", tabId: 7, key: "v1", height: null },
+      { type: "reconnect" },
     ]);
   } finally {
     win.dispatch("pagehide");
@@ -3211,4 +3219,211 @@ test("stopped banner renders crash message without install copy, hides copy-comm
   assert.equal(banner.hidden, true);
   assert.equal(empty.hidden, false);
   assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+});
+
+test("initial disconnect exhaustion shows disconnect banner, announces assertively, and recovers via #reconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const {
+    banner,
+    bannerFix,
+    bannerActions,
+    copyCommand,
+    reconnect,
+    empty,
+    list,
+    livePolite,
+    liveAssertive,
+    ports,
+    connectAttempts,
+    disconnectPort,
+    setConnectBehavior,
+    emitState,
+    window: win,
+  } = await mountPopup();
+  try {
+    // Realistic initial DOM visibility matches popup.html.
+    assert.equal(banner.hidden, true);
+    assert.equal(empty.hidden, true);
+    assert.equal(connectAttempts.length, 1);
+
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[0]);
+
+    // Exhaust all 10 retries (100+200+400+800+1600+2000*5 = 13,100 ms).
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(2000);
+    }
+    assert.equal(connectAttempts.length, 11);
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.className, "banner");
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(bannerFix.hidden, true);
+    assert.equal(copyCommand.hidden, true);
+    assert.equal(bannerActions.hidden, false);
+    assert.equal(reconnect.hidden, false);
+    assert.equal(empty.hidden, true);
+    assert.equal(list.hidden, true);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Clicking #reconnect while still unavailable re-announces assertively.
+    liveAssertive.textContent = "";
+    reconnect.click();
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Once the service worker recovers, #reconnect opens a new port and fresh state restores UI.
+    setConnectBehavior(null);
+    reconnect.click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "reconnect" },
+    ]);
+
+    emitState({ helper: { status: "ok", message: null, fix: null }, items: [], downloads: [] });
+    assert.equal(banner.hidden, true);
+    assert.equal(empty.hidden, false);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("post-render disconnect exhaustion closes quality menu, disables all stale controls, restores focus to #reconnect, and recovers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const {
+    doc,
+    list,
+    banner,
+    bannerFix,
+    copyCommand,
+    reconnect,
+    livePolite,
+    liveAssertive,
+    ports,
+    sent,
+    emitState,
+    disconnectPort,
+    setConnectBehavior,
+    window: win,
+  } = await mountPopup();
+  try {
+    const state = {
+      helper: { status: "ok", message: null, fix: null },
+      items: [makeItem("v1", { info: { duration: 120, live: false, drm: false, heights: [1080, 720] } })],
+      downloads: [
+        makeDownload("dl-active", { state: "downloading", percent: 45 }),
+        makeDownload("dl-done", { state: "done", percent: 100, path: "/tmp/video.mp4" }),
+        makeDownload("dl-err", { state: "error", error: "Network failed" }),
+      ],
+    };
+    emitState(state);
+    sent.length = 0;
+
+    // Open quality menu and focus Download button before disconnect.
+    const itemCard = getCards(list).find((c) => c.querySelector("button.caret"));
+    const caretBtn = itemCard.querySelector("button.caret");
+    const menuEl = itemCard.querySelector(".menu");
+    caretBtn.click();
+    assert.equal(menuEl.hidden, false);
+    const downloadBtn = itemCard.querySelector("button.primary");
+    downloadBtn.focus();
+    assert.equal(doc.activeElement, downloadBtn);
+
+    // Exhaust all 10 reconnect attempts.
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[0]);
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(2000);
+    }
+
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(bannerFix.hidden, true);
+    assert.equal(copyCommand.hidden, true);
+    assert.equal(reconnect.hidden, false);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+
+    // Quality menu is closed and focus moved cleanly to #reconnect.
+    const staleItemCard = getCards(list).find((c) => c.querySelector("button.caret"));
+    assert.equal(staleItemCard.querySelector(".menu").hidden, true);
+    assert.equal(doc.activeElement, reconnect);
+
+    // Every action button (Download, caret, menu items, Cancel, Show in folder, Retry, Dismiss, Clear finished) is disabled with tooltip.
+    const allButtons = Array.from(list.querySelectorAll("button")).filter((b) => !b.hasClass("error-toggle"));
+    assert.ok(allButtons.length >= 8);
+    for (const btn of allButtons) {
+      assert.equal(btn.getAttribute("disabled"), "", `expected ${btn.textContent || btn.className} to be disabled`);
+      if (btn.getAttribute("role") !== "menuitem") {
+        assert.equal(btn.getAttribute("title"), PORT_DISCONNECTED_MESSAGE);
+      }
+      btn.click();
+    }
+    assert.equal(sent.length, 0);
+
+    // Recover via #reconnect and verify controls re-enable and polite announcement fires.
+    setConnectBehavior(null);
+    reconnect.click();
+    emitState(state);
+
+    assert.equal(banner.hidden, true);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+    const restoredButtons = Array.from(list.querySelectorAll("button")).filter((b) => !b.hasClass("error-toggle"));
+    for (const btn of restoredButtons) {
+      assert.equal(btn.getAttribute("disabled"), null, `expected ${btn.textContent || btn.className} to be re-enabled`);
+    }
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
+test("failed send on user action immediately shows disconnect state and automatic reconnect restores controls", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const {
+    list,
+    banner,
+    livePolite,
+    liveAssertive,
+    ports,
+    emitState,
+    setConnectBehavior,
+    window: win,
+  } = await mountPopup();
+  try {
+    const state = {
+      helper: { status: "ok", message: null, fix: null },
+      items: [makeItem("v1")],
+      downloads: [makeDownload("dl-done", { state: "done", percent: 100, path: "/tmp/video.mp4" })],
+    };
+    emitState(state);
+
+    ports[0].throwOnPostMessage = true;
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+
+    // Clicking Download while port is dead and reconnect fails enters disconnected state immediately.
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(liveAssertive.textContent, PORT_DISCONNECTED_MESSAGE);
+    assert.equal(getCards(list)[0].querySelector("button.primary").getAttribute("disabled"), "");
+    assert.equal(list.querySelector("button.section-action").getAttribute("disabled"), "");
+
+    // Service worker recovers and automatic reconnect timer fires -> fresh state restores controls.
+    setConnectBehavior(null);
+    t.mock.timers.tick(100);
+    assert.equal(ports.length, 2);
+    emitState(state);
+
+    assert.equal(banner.hidden, true);
+    assert.equal(getCards(list)[0].querySelector("button.primary").getAttribute("disabled"), null);
+    assert.equal(list.querySelector("button.section-action").getAttribute("disabled"), null);
+    assert.equal(livePolite.textContent, PORT_RECONNECTED_MESSAGE);
+  } finally {
+    win.dispatch("pagehide");
+  }
 });

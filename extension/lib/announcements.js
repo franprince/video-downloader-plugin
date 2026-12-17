@@ -8,6 +8,8 @@ export const LIVE_MESSAGE = "Live now — download once the archive is up";
 export const EMPTY_MESSAGE = "Waiting for media…";
 export const CONNECTING_MESSAGE = "Connecting to helper…";
 export const HELPER_CONNECTED_MESSAGE = "Helper connected.";
+export const PORT_DISCONNECTED_MESSAGE = "Lost connection to the extension background.";
+export const PORT_RECONNECTED_MESSAGE = "Reconnected to the extension background.";
 
 const HELPER_ERROR_STATUSES = new Set(["missing", "deps", "stopped"]);
 

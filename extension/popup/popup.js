@@ -4,6 +4,8 @@ import {
   CONNECTING_MESSAGE,
   DRM_MESSAGE,
   LIVE_MESSAGE,
+  PORT_DISCONNECTED_MESSAGE,
+  PORT_RECONNECTED_MESSAGE,
   createLiveAnnouncer,
   diffAnnouncements,
   formatBannerMessage,
@@ -33,6 +35,7 @@ const PORT_RECONNECT_MAX_MS = 2000;
 const PORT_RECONNECT_MAX_ATTEMPTS = 10;
 
 let port = null;
+let portStatus = "reconnecting"; // "connected" | "reconnecting" | "disconnected"
 let tabId;
 let portReconnectTimer = null;
 let portReconnectAttempts = 0;
@@ -80,10 +83,38 @@ function disconnectCurrentPort() {
   }
 }
 
+function enterPortDisconnected({ announceIfAlreadyDisconnected = false } = {}) {
+  const wasDisconnected = portStatus === "disconnected";
+  portStatus = "disconnected";
+  if (wasDisconnected) {
+    if (announceIfAlreadyDisconnected) {
+      liveAnnouncer.announce([{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }]);
+    }
+    return;
+  }
+  const disconnectAnnouncement = [{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }];
+  if (prevState) {
+    render(prevState, { extraAnnouncements: disconnectAnnouncement });
+    return;
+  }
+  const focusCtx = captureFocusContext();
+  menuController.close();
+  pendingThumbnails.clear();
+  clearThumbnailObservations();
+  renderBanner(null);
+  list.hidden = true;
+  empty.hidden = true;
+  restoreFocusAfterRender(focusCtx, []);
+  liveAnnouncer.announce(disconnectAnnouncement);
+}
+
 function schedulePortReconnect() {
   if (popupClosing || tabId === undefined) return;
   if (portReconnectTimer !== null) return;
-  if (portReconnectAttempts >= PORT_RECONNECT_MAX_ATTEMPTS) return;
+  if (portReconnectAttempts >= PORT_RECONNECT_MAX_ATTEMPTS) {
+    enterPortDisconnected();
+    return;
+  }
   const delay = Math.min(PORT_RECONNECT_BASE_MS * (2 ** portReconnectAttempts), PORT_RECONNECT_MAX_MS);
   portReconnectAttempts += 1;
   portReconnectTimer = setTimeout(() => {
@@ -103,7 +134,7 @@ function postToCurrentPort(msg) {
   }
 }
 
-function send(msg) {
+function send(msg, { userAction = true } = {}) {
   if (postToCurrentPort(msg)) return true;
   // The port is gone (service worker restarted). A click gets a fresh reconnect budget, and the
   // message goes out on the new port right after its subscribe, instead of being dropped.
@@ -113,6 +144,9 @@ function send(msg) {
   if (port) {
     disconnectCurrentPort();
     schedulePortReconnect();
+  }
+  if (userAction) {
+    enterPortDisconnected({ announceIfAlreadyDisconnected: true });
   }
   return false;
 }
@@ -181,7 +215,7 @@ function requestThumbnail(safeThumb, helperReady) {
   if (cached) return cached;
   if (!pendingThumbnails.has(safeThumb) && port) {
     // Mark it pending only once sent: a reconnect inside send() clears the pending set.
-    if (send({ type: "fetch_thumbnail", url: safeThumb })) pendingThumbnails.add(safeThumb);
+    if (send({ type: "fetch_thumbnail", url: safeThumb }, { userAction: false })) pendingThumbnails.add(safeThumb);
   }
   return null;
 }
@@ -276,7 +310,20 @@ function handleThumbnailResponse({ url, dataUrl }) {
   }
 }
 
-function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag = null, live, title, actions, onDismiss }) {
+function card({
+  titleId,
+  dismissId = null,
+  thumbnail,
+  duration,
+  tag,
+  qualityTag = null,
+  live,
+  title,
+  actions,
+  onDismiss,
+  dismissDisabled = false,
+  dismissDisabledTitle = null,
+}) {
   const safeThumb = safeThumbnailUrl(thumbnail);
   const dismissLabel = title ? `Dismiss ${title}` : "Dismiss";
   const thumbBox = el("div", { className: "thumb" },
@@ -291,7 +338,14 @@ function card({ titleId, dismissId = null, thumbnail, duration, tag, qualityTag 
         el("span", { id: titleId }, title)),
       duration ? el("span", { className: "duration" }, formatDuration(duration)) : null,
       el("div", { className: "actions" }, actions)),
-    onDismiss ? button("×", "dismiss", onDismiss, { id: dismissId, title: "Dismiss", "aria-label": dismissLabel }) : null);
+    onDismiss
+      ? button("×", "dismiss", dismissDisabled ? null : onDismiss, {
+          id: dismissId,
+          title: dismissDisabled ? dismissDisabledTitle : "Dismiss",
+          "aria-label": dismissLabel,
+          disabled: dismissDisabled,
+        })
+      : null);
   return { element, thumbBox, thumbUrl: safeThumb };
 }
 
@@ -681,7 +735,7 @@ function sameSnapshotValue(a, b) {
   return true;
 }
 
-function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle) {
+function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle, portReady, portDisabledTitle) {
   return {
     kind: "download",
     state: d.state,
@@ -696,6 +750,8 @@ function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabl
     cancelError,
     helperReady,
     helperDisabledTitle,
+    portReady,
+    portDisabledTitle,
   };
 }
 
@@ -742,7 +798,7 @@ function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   };
 }
 
-function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
+function rowView(row, { helperReady = true, helperDisabledTitle = null, portReady = true, portDisabledTitle = null } = {}) {
   if (row.rowKind === "download") {
     const d = row.download;
     const key = `download:${d.downloadId}`;
@@ -751,7 +807,7 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
     if (d.state !== "error") expandedErrors.delete(key);
     const revealError = revealErrors.get(d.downloadId) || null;
     const cancelError = cancelErrors.get(d.downloadId) || null;
-    const snapshot = snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle);
+    const snapshot = snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle, portReady, portDisabledTitle);
     return {
       key,
       itemKey: d.itemKey ?? null,
@@ -771,6 +827,8 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
             qualityTag: qualityLabel(d.height),
             title,
             onDismiss: finished ? () => send({ type: "dismiss", downloadId: d.downloadId }) : null,
+            dismissDisabled: !portReady,
+            dismissDisabledTitle: portDisabledTitle,
           },
           extra: {
             lastPercent: d.state === "downloading" ? clampPercent(d.percent) : undefined,
@@ -811,23 +869,35 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
   };
 }
 
-function sectionView(section) {
+function sectionView(section, { portReady = true, portDisabledTitle = null } = {}) {
   const titleId = `section-${section.id}-title`;
+  const snapshot = {
+    kind: "section",
+    id: section.id,
+    title: section.title,
+    portReady: section.id === "recent" ? portReady : true,
+    portDisabledTitle: section.id === "recent" ? portDisabledTitle : null,
+  };
   return {
     id: section.id,
-    matches: (snapshot) => snapshot?.kind === "section" && snapshot.id === section.id && snapshot.title === section.title,
+    matches: (prev) => sameSnapshotValue(prev, snapshot),
     build: () => {
       const header = el("div", { className: "section-header" },
         el("h2", { id: titleId, className: "section-title" }, section.title),
         section.id === "recent"
-          ? button("Clear finished", "section-action", () => send({ type: "clearFinished" }))
+          ? button(
+              "Clear finished",
+              "section-action",
+              portReady ? () => send({ type: "clearFinished" }) : null,
+              portReady ? {} : { disabled: true, title: portDisabledTitle },
+            )
           : null);
       const cardList = el("ul", { className: "card-list", role: "list" });
       const element = el("section", { className: "card-section", "aria-labelledby": titleId },
         header,
         cardList);
       return {
-        snapshot: { kind: "section", id: section.id, title: section.title },
+        snapshot,
         element,
         refs: { header, cardList },
       };
@@ -1047,13 +1117,26 @@ function selectBannerFixCommand() {
 }
 
 function renderBanner(helper) {
+  const fixEl = banner.querySelector(".banner-fix");
+  const actionsEl = banner.querySelector(".banner-actions");
+  const codeEl = banner.querySelector("code");
+  if (portStatus === "disconnected") {
+    banner.hidden = false;
+    banner.className = "banner";
+    banner.querySelector(".banner-message").textContent = PORT_DISCONNECTED_MESSAGE;
+    if (codeEl) codeEl.textContent = "";
+    if (fixEl) fixEl.hidden = true;
+    if (copyCommandBtn) copyCommandBtn.hidden = true;
+    if (actionsEl) actionsEl.hidden = false;
+    currentFix = "";
+    resetCopyButton();
+    return true;
+  }
   const status = helper?.status;
   const isError = status === "missing" || status === "deps" || status === "stopped";
   const isConnecting = status === "connecting";
   const show = isError || isConnecting;
   banner.hidden = !show;
-  const fixEl = banner.querySelector(".banner-fix");
-  const actionsEl = banner.querySelector(".banner-actions");
   if (!show) {
     banner.className = "banner";
     currentFix = "";
@@ -1066,7 +1149,6 @@ function renderBanner(helper) {
     if (fixEl) fixEl.hidden = true;
     if (copyCommandBtn) copyCommandBtn.hidden = true;
     if (actionsEl) actionsEl.hidden = true;
-    const codeEl = banner.querySelector("code");
     if (codeEl) codeEl.textContent = "";
     currentFix = "";
     resetCopyButton();
@@ -1075,7 +1157,6 @@ function renderBanner(helper) {
   banner.className = "banner";
   banner.querySelector(".banner-message").textContent = formatBannerMessage(helper);
   const nextFix = (helper.fix || "").trim();
-  const codeEl = banner.querySelector("code");
   if (codeEl) codeEl.textContent = nextFix;
   if (fixEl) fixEl.hidden = !nextFix;
   if (copyCommandBtn) copyCommandBtn.hidden = !nextFix;
@@ -1103,14 +1184,17 @@ function placeChildAt(parent, element, index) {
   else parent.append(element);
 }
 
-function render(state) {
+function render(state, { extraAnnouncements = [] } = {}) {
   const focusCtx = captureFocusContext();
   const bannerVisible = renderBanner(state.helper);
-  const helperReady = state.helper?.status === "ok";
+  const portDisconnected = portStatus === "disconnected";
+  const portReady = !portDisconnected;
+  const portDisabledTitle = portDisconnected ? PORT_DISCONNECTED_MESSAGE : null;
+  const helperReady = state.helper?.status === "ok" && portReady;
   currentHelperReady = helperReady;
-  const helperDisabledTitle = helperReady
-    ? null
-    : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable");
+  const helperDisabledTitle = portDisconnected
+    ? PORT_DISCONNECTED_MESSAGE
+    : (helperReady ? null : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable"));
   if (!helperReady) {
     menuController.close();
     pendingThumbnails.clear();
@@ -1118,8 +1202,10 @@ function render(state) {
   }
   const sectionPlans = buildSections(state.items, state.downloads).map((section) => ({
     section,
-    view: sectionView(section),
-    rowViews: section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle })),
+    view: sectionView(section, { portReady, portDisabledTitle }),
+    rowViews: section.rows.map((row) =>
+      rowView(row, { helperReady, helperDisabledTitle, portReady, portDisabledTitle }),
+    ),
   }));
   const allRowViews = sectionPlans.flatMap((plan) => plan.rowViews);
   const keepRows = new Set(allRowViews.map((v) => v.key));
@@ -1177,7 +1263,7 @@ function render(state) {
   empty.hidden = sectionPlans.length > 0 || bannerVisible;
   syncAllErrorOverflows();
   restoreFocusAfterRender(focusCtx, allRowViews);
-  const announcements = diffAnnouncements(prevState, state);
+  const announcements = [...extraAnnouncements, ...diffAnnouncements(prevState, state)];
   prevState = state;
   liveAnnouncer.announce(announcements);
 }
@@ -1241,10 +1327,16 @@ if (copyCommandBtn) {
 
 function handlePortMessage(msg) {
   if (msg.type === "state") {
+    const wasDisconnected = portStatus === "disconnected";
+    portStatus = "connected";
     portReconnectAttempts = 0;
     pendingDownloads.clear();
     pendingRetries.clear();
-    render(msg);
+    render(msg, {
+      extraAnnouncements: wasDisconnected
+        ? [{ politeness: "polite", text: PORT_RECONNECTED_MESSAGE }]
+        : [],
+    });
   } else if (msg.type === "progress") {
     applyProgress(msg);
   } else if (msg.type === "reveal_error") {
@@ -1277,6 +1369,7 @@ function connectPort() {
   currentPort.onDisconnect?.addListener(() => {
     if (currentPort !== port) return;
     port = null;
+    if (portStatus === "connected") portStatus = "reconnecting";
     pendingThumbnails.clear();
     schedulePortReconnect();
   });

@@ -317,3 +317,27 @@ export function createPopupMessageHandler({
     }
   };
 }
+
+export function createPopupPortConnector({
+  popups,
+  handlePopup,
+  ready = Promise.resolve(),
+  onError = (e) => console.error("popup message failed", e),
+}) {
+  const readyBarrier = Promise.resolve(ready).catch(() => {});
+
+  return function onConnect(port) {
+    if (port.name !== "popup") return;
+    popups.set(port, null);
+    let queue = readyBarrier;
+    port.onDisconnect.addListener(() => {
+      popups.delete(port);
+    });
+    port.onMessage.addListener((msg) => {
+      queue = queue.then(() => {
+        if (!popups.has(port)) return;
+        return Promise.resolve(handlePopup(port, msg)).catch(onError);
+      });
+    });
+  };
+}
