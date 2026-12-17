@@ -63,7 +63,7 @@ export class HelperClient {
     return this._open();
   }
 
-  async _open() {
+  async _open({ reconnecting = false } = {}) {
     this._cancelReconnect();
     this._connectedAt = null;
     if (this._port) {
@@ -72,7 +72,9 @@ export class HelperClient {
       this._rejectAll("Helper stopped: reconnecting");
       old.disconnect();
     }
-    this._setStatus({ status: "connecting", message: null, fix: null });
+    if (!reconnecting) {
+      this._setStatus({ status: "connecting", message: null, fix: null });
+    }
     const port = this._connect();
     this._port = port;
     port.onMessage.addListener((msg) => {
@@ -145,19 +147,24 @@ export class HelperClient {
       });
       return;
     }
+    const crashMessage = `The helper stopped unexpectedly (${reason.replace(/\.$/, "")}).`;
     if (this._reconnectAttempt < this._reconnectDelays.length) {
       const delay = this._reconnectDelays[this._reconnectAttempt++];
-      this._setStatus({ status: "connecting", message: null, fix: null });
+      this._setStatus({
+        status: "reconnecting",
+        message: crashMessage,
+        fix: null,
+      });
       this._reconnectTimer = this._setTimeout(() => {
         this._reconnectTimer = null;
-        this._open().catch(() => {});
+        this._open({ reconnecting: true }).catch(() => {});
       }, delay);
       return;
     }
     this._setStatus({
       status: "stopped",
-      message: `The helper stopped unexpectedly (${reason.replace(/\.$/, "")}).`,
-      fix: null,
+      message: crashMessage,
+      fix: "./install.sh",
     });
   }
 

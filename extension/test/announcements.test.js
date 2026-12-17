@@ -199,9 +199,120 @@ test("formatBannerMessage matches missing, stopped, and deps copy", () => {
     "The helper stopped unexpectedly.",
   );
   assert.equal(
+    formatBannerMessage({ status: "reconnecting", message: "The helper stopped unexpectedly (Native host has exited)." }),
+    "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+  );
+  assert.equal(
+    formatBannerMessage({ status: "reconnecting", message: "" }),
+    "The helper stopped unexpectedly. Reconnecting…",
+  );
+  assert.equal(
+    formatBannerMessage({ status: "stopped", message: "The helper stopped unexpectedly (Native host has exited).", fix: "./install.sh" }),
+    "The helper stopped unexpectedly (Native host has exited). To reinstall, run this in the brave-video-downloader folder:",
+  );
+  assert.equal(
     formatBannerMessage({ status: "deps", message: "Missing: ffmpeg" }),
     "Missing: ffmpeg. Install with:",
   );
+});
+
+test("announces helper reconnecting assertively once, suppresses duplicate card crash alerts, and recovers politely", () => {
+  const activeState = makeState({
+    helper: OK_HELPER,
+    items: [makeItem({ key: "v1", title: "Clip One", status: "probing" })],
+    downloads: [makeDownload({ downloadId: "dl-1", title: "Clip Two", state: "downloading", percent: 42 })],
+  });
+  const reconnectingCrash = makeState({
+    helper: {
+      status: "reconnecting",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+    items: [
+      makeItem({
+        key: "v1",
+        title: "Clip One",
+        status: "failed",
+        error: "The helper stopped before this video could be checked.",
+      }),
+    ],
+    downloads: [
+      makeDownload({
+        downloadId: "dl-1",
+        title: "Clip Two",
+        state: "error",
+        error: "The helper stopped, so this download stopped.",
+      }),
+    ],
+  });
+
+  // Combined disconnect snapshot: emits one assertive helper alert, zero polite notices, zero per-card crash alerts.
+  assert.deepEqual(diffAnnouncements(activeState, reconnectingCrash), [
+    {
+      politeness: "assertive",
+      text: "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+    },
+  ]);
+
+  // Sequential broadcasts from background.js (probe fails first, download fails next) still emit one alert total.
+  const probeFailedFirst = makeState({
+    helper: reconnectingCrash.helper,
+    items: reconnectingCrash.items,
+    downloads: activeState.downloads,
+  });
+  assert.deepEqual(diffAnnouncements(activeState, probeFailedFirst), [
+    {
+      politeness: "assertive",
+      text: "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+    },
+  ]);
+  assert.deepEqual(diffAnnouncements(probeFailedFirst, reconnectingCrash), []);
+
+  // Repeated reconnecting render stays silent.
+  assert.deepEqual(diffAnnouncements(reconnectingCrash, reconnectingCrash), []);
+
+  // Manual Try again transitions reconnecting -> connecting politely.
+  const manualConnecting = makeState({
+    helper: { status: "connecting", message: null, fix: null },
+    items: reconnectingCrash.items,
+    downloads: reconnectingCrash.downloads,
+  });
+  assert.deepEqual(diffAnnouncements(reconnectingCrash, manualConnecting), [
+    { politeness: "polite", text: CONNECTING_MESSAGE },
+  ]);
+
+  // Exhausted retries transition reconnecting -> stopped with ./install.sh assertively.
+  const stoppedWithFix = makeState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: "./install.sh",
+    },
+    items: reconnectingCrash.items,
+    downloads: reconnectingCrash.downloads,
+  });
+  assert.deepEqual(diffAnnouncements(reconnectingCrash, stoppedWithFix), [
+    {
+      politeness: "assertive",
+      text: "The helper stopped unexpectedly (Native host has exited). To reinstall, run ./install.sh in the brave-video-downloader folder.",
+    },
+  ]);
+
+  // Recovery from reconnecting -> ok announces Helper connected. politely (and Waiting for media… when empty).
+  const okWithRows = makeState({
+    helper: OK_HELPER,
+    items: reconnectingCrash.items,
+    downloads: reconnectingCrash.downloads,
+  });
+  assert.deepEqual(diffAnnouncements(reconnectingCrash, okWithRows), [
+    { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+  ]);
+  const reconnectingEmpty = makeState({ helper: reconnectingCrash.helper });
+  const okEmpty = makeState({ helper: OK_HELPER });
+  assert.deepEqual(diffAnnouncements(reconnectingEmpty, okEmpty), [
+    { politeness: "polite", text: HELPER_CONNECTED_MESSAGE },
+    { politeness: "polite", text: EMPTY_MESSAGE },
+  ]);
 });
 
 test("announces helper stopped assertively without install copy and recovers politely to ok", () => {

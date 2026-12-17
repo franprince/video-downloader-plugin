@@ -7,9 +7,11 @@ export const DRM_MESSAGE = "DRM-protected — can't be downloaded";
 export const LIVE_MESSAGE = "Live now — download once the archive is up";
 export const EMPTY_MESSAGE = "Waiting for media…";
 export const CONNECTING_MESSAGE = "Connecting to helper…";
+export const RECONNECTING_MESSAGE = "Reconnecting to helper…";
 export const HELPER_CONNECTED_MESSAGE = "Helper connected.";
 
-const HELPER_ERROR_STATUSES = new Set(["missing", "deps", "stopped"]);
+const HELPER_ERROR_STATUSES = new Set(["missing", "deps", "reconnecting", "stopped"]);
+const HELPER_CRASH_STATUSES = new Set(["reconnecting", "stopped", "missing"]);
 
 function isHelperBlocking(helper) {
   return Boolean(helper && (HELPER_ERROR_STATUSES.has(helper.status) || helper.status === "connecting"));
@@ -20,8 +22,14 @@ export function formatBannerMessage(helper) {
   if (helper.status === "missing") {
     return `${helper.message} Run this in the brave-video-downloader folder:`;
   }
+  if (helper.status === "reconnecting") {
+    const base = (helper.message || "").trim() || "The helper stopped unexpectedly.";
+    return `${base} Reconnecting…`;
+  }
   if (helper.status === "stopped") {
-    return helper.message || "The helper stopped unexpectedly.";
+    const base = (helper.message || "").trim() || "The helper stopped unexpectedly.";
+    const fix = (helper.fix || "").trim();
+    return fix ? `${base} To reinstall, run this in the brave-video-downloader folder:` : base;
   }
   return `${helper.message}. Install with:`;
 }
@@ -33,8 +41,13 @@ function formatHelperAnnouncement(helper) {
     if (message && fix) return `${message} Run ${fix} in the brave-video-downloader folder.`;
     return message || "The helper isn't installed or didn't start.";
   }
+  if (helper.status === "reconnecting") {
+    const base = message || "The helper stopped unexpectedly.";
+    return `${base} Reconnecting…`;
+  }
   if (helper.status === "stopped") {
-    return message || "The helper stopped unexpectedly.";
+    const base = message || "The helper stopped unexpectedly.";
+    return fix ? `${base} To reinstall, run ${fix} in the brave-video-downloader folder.` : base;
   }
   if (message && fix) return `${message}. Install with: ${fix}`;
   return message || "Missing required dependencies.";
@@ -121,12 +134,16 @@ export function diffAnnouncements(prevState, nextState) {
 
   const prevItems = new Map((prevState.items || []).map((item) => [item.key, item]));
   const nextItems = nextState.items || [];
+  const suppressCardCrashAlerts = Boolean(nextHelper && HELPER_CRASH_STATUSES.has(nextHelper.status));
 
   // 2. Media probe transitions: probing -> ready / DRM / live / failed.
   for (const item of nextItems) {
     const prevItem = prevItems.get(item.key);
     if (prevItem?.status === "probing" && item.status !== "probing") {
-      events.push(formatProbeTransition(item));
+      const event = formatProbeTransition(item);
+      if (!(suppressCardCrashAlerts && event.politeness === "assertive")) {
+        events.push(event);
+      }
     }
   }
 
@@ -140,7 +157,9 @@ export function diffAnnouncements(prevState, nextState) {
     const errorChanged = download.state === "error" && prevDownload?.error !== download.error;
     if (stateChanged || errorChanged) {
       const event = formatDownloadTransition(download);
-      if (event) events.push(event);
+      if (event && !(suppressCardCrashAlerts && event.politeness === "assertive")) {
+        events.push(event);
+      }
     }
   }
   for (const prevDownload of prevState.downloads || []) {
