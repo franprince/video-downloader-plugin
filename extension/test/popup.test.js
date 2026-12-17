@@ -2778,3 +2778,47 @@ test("completing cancel restores focus to the item row in On this tab instead of
   emitState({ downloads: [betaDl], items: [betaItem] });
   assert.equal(doc.activeElement, getCards(list)[0].querySelector("button.danger"));
 });
+
+test("rapid clicks on Download, quality menu, and Retry are deduplicated until the next state update", async () => {
+  const { list, sent, emitState } = await mountPopup();
+  const itemA = makeItem("dup-a", { title: "Video A" });
+  const itemB = makeItem("dup-b", { title: "Video B" });
+  const failedDl = makeDownload("dl-fail", { itemKey: "failed-item", state: "error", error: "HTTP 500" });
+
+  emitState({ items: [itemA, itemB], downloads: [failedDl] });
+  sent.length = 0;
+
+  const cards = getCards(list);
+  const cardA = cards[0];
+  const cardB = cards[1];
+  const cardFail = cards[2];
+
+  // Double-clicking Download on itemA sends only one download message.
+  const downloadBtnA = cardA.querySelector("button.primary");
+  downloadBtnA.click();
+  downloadBtnA.click();
+  assert.deepEqual(sent, [{ type: "download", tabId: 7, key: "dup-a", height: null }]);
+
+  // Clicking a quality menu item for itemA before state update is also ignored.
+  cardA.querySelector("button.caret").click();
+  cardA.querySelectorAll('[role="menuitem"]')[1].click();
+  assert.equal(sent.length, 1);
+
+  // Clicking Download on a different item (itemB) still works immediately.
+  cardB.querySelector("button.primary").click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "dup-b", height: null });
+  assert.equal(sent.length, 2);
+
+  // Double-clicking Retry on a failed download sends only one retry message.
+  const retryBtn = Array.from(cardFail.querySelectorAll("button")).find((b) => b.textContent === "Retry");
+  retryBtn.click();
+  retryBtn.click();
+  assert.deepEqual(sent.at(-1), { type: "retry", downloadId: "dl-fail" });
+  assert.equal(sent.length, 3);
+
+  // Next state update clears pending click guards so clicking again is allowed.
+  emitState({ items: [itemA, itemB], downloads: [failedDl] });
+  getCards(list)[0].querySelector("button.primary").click();
+  assert.deepEqual(sent.at(-1), { type: "download", tabId: 7, key: "dup-a", height: null });
+  assert.equal(sent.length, 4);
+});

@@ -145,10 +145,18 @@ export function handleRevealRequest({ helper, downloads, popups, port, msg, warn
   });
 }
 
-export function handleCancelRequest({ downloads, helper, popups, port, msg, warn = console.warn }) {
-  downloads.markCancelling(msg.downloadId);
-  return helper.request("cancel", { downloadId: msg.downloadId }).catch((e) => {
-    downloads.revertCancelling(msg.downloadId);
+export function handleCancelRequest({ downloadController, downloads, helper, popups, port, msg, warn = console.warn }) {
+  let request;
+  if (downloadController) {
+    request = downloadController.cancel(msg.downloadId);
+  } else {
+    if (!downloads.markCancelling(msg.downloadId)) return Promise.resolve();
+    request = helper.request("cancel", { downloadId: msg.downloadId }).catch((e) => {
+      downloads.revertCancelling(msg.downloadId);
+      throw e;
+    });
+  }
+  return request.catch((e) => {
     const message = e?.message || "Could not cancel download";
     warn("cancel failed:", message);
     postToPopup(popups, port, { type: "cancel_error", downloadId: msg.downloadId, message });

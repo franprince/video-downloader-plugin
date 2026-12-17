@@ -3,6 +3,7 @@
 
 const STORAGE_KEY = "downloads";
 const KEEP_FINISHED = 20;
+const ACTIVE = new Set(["downloading", "merging", "cancelling"]);
 const FINISHED = new Set(["done", "error"]);
 
 export function resolveDownloadHeight(item, height) {
@@ -69,13 +70,21 @@ export class DownloadStore {
     return this._downloads.get(downloadId);
   }
 
+  hasActiveItem(itemKey) {
+    if (!itemKey) return false;
+    for (const d of this._downloads.values()) {
+      if (d.itemKey === itemKey && ACTIVE.has(d.state)) return true;
+    }
+    return false;
+  }
+
   list() {
     return [...this._downloads.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   apply(event) {
     const d = this._downloads.get(event.downloadId);
-    if (!d) return;
+    if (!d || FINISHED.has(d.state)) return;
     let change;
     switch (event.event) {
       case "progress": {
@@ -150,7 +159,7 @@ export class DownloadStore {
   failActive(message) {
     let changed = false;
     for (const d of this._downloads.values()) {
-      if (d.state === "downloading" || d.state === "merging" || d.state === "cancelling") {
+      if (ACTIVE.has(d.state)) {
         delete d.cancellingFrom;
         Object.assign(d, { state: "error", error: message, finishedAt: this._now() });
         changed = true;

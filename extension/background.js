@@ -3,7 +3,8 @@
 
 import { createActiveTabTracker } from "./lib/active-tabs.js";
 import { createCookieStoreCache } from "./lib/cookie-store.js";
-import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
+import { createDownloadController } from "./lib/download-controller.js";
+import { DownloadStore } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
@@ -17,7 +18,7 @@ import {
   handleFetchThumbnailRequest,
   handleRevealRequest,
 } from "./lib/popup-state.js";
-import { createProbeController, requestFields } from "./lib/probe.js";
+import { createProbeController } from "./lib/probe.js";
 import { cookieUrlsForRequest, isLocalOrPrivateUrl, parseHttpUrl, pickReplayHeaders, wireCookies } from "./lib/request.js";
 import { TabStore } from "./lib/tabs.js";
 
@@ -52,6 +53,7 @@ helper.onStatus((status) => {
   } else {
     siteMatcher.onHelperDisconnected(status.message || HELPER_STOPPED);
     probeController.clear();
+    downloadController.clear();
     downloads.failActive(HELPER_STOPPED);
   }
   broadcast();
@@ -228,46 +230,12 @@ tabs.onChange((tabId) => {
 
 // ---------------------------------------------------------------- downloads
 
-function startDownload(tabId, key, height) {
-  const item = tabs.get(tabId, key);
-  if (!item?.info) return;
-  const request = {
-    downloadId: crypto.randomUUID(),
-    ...requestFields(item),
-    // The probe may have switched URL (e.g. vimeo.com page -> embed player); download what worked.
-    url: item.info.url || item.url,
-    referer: item.info.referer ?? item.referer,
-    title: item.info.title || item.title,
-    height: height ?? null,
-    useCookies: !!item.info.useCookies,
-  };
-  const displayHeight = resolveDownloadHeight(item, height);
-  downloads.create({ item, tabId, height: displayHeight, request });
-  launch(request, tabId);
-}
-
-async function launch(request, tabId) {
-  try {
-    const cookies = request.useCookies
-      ? await collectCookies({ targetUrl: request.url, pageUrl: request.pageUrl, tabId })
-      : [];
-    await helper.request("download", { ...request, cookies });
-  } catch (err) {
-    downloads.apply({ event: "error", downloadId: request.downloadId, message: err.message });
-  }
-}
-
-function retry(downloadId) {
-  const old = downloads.get(downloadId);
-  if (!old) return;
-  const request = { ...old.request, downloadId: crypto.randomUUID() };
-  const item = {
-    key: old.itemKey, title: old.title, thumbnail: old.thumbnail,
-    info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
-  };
-  downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
-  launch(request, old.tabId);
-}
+const downloadController = createDownloadController({
+  tabs,
+  downloads,
+  helper,
+  collectCookies,
+});
 
 downloads.onChange((change) => {
   if (change?.type === "progress") broadcastProgress(popups, change);
@@ -297,13 +265,13 @@ function handlePopup(port, msg) {
       port.postMessage(stateFor(msg.tabId));
       break;
     case "download":
-      startDownload(msg.tabId, msg.key, msg.height);
+      downloadController.startDownload(msg.tabId, msg.key, msg.height);
       break;
     case "cancel":
-      handleCancelRequest({ downloads, helper, popups, port, msg });
+      handleCancelRequest({ downloadController, popups, port, msg });
       break;
     case "retry":
-      retry(msg.downloadId);
+      downloadController.retry(msg.downloadId);
       break;
     case "reprobe": {
       const item = tabs.get(msg.tabId, msg.key);

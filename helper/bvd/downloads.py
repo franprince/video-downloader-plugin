@@ -10,7 +10,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -26,6 +26,7 @@ from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+_MAX_CANCEL_TOMBSTONES = 256
 _DOWNLOAD_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 DRM_MESSAGE = "DRM-protected — can't be downloaded"
 
@@ -49,6 +50,7 @@ class DownloadManager:
         self._proxy_url = proxy_url
         self._lock = threading.Lock()
         self._active: dict[str, _Download] = {}
+        self._cancelled_before_start: OrderedDict[str, None] = OrderedDict()
 
     def start(self, req: dict) -> None:
         download_id = req.get("downloadId")
@@ -56,8 +58,17 @@ class DownloadManager:
         with self._lock:
             if download_id in self._active:
                 raise ValueError(f"download already active: {download_id}")
-            download = _Download(req, temp_dir)
-            self._active[download_id] = download
+            if download_id in self._cancelled_before_start:
+                del self._cancelled_before_start[download_id]
+                cancelled_early = True
+                download = None
+            else:
+                cancelled_early = False
+                download = _Download(req, temp_dir)
+                self._active[download_id] = download
+        if cancelled_early:
+            self._emit({"event": "cancelled", "downloadId": download_id})
+            return
         threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
     def cancel(self, download_id: str) -> None:
@@ -69,6 +80,11 @@ class DownloadManager:
                 if download.process is not None and not download.kill_started:
                     download.kill_started = True
                     process = download.process
+            elif isinstance(download_id, str) and _DOWNLOAD_ID_RE.fullmatch(download_id):
+                self._cancelled_before_start[download_id] = None
+                self._cancelled_before_start.move_to_end(download_id)
+                while len(self._cancelled_before_start) > _MAX_CANCEL_TOMBSTONES:
+                    self._cancelled_before_start.popitem(last=False)
         if process is not None:
             signal_process_group(process, signal.SIGTERM)
             threading.Thread(
@@ -129,8 +145,23 @@ class DownloadManager:
                                 output, download.req.get("downloadId"), e)
                     self._send(download, {"event": "error", "message": str(e)})
                 else:
-                    final = place_file(done_file, self._downloads_dir, sanitize_title(download.req.get("title")))
-                    self._send(download, {"event": "done", "path": str(final)})
+                    with self._lock:
+                        cancelled_before_place = download.cancelled
+                    if cancelled_before_place:
+                        self._send(download, {"event": "cancelled"})
+                    else:
+                        final = place_file(done_file, self._downloads_dir, sanitize_title(download.req.get("title")))
+                        with self._lock:
+                            cancelled_after_place = download.cancelled
+                        if cancelled_after_place:
+                            try:
+                                final.unlink(missing_ok=True)
+                            except OSError as e:
+                                log.warning("could not remove cancelled output %s for %s: %s",
+                                            final, download.req.get("downloadId"), e)
+                            self._send(download, {"event": "cancelled"})
+                        else:
+                            self._send(download, {"event": "done", "path": str(final)})
         except Exception as e:
             log.exception("download %s crashed", download.req.get("downloadId"))
             self._send(download, {"event": "error", "message": f"Helper error: {e}"})

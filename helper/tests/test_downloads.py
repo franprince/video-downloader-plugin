@@ -431,6 +431,66 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertTrue(sym_temp.is_symlink())
         self.assertNotIn("sym1", self.manager._active)
 
+    def test_cancel_before_start_records_tombstone_and_emits_cancelled_without_spawning(self):
+        self.manager.cancel("early-1")
+        self.start("dl-ok", download_id="early-1")
+        events = wait_for(self.events, "cancelled")
+        self.assertEqual(events, [{"event": "cancelled", "downloadId": "early-1"}])
+        self.assertFalse(self.log.exists())
+        self.assertEqual(list(self.dl.iterdir()), [])
+        self.assertNotIn("early-1", self.manager._active)
+        self.assertNotIn("early-1", self.manager._cancelled_before_start)
+
+    def test_cancel_tombstones_are_bounded(self):
+        from bvd.downloads import _MAX_CANCEL_TOMBSTONES
+
+        for i in range(_MAX_CANCEL_TOMBSTONES + 20):
+            self.manager.cancel(f"early-{i}")
+        self.assertEqual(len(self.manager._cancelled_before_start), _MAX_CANCEL_TOMBSTONES)
+        self.assertNotIn("early-0", self.manager._cancelled_before_start)
+        self.assertIn(f"early-{_MAX_CANCEL_TOMBSTONES + 19}", self.manager._cancelled_before_start)
+
+    def test_cancel_before_place_file_skips_placement_and_emits_cancelled(self):
+        from bvd import downloads as downloads_mod
+
+        real_validate = downloads_mod._validate_done_path
+
+        def validate_then_cancel(output, temp_dir):
+            result = real_validate(output, temp_dir)
+            self.manager.cancel("d-before-place")
+            return result
+
+        with mock.patch("bvd.downloads._validate_done_path", side_effect=validate_then_cancel), \
+             mock.patch("bvd.downloads.place_file", wraps=downloads_mod.place_file) as place_spy:
+            self.start("dl-ok", download_id="d-before-place")
+            events = wait_for(self.events, "cancelled")
+
+        self.assertEqual(events[-1], {"event": "cancelled", "downloadId": "d-before-place"})
+        place_spy.assert_not_called()
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_cancel_during_place_file_unlinks_placed_file_and_emits_cancelled(self):
+        from bvd import downloads as downloads_mod
+
+        real_place = downloads_mod.place_file
+        placed_paths = []
+
+        def place_and_cancel(src, directory, stem):
+            target = real_place(src, directory, stem)
+            placed_paths.append(target)
+            self.manager.cancel("d-during-place")
+            return target
+
+        with mock.patch("bvd.downloads.place_file", side_effect=place_and_cancel):
+            self.start("dl-ok", download_id="d-during-place")
+            events = wait_for(self.events, "cancelled")
+
+        self.assertEqual(events[-1], {"event": "cancelled", "downloadId": "d-during-place"})
+        self.assertEqual(len(placed_paths), 1)
+        self.assertFalse(placed_paths[0].exists())
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+
 
 class SweepTest(unittest.TestCase):
     def test_sweep_keeps_only_live_helpers_dirs(self):
