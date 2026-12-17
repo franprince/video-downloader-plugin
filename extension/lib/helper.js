@@ -96,7 +96,9 @@ export class HelperClient {
             port.disconnect();
           } catch {}
         }
-        this._onDisconnect(err?.message);
+        // An error reply to hello means the helper is installed and ran, whatever its text says
+        // (e.g. "yt-dlp not found"): treat it as a crash, never as "not installed".
+        this._onDisconnect(err?.message, { hostRan: Boolean(err?.reply) });
       }
       throw err;
     }
@@ -148,7 +150,7 @@ export class HelperClient {
     }
   }
 
-  _onDisconnect(reason) {
+  _onDisconnect(reason, { hostRan = false } = {}) {
     // chrome.runtime.lastError is only readable inside this callback.
     reason = reason || this._lastError() || "the helper exited";
     this._cancelReconnect();
@@ -159,7 +161,7 @@ export class HelperClient {
     }
     this._connectedAt = null;
     // "Specified native messaging host not found.": uninstalled, even if it ran earlier.
-    if (!this._hasConnected || /not found/i.test(reason)) {
+    if (!hostRan && (!this._hasConnected || /not found/i.test(reason))) {
       this._setStatus({
         status: "missing",
         message: `The helper isn't installed or didn't start (${reason.replace(/\.$/, "")}).`,

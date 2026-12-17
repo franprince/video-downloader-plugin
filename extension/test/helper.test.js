@@ -432,7 +432,7 @@ test("synchronous connect throw during auto-reconnect continues backoff and reac
   });
 });
 
-test("ok:false hello reply on open port disconnects port and transitions to missing", async () => {
+test("ok:false hello reply on the first start disconnects the port and retries: the helper is installed", async () => {
   const { client, ports, pendingTimers } = setup();
   const hello = client.start();
   ports[0].reply({ id: ports[0].last().id, ok: false, error: "unsupported version" });
@@ -441,11 +441,24 @@ test("ok:false hello reply on open port disconnects port and transitions to miss
   assert.equal(ports[0].disconnected, 1);
   assert.equal(client._port, null);
   assert.deepEqual(client.status, {
-    status: "missing",
-    message: "The helper isn't installed or didn't start (unsupported version).",
-    fix: "./install.sh",
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (unsupported version).",
+    fix: null,
   });
-  assert.equal(pendingTimers().length, 0);
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 1000);
+});
+
+test("a hello error that says 'not found' after a crash is a crash, not an uninstalled helper", async () => {
+  const { client, ports, setError, pendingTimers, runNextTimer } = await started();
+  setError("Native host has exited.");
+  ports[0].drop();
+  runNextTimer();
+  ports[1].reply({ id: ports[1].last().id, ok: false, error: "yt-dlp not found" });
+  await Promise.resolve();
+  assert.equal(client.status.status, "reconnecting");
+  assert.equal(client.status.fix, null);
+  assert.equal(pendingTimers()[0].delay, 2000);
 });
 
 test("ok:false hello reply during auto-reconnect disconnects port and continues backoff", async () => {
@@ -484,11 +497,11 @@ test("port.disconnect throwing during _open error cleanup still transitions stat
   await assert.rejects(hello, { message: "bad hello" });
   assert.equal(client._port, null);
   assert.deepEqual(client.status, {
-    status: "missing",
-    message: "The helper isn't installed or didn't start (bad hello).",
-    fix: "./install.sh",
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (bad hello).",
+    fix: null,
   });
-  assert.equal(pendingTimers().length, 0);
+  assert.equal(pendingTimers().length, 1);
 });
 
 test("overlapping start() during a failing hello does not clobber newer port or status", async () => {
