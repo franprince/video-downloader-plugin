@@ -32,7 +32,6 @@ export function createProbeController({
   const navGenerations = new Map(); // tabId -> Map<frameId, number>
   const pendingMainRoutes = new Map(); // tabId -> navGen
   const tabResetGenerations = new Map(); // tabId -> monotonic reset count
-  let clearGeneration = 0;
   let nextNavGen = 1;
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
@@ -84,7 +83,6 @@ export function createProbeController({
   }
 
   function clear() {
-    clearGeneration++;
     navGenerations.clear();
     pendingMainRoutes.clear();
     scheduler.clear();
@@ -92,6 +90,11 @@ export function createProbeController({
 
   function onHelperDisconnected(reason) {
     clear();
+    // Streams held back only for a route that clear() just forgot would stay "probing" until the
+    // helper is back: release them so they fail with the rest (and are retried on reconnect).
+    for (const tabId of tabs.tabIds()) {
+      if (!tabs.hasSite(tabId)) tabs.takeDeferredVisibleStreams(tabId);
+    }
     tabs.failProbing(reason);
   }
 
@@ -130,17 +133,22 @@ export function createProbeController({
     scheduler.cancelTab(tabId, options);
   }
 
+  // The tab is gone: drop what's kept per tab (cancelTab ran first; a stream lookup still in
+  // flight for it fails its tab lookup anyway).
+  function forgetTab(tabId) {
+    tabResetGenerations.delete(tabId);
+    navGenerations.delete(tabId);
+    pendingMainRoutes.delete(tabId);
+  }
+
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
     if (!tabs.canAddStream(tabId, media.url, media.kind, media.mediaElement)) return;
+    // A helper restart (clear()) doesn't make the tab's metadata stale, and the browser never
+    // requests a stream again, so only a reset of the tab itself drops it.
     const resetGen = tabResetGenerations.get(tabId) ?? 0;
-    const clearGen = clearGeneration;
     const tab = await getTab(tabId).catch(() => null);
-    if (
-      isUnloadedTab(tab) ||
-      (tabResetGenerations.get(tabId) ?? 0) !== resetGen ||
-      clearGeneration !== clearGen
-    ) {
+    if (isUnloadedTab(tab) || (tabResetGenerations.get(tabId) ?? 0) !== resetGen) {
       return;
     }
     const defer = shouldDeferStreams(tabId);
@@ -234,6 +242,7 @@ export function createProbeController({
     probe,
     reprobeAll,
     cancelTab,
+    forgetTab,
     clear,
     onHelperDisconnected,
   };

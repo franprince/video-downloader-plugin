@@ -372,6 +372,10 @@ export class TabStore {
     this._tabs.delete(tabId);
   }
 
+  tabIds() {
+    return [...this._tabs.keys()];
+  }
+
   hasSite(tabId) {
     const tab = this._tabs.get(tabId);
     if (!tab) return false;

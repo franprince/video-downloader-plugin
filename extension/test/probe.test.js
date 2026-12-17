@@ -1660,7 +1660,7 @@ test("the probe slot freed by evicting a stream goes to the manifest that evicte
   assert.equal(startedProbes.length, 3);
 });
 
-test("onStreamFound discards stale streams after onCommitted, cancelTab, or clear during pending getTab and ignores unloaded tabs", async () => {
+test("onStreamFound discards stale streams after onCommitted or cancelTab (not clear) during pending getTab and ignores unloaded tabs", async () => {
   const pendingGetTabs = [];
   const { tabs, controller, thumbnails, probeCalls } = makeHarness({
     getTab: () => {
@@ -1700,16 +1700,18 @@ test("onStreamFound discards stale streams after onCommitted, cancelTab, or clea
   assert.deepEqual(changed, []);
   assert.equal(probeCalls.length, 0);
 
-  // Case 3: clear() during pending getTab discards the stale stream.
-  const staleClear = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  // Case 3: clear() (a helper restart) during pending getTab keeps the stream: the tab didn't
+  // change, and the browser won't request the stream again.
+  const keptClear = controller.onStreamFound(3, { kind: "hls", url: STREAM_1, size: null }, {});
   assert.equal(pendingGetTabs.length, 3);
   controller.clear();
   pendingGetTabs[2].resolve({ url: OTHER_PAGE, title: "After Clear" });
-  await staleClear;
+  await keptClear;
 
-  assert.equal(tabs.get(1, STREAM_1), undefined);
-  assert.deepEqual(changed, []);
-  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(3, STREAM_1).status, "ready");
+  assert.equal(probeCalls.length, 1);
+  probeCalls.length = 0;
+  changed.length = 0;
 
   // Case 4: unloaded or discarded tabs are ignored.
   const discardedStream = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
@@ -1857,4 +1859,39 @@ test("reprobeAll defers streams while a main-frame onRouteTransition is pending"
   assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
   assert.equal(tabs.get(1, STREAM_1).deferred, false);
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
+});
+
+test("a stream found while the helper restarts is still added and probed (the browser won't request it again)", async () => {
+  let releaseTab;
+  const tabLookup = new Promise((resolve) => { releaseTab = resolve; });
+  const { tabs, controller } = makeHarness({ tabUrl: OTHER_PAGE, getTab: () => tabLookup });
+  const url = "https://cdn.example.com/restart.m3u8";
+
+  const found = controller.onStreamFound(1, { kind: "hls", url, size: null }, {});
+  controller.onHelperDisconnected("The helper stopped.");
+  releaseTab({ url: OTHER_PAGE, title: "Page" });
+  await found;
+
+  assert.ok(tabs.get(1, url), "stream kept");
+  assert.equal(tabs.get(1, url).status, "ready");
+});
+
+test("a stream held for a pending route fails with the rest when the helper stops, instead of staying probing", async () => {
+  let releaseCheck;
+  const { tabs, controller } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    checkSite: () => new Promise((resolve) => { releaseCheck = resolve; }),
+  });
+  const url = "https://cdn.example.com/route.m3u8";
+
+  const route = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  await controller.onStreamFound(1, { kind: "hls", url, size: null }, {});
+  assert.equal(tabs.get(1, url).deferred, true);
+
+  controller.onHelperDisconnected("The helper stopped.");
+  assert.equal(tabs.get(1, url).status, "failed");
+  assert.equal(tabs.get(1, url).deferred, false);
+
+  releaseCheck();
+  await route;
 });

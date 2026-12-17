@@ -172,6 +172,7 @@ export function createNavigationController({
   function onTabRemoved(tabId) {
     lastUrls.delete(tabId);
     clearTabState(tabId, { cancelProbes: true });
+    probeController?.forgetTab?.(tabId);
     tabs?.removeTab(tabId);
   }
 
