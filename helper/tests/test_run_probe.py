@@ -17,10 +17,9 @@ from bvd.cookiefile import (
 from bvd.hls import fetch_text as real_fetch_text
 from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
-from tests._http_harness import patch_loopback_connect, start_http_server, start_route_server
+from tests._http_harness import patch_dns, patch_loopback_connect, start_http_server, start_route_server
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_ytdlp.py"))]
-_REAL_GETADDRINFO = socket.getaddrinfo
 COOKIE = {"name": "sid", "value": "abc", "domain": ".example.com", "path": "/", "secure": True,
           "httpOnly": False, "hostOnly": False}
 LIVE_PLAYLIST = "#EXTM3U\n#EXTINF:6.0,\na.ts\n"
@@ -459,17 +458,11 @@ class RunProbeTest(unittest.TestCase):
         # Direct HLS probe: req["url"] == selected playlist URL -> 1 DNS lookup total.
         direct_lookups = []
 
-        def count_dns_direct(host, p, *args, **kwargs):
-            if host == "127.0.0.1":
-                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
-            direct_lookups.append(host)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-
         direct_req = req(kind="stream", streamKind="hls", extractor=None,
                          url=f"http://stream.example:{port}/live.m3u8", cookies=[])
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_direct), \
+             patch_dns(default_ip="93.184.216.34", recorded_hosts=direct_lookups), \
              patch_loopback_connect(port):
             reply = run_probe(direct_req, self.work, FAKE)
 
@@ -480,12 +473,6 @@ class RunProbeTest(unittest.TestCase):
         # Child-URL HLS probe: 2 distinct URLs -> 2 DNS lookups total (1 per unique URL).
         child_lookups = []
 
-        def count_dns_child(host, p, *args, **kwargs):
-            if host == "127.0.0.1":
-                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
-            child_lookups.append(host)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-
         child_info = {
             "title": "Clip",
             "formats": [{"height": 720, "vcodec": "avc1", "protocol": "m3u8_native",
@@ -495,7 +482,7 @@ class RunProbeTest(unittest.TestCase):
                         url="http://site.example/watch", cookies=[])
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=(child_info, "")), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=count_dns_child), \
+             patch_dns(default_ip="93.184.216.34", recorded_hosts=child_lookups), \
              patch_loopback_connect(port):
             reply = run_probe(child_req, self.work, FAKE)
 
@@ -539,14 +526,9 @@ class RunProbeTest(unittest.TestCase):
         def worker():
             result["reply"] = run_probe(stream_req, self.work, FAKE, timeout=30, cancel_event=cancel)
 
-        def fake_dns_stalled(host, p, *args, **kwargs):
-            if host == "127.0.0.1":
-                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-
         with mock.patch("bvd.probe.fetch_text", side_effect=real_fetch_text), \
              mock.patch("bvd.probe._ytdlp_json", return_value=({"title": "Live", "formats": []}, "")), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns_stalled), \
+             patch_dns(default_ip="93.184.216.34"), \
              patch_loopback_connect(port):
             t = threading.Thread(target=worker)
             t.start()
@@ -871,13 +853,8 @@ class HlsFastPathProbeTest(unittest.TestCase):
                     title="Fallback Tab",
                     cookies=[],
                 )
-                def fake_dns(host, p, *args, **kwargs):
-                    if host == "127.0.0.1":
-                        return _REAL_GETADDRINFO(host, p, *args, **kwargs)
-                    return [(2, 1, 6, "", ("93.184.216.34", p))]
-
                 with patch_loopback_connect(port), \
-                     mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns), \
+                     patch_dns(default_ip="93.184.216.34"), \
                      mock.patch("bvd.probe.fetch_text", side_effect=OSError("no network in tests")), \
                      mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": "probe-ok", "FAKE_YTDLP_LOG": str(self.log)}):
                     reply = run_probe(stream_req, self.work, FAKE)
@@ -1041,12 +1018,6 @@ class HlsFastPathProbeTest(unittest.TestCase):
         port, hits = start_route_server(self, {"/live.m3u8": (200, {}, LIVE_PLAYLIST.encode())})
         lookups: list[str] = []
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "127.0.0.1":
-                return _REAL_GETADDRINFO(host, p, *args, **kwargs)
-            lookups.append(host)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-
         stream_req = req(
             kind="stream",
             streamKind="hls",
@@ -1055,7 +1026,7 @@ class HlsFastPathProbeTest(unittest.TestCase):
             cookies=[],
         )
         with patch_loopback_connect(port), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_dns(default_ip="93.184.216.34", recorded_hosts=lookups), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \
              mock.patch("bvd.probe.SSRFGuardProxy", side_effect=AssertionError("proxy must not be started")):
             reply = run_probe(stream_req, self.work, FAKE)
@@ -1109,15 +1080,14 @@ class HlsFastPathProbeTest(unittest.TestCase):
              "httpOnly": False, "hostOnly": False},
         ]
 
-        def fake_dns(host, p, *args, **kwargs):
-            if host in ("www.bitfan.net", "cdn.bitfan.net", "other.example"):
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return _REAL_GETADDRINFO(host, p, *args, **kwargs)
-
         absent_work = Path(self._tmp.name) / "absent-hls-work"
         blocked = {"yt_dlp": None, "yt_dlp.cookies": None}
         with mock.patch.dict(sys.modules, blocked), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_dns), \
+             patch_dns({
+                 "www.bitfan.net": "93.184.216.34",
+                 "cdn.bitfan.net": "93.184.216.34",
+                 "other.example": "93.184.216.34",
+             }), \
              patch_loopback_connect(port), \
              mock.patch("bvd.probe.write_cookie_file", side_effect=AssertionError("must not write cookie file")), \
              mock.patch("bvd.probe._ytdlp_json", side_effect=AssertionError("yt-dlp must not be spawned")), \

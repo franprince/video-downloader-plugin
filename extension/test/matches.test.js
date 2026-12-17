@@ -11,6 +11,66 @@ import {
 import { TabStore } from "../lib/tabs.js";
 import { deferred, tick } from "./helpers/async.js";
 
+function makeMatchScheduler({
+  maxConcurrent = 1,
+  maxCacheSize,
+  cache = new Map(),
+  runMatch,
+} = {}) {
+  const started = [];
+  const pending = new Map();
+  const pendingList = [];
+
+  const defaultRunMatch = (url) => {
+    started.push(url);
+    const d = deferred();
+    pending.set(url, d);
+    pendingList.push({ url, ...d });
+    return d.promise;
+  };
+
+  const opts = {
+    maxConcurrent,
+    cache,
+    runMatch: runMatch ?? defaultRunMatch,
+  };
+  if (maxCacheSize !== undefined) opts.maxCacheSize = maxCacheSize;
+
+  const scheduler = new MatchScheduler(opts);
+  return { scheduler, started, pending, pendingList, cache };
+}
+
+function makeSiteMatcherHarness({
+  maxConcurrent = 1,
+  maxCacheSize,
+  cache,
+  runMatch,
+  getTab = async (id) => ({ id, url: `https://tab${id}.example/p`, title: `Tab ${id}` }),
+  queryTabs = async () => [],
+  activeTabs,
+} = {}) {
+  const tabs = new TabStore();
+  const probed = [];
+  const { scheduler, started, pending, pendingList } = makeMatchScheduler({
+    maxConcurrent,
+    maxCacheSize,
+    cache,
+    runMatch,
+  });
+
+  const matcherOpts = {
+    scheduler,
+    tabs,
+    getTab,
+    queryTabs,
+    probe: (tabId, item) => probed.push({ tabId, item }),
+  };
+  if (activeTabs !== undefined) matcherOpts.activeTabs = activeTabs;
+
+  const matcher = createSiteMatcher(matcherOpts);
+  return { tabs, scheduler, matcher, started, pending, pendingList, probed, activeTabs };
+}
+
 test("matchPriority maps active/background and main/subframe to 4 lanes", () => {
   assert.equal(matchPriority({ active: true, frameId: 0 }), MATCH_PRIORITY.ACTIVE_MAIN);
   assert.equal(matchPriority({ active: true, frameId: 7 }), MATCH_PRIORITY.ACTIVE_SUBFRAME);
@@ -22,11 +82,9 @@ test("matchPriority maps active/background and main/subframe to 4 lanes", () => 
 });
 
 test("enforces bounded concurrency cap and drains queued matches", async () => {
-  const started = [];
-  const pending = new Map();
   let peakInFlight = 0;
 
-  const scheduler = new MatchScheduler({
+  const { scheduler, started, pending } = makeMatchScheduler({
     maxConcurrent: 2,
     runMatch: (url) => {
       started.push(url);
@@ -65,18 +123,7 @@ test("enforces bounded concurrency cap and drains queued matches", async () => {
 });
 
 test("dispatches queued matches in strict priority lane order with FIFO tie-breaking", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
+  const { scheduler, started, pending } = makeMatchScheduler({ maxConcurrent: 1 });
 
   // Occupy the single in-flight slot first.
   const first = scheduler.match("https://busy.example/0", {
@@ -125,18 +172,7 @@ test("dispatches queued matches in strict priority lane order with FIFO tie-brea
 });
 
 test("deduplicates concurrent in-flight and queued calls by exact URL", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
+  const { scheduler, started, pending } = makeMatchScheduler({ maxConcurrent: 1 });
 
   // Two callers for the same in-flight URL share 1 IPC.
   const a1 = scheduler.match("https://same.example/in-flight", { tabId: 1, priority: MATCH_PRIORITY.ACTIVE_MAIN });
@@ -160,18 +196,7 @@ test("deduplicates concurrent in-flight and queued calls by exact URL", async ()
 });
 
 test("promotes a queued URL to high priority when an active-tab caller requests it before dispatch", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
+  const { scheduler, started, pending } = makeMatchScheduler({ maxConcurrent: 1 });
 
   const p0 = scheduler.match("https://busy.example/0", { tabId: 10, priority: MATCH_PRIORITY.BACKGROUND_MAIN });
   const pBg1 = scheduler.match("https://bg.example/1", { tabId: 11, priority: MATCH_PRIORITY.BACKGROUND_MAIN });
@@ -197,14 +222,12 @@ test("promotes a queued URL to high priority when an active-tab caller requests 
 });
 
 test("caches only settled successful results and never caches helper errors", async () => {
-  const cache = new Map();
   let calls = 0;
   let shouldFail = true;
 
-  const scheduler = new MatchScheduler({
+  const { scheduler, cache } = makeMatchScheduler({
     maxConcurrent: 1,
     maxCacheSize: 2,
-    cache,
     runMatch: async (url) => {
       calls++;
       if (url === "https://flaky.example/v" && shouldFail) {
@@ -240,18 +263,7 @@ test("caches only settled successful results and never caches helper errors", as
 });
 
 test("clear() rejects pending in-flight and queued matches cleanly without caching and allows reconnect", async () => {
-  const cache = new Map();
-  const pending = [];
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    cache,
-    runMatch: (url) => {
-      const d = deferred();
-      pending.push({ url, ...d });
-      return d.promise;
-    },
-  });
+  const { scheduler, cache, pendingList: pending } = makeMatchScheduler({ maxConcurrent: 1 });
 
   const pInFlight = scheduler.match("https://a.example/1", { tabId: 1 });
   const pQueued = scheduler.match("https://a.example/2", { tabId: 2 });
@@ -283,18 +295,7 @@ test("clear() rejects pending in-flight and queued matches cleanly without cachi
 });
 
 test("cancelTab drops tab-only queued entries, keeps shared entries for other tabs, and resolves cancelled waiters to null", async () => {
-  const started = [];
-  const pending = new Map();
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
+  const { scheduler, started, pending } = makeMatchScheduler({ maxConcurrent: 1 });
 
   const pBusy = scheduler.match("https://busy.example/0", { tabId: 10, priority: MATCH_PRIORITY.BACKGROUND_MAIN });
   const pTab1Only = scheduler.match("https://tab1.example/only", { tabId: 1, priority: MATCH_PRIORITY.ACTIVE_MAIN });
@@ -325,33 +326,15 @@ test("cancelTab drops tab-only queued entries, keeps shared entries for other ta
 });
 
 test("createSiteMatcher checkOpenTabs enqueues active tabs before background tabs", async () => {
-  const started = [];
-  const pending = new Map();
-  const tabs = new TabStore();
-  const probed = [];
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
-
   const tabMap = new Map([
     [1, { id: 1, windowId: 1, active: false, url: "https://bg1.example/v", title: "BG 1" }],
     [2, { id: 2, windowId: 1, active: false, url: "https://bg2.example/v", title: "BG 2" }],
     [3, { id: 3, windowId: 1, active: true, url: "https://active.example/v", title: "Active" }],
   ]);
 
-  const matcher = createSiteMatcher({
-    scheduler,
-    tabs,
+  const { scheduler, matcher, started, pending, probed } = makeSiteMatcherHarness({
     getTab: async (id) => tabMap.get(id) ?? null,
     queryTabs: async () => [...tabMap.values()],
-    probe: (tabId, item) => probed.push({ tabId, url: item.url }),
   });
 
   const scanPromise = matcher.checkOpenTabs();
@@ -369,33 +352,15 @@ test("createSiteMatcher checkOpenTabs enqueues active tabs before background tab
   pending.get("https://bg2.example/v").resolve(null);
   await scanPromise;
 
-  assert.deepEqual(probed, [{ tabId: 3, url: "https://active.example/v" }]);
+  assert.deepEqual(
+    probed.map((p) => ({ tabId: p.tabId, url: p.item.url })),
+    [{ tabId: 3, url: "https://active.example/v" }],
+  );
 });
 
 test("createSiteMatcher promotes queued matches on tab activation and demotes previously active tab", async () => {
-  const started = [];
-  const pending = new Map();
-  const tabs = new TabStore();
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
-
   const activeTabs = createActiveTabTracker();
-  const matcher = createSiteMatcher({
-    scheduler,
-    tabs,
-    getTab: async (id) => ({ id, url: `https://tab${id}.example/p`, title: `Tab ${id}` }),
-    queryTabs: async () => [],
-    probe: () => {},
-    activeTabs,
-  });
+  const { matcher, started, pending } = makeSiteMatcherHarness({ activeTabs });
 
   activeTabs.onTabActivated({ tabId: 1, windowId: 100 });
 
@@ -425,22 +390,12 @@ test("createSiteMatcher promotes queued matches on tab activation and demotes pr
 });
 
 test("embedded player.vimeo.com/video/76979871 subframe calls tabs.addSite with sanitized origin referer", async () => {
-  const tabs = new TabStore();
-  const probed = [];
   const parentUrl = "https://blog.example.com/articles/vimeo-demo?token=secret#section";
   const vimeoUrl = "https://player.vimeo.com/video/76979871";
 
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
+  const { tabs, matcher, probed } = makeSiteMatcherHarness({
     runMatch: async (url) => (url === vimeoUrl ? "Vimeo" : null),
-  });
-
-  const matcher = createSiteMatcher({
-    scheduler,
-    tabs,
     getTab: async (tabId) => ({ id: tabId, url: parentUrl, title: "Vimeo Demo Post" }),
-    queryTabs: async () => [],
-    probe: (tabId, item) => probed.push({ tabId, item }),
   });
 
   await matcher.checkSite(7, 42, vimeoUrl);
@@ -459,28 +414,9 @@ test("embedded player.vimeo.com/video/76979871 subframe calls tabs.addSite with 
 });
 
 test("createSiteMatcher filters local/private/non-HTTP URLs and ignores stale replies after cancellation", async () => {
-  const tabs = new TabStore();
-  const started = [];
-  const pending = new Map();
-  const probed = [];
-
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: (url) => {
-      started.push(url);
-      const d = deferred();
-      pending.set(url, d);
-      return d.promise;
-    },
-  });
-
   const activeTabs = createActiveTabTracker();
-  const matcher = createSiteMatcher({
-    scheduler,
-    tabs,
+  const { tabs, scheduler, matcher, started, pending, probed } = makeSiteMatcherHarness({
     getTab: async (tabId) => ({ id: tabId, url: "https://new.example/page", title: "New" }),
-    queryTabs: async () => [],
-    probe: (tabId, item) => probed.push({ tabId, url: item.url }),
     activeTabs,
   });
 
@@ -505,10 +441,7 @@ test("createSiteMatcher filters local/private/non-HTTP URLs and ignores stale re
 
 test("clear() rejects in-flight waiters before queued waiters", async () => {
   const rejectionOrder = [];
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: () => new Promise(() => {}),
-  });
+  const { scheduler } = makeMatchScheduler({ maxConcurrent: 1 });
 
   const pInFlight = scheduler.match("https://a.example/in-flight", { tabId: 1 }).catch((err) => {
     rejectionOrder.push(["inFlight", err.message]);
@@ -528,9 +461,8 @@ test("clear() rejects in-flight waiters before queued waiters", async () => {
 
 test("_start finishes and drains next queued entry before settling waiters on resolve and reject", async () => {
   const events = [];
-  const pending = new Map();
 
-  const scheduler = new MatchScheduler({
+  const { scheduler, pending } = makeMatchScheduler({
     maxConcurrent: 1,
     runMatch: (url) => {
       events.push(`start:${url}`);
@@ -570,15 +502,7 @@ test("_start finishes and drains next queued entry before settling waiters on re
 });
 
 test("cancelTab leaves in-flight entry active until completion even when zero waiters remain", async () => {
-  let calls = 0;
-  const d = deferred();
-  const scheduler = new MatchScheduler({
-    maxConcurrent: 1,
-    runMatch: () => {
-      calls++;
-      return d.promise;
-    },
-  });
+  const { scheduler, started, pending } = makeMatchScheduler({ maxConcurrent: 1 });
 
   const pTab1 = scheduler.match("https://shared.example/in-flight", { tabId: 1 });
   assert.equal(scheduler.activeCount(), 1);
@@ -589,9 +513,9 @@ test("cancelTab leaves in-flight entry active until completion even when zero wa
 
   // A new caller for the same URL attaches to the still-in-flight entry instead of starting a second IPC.
   const pTab2 = scheduler.match("https://shared.example/in-flight", { tabId: 2 });
-  assert.equal(calls, 1);
+  assert.equal(started.length, 1);
 
-  d.resolve("Vimeo");
+  pending.get("https://shared.example/in-flight").resolve("Vimeo");
   assert.equal(await pTab2, "Vimeo");
   assert.equal(scheduler.activeCount(), 0);
 });

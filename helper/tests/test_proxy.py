@@ -17,7 +17,7 @@ from bvd.proxy import (
     proxy_env,
     redact_proxy_credentials,
 )
-from tests._http_harness import start_tracking_server
+from tests._http_harness import StalledConnectSocket, patch_dns, start_http_server, start_tracking_server
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -170,25 +170,11 @@ class SSRFGuardProxyTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        upstream = http.server.HTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        upstream_port = upstream.server_address[1]
-        t = threading.Thread(target=upstream.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(upstream.shutdown)
-        self.addCleanup(upstream.server_close)
+        upstream_port = start_http_server(self, UpstreamHandler)
 
         real_create_connection = socket.create_connection
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         dns_calls = []
-
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            if host == "cdn.example":
-                dns_calls.append(host)
-                # Return public IP first, loopback if erroneously queried a second time.
-                ip = "93.184.216.34" if len(dns_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
-            return real_getaddrinfo(host, port, *args, **kwargs)
 
         def fake_create_connection(address, *args, **kwargs):
             if address != (self.proxy.host, self.proxy.port):
@@ -198,7 +184,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
             return real_create_connection(address, *args, **kwargs)
 
         auth = _auth_header(self.proxy.url)
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        # Return public IP first, loopback if erroneously queried a second time.
+        with patch_dns({"cdn.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=dns_calls), \
              mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
             conn = http.client.HTTPConnection(self.proxy.host, self.proxy.port, timeout=5)
             try:
@@ -248,16 +235,8 @@ class SSRFGuardProxyTest(unittest.TestCase):
         t.start()
 
         real_create_connection = socket.create_connection
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         dns_calls = []
-
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            if host == "tunnel.example":
-                dns_calls.append(host)
-                ip = "93.184.216.34" if len(dns_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
-            return real_getaddrinfo(host, port, *args, **kwargs)
 
         def fake_create_connection(address, *args, **kwargs):
             if address != (self.proxy.host, self.proxy.port):
@@ -267,7 +246,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             return real_create_connection(address, *args, **kwargs)
 
         auth = _auth_header(self.proxy.url)
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"tunnel.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=dns_calls), \
              mock.patch("bvd.proxy.socket.create_connection", side_effect=fake_create_connection):
             with socket.create_connection((self.proxy.host, self.proxy.port), timeout=5) as sock:
                 sock.sendall(
@@ -374,12 +353,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ConcurrentHandler)
-        upstream_port = upstream.server_address[1]
-        t = threading.Thread(target=upstream.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(upstream.shutdown)
-        self.addCleanup(upstream.server_close)
+        upstream_port = start_http_server(self, ConcurrentHandler, server_cls=http.server.ThreadingHTTPServer)
 
         real_create_connection = socket.create_connection
 
@@ -1141,11 +1115,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
     def test_dns_cache_hit_normalizes_hostname_and_reuses_result(self):
         calls = []
 
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            calls.append((host, port))
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+        with patch_dns(default_ip="93.184.216.34", recorded_hosts=calls):
             first = netguard.validate_public_url("http://CDN.Example/seg1.ts")
             second = netguard.validate_public_url("https://cdn.example:8443/seg2.ts")
 
@@ -1157,13 +1127,8 @@ class NetguardDnsCacheTest(unittest.TestCase):
         now = [1000.0]
         calls = []
 
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            calls.append(host)
-            ip = "93.184.216.34" if len(calls) == 1 else "93.184.216.35"
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
-
         with mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+             patch_dns({"ttl.example": ["93.184.216.34", "93.184.216.35"]}, recorded_hosts=calls):
             self.assertEqual(netguard.validate_public_url("https://ttl.example/a"), ("93.184.216.34",))
             now[0] += netguard._DNS_CACHE_TTL - 0.5
             self.assertEqual(netguard.validate_public_url("https://ttl.example/b"), ("93.184.216.34",))
@@ -1209,11 +1174,7 @@ class NetguardDnsCacheTest(unittest.TestCase):
             with self.subTest(host=host):
                 calls = []
 
-                def fake_getaddrinfo(h, p, *args, _rv=return_value, **kwargs):
-                    calls.append(h)
-                    return _rv
-
-                with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                with patch_dns({host: return_value}, recorded_hosts=calls):
                     with self.assertRaises(ValueError):
                         netguard.validate_public_url(f"https://{host}/a")
                     with self.assertRaises(ValueError):
@@ -1257,12 +1218,9 @@ class NetguardDnsCacheTest(unittest.TestCase):
             "d.example": "93.184.216.4",
         }
 
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ips[host], port))]
-
         with mock.patch("bvd.netguard._DNS_CACHE_MAX_ENTRIES", 2), \
              mock.patch("bvd.netguard.time.monotonic", side_effect=lambda: now[0]), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+             patch_dns(ips):
             netguard.validate_public_url("https://a.example/1")
             now[0] = 1005.0
             netguard.validate_public_url("https://b.example/1")
@@ -1289,47 +1247,6 @@ class NetguardDnsCacheTest(unittest.TestCase):
         netguard.clear_dns_cache()
         netguard._store_dns_cache("stale.example", ("93.184.216.34",), generation)
         self.assertEqual(len(netguard._DNS_CACHE), 0)
-
-
-class _StalledConnectSocket:
-    """Real OS socketpair endpoint with a full send buffer so EVENT_WRITE blocks."""
-
-    def __init__(self, cleanup_peers: list[socket.socket]) -> None:
-        a, b = socket.socketpair()
-        a.setblocking(False)
-        b.setblocking(False)
-        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        while True:
-            try:
-                a.send(b"x" * 4096)
-            except BlockingIOError:
-                break
-        cleanup_peers.append(b)
-        self._sock = a
-        self.closed = False
-
-    def fileno(self) -> int:
-        return self._sock.fileno()
-
-    def connect_ex(self, _address) -> int:
-        return errno.EINPROGRESS
-
-    def getsockopt(self, level: int, optname: int) -> int:
-        return self._sock.getsockopt(level, optname)
-
-    def setsockopt(self, *args, **kwargs) -> None:
-        self._sock.setsockopt(*args, **kwargs)
-
-    def settimeout(self, value: float | None) -> None:
-        self._sock.settimeout(value)
-
-    def shutdown(self, how: int) -> None:
-        self._sock.shutdown(how)
-
-    def close(self) -> None:
-        self.closed = True
-        self._sock.close()
 
 
 def _fake_connect_socket(family: int, connect_result: int) -> socket.socket:
@@ -1384,13 +1301,13 @@ class ConnectPinnedRacingTest(unittest.TestCase):
     def test_staggered_multi_ip_fallback_and_late_socket_cleanup(self):
         _srv, ok_port = self._start_loopback_listener()
         real_create = netguard._create_nonblocking_socket
-        stalled_socks: list[_StalledConnectSocket] = []
+        stalled_socks: list[StalledConnectSocket] = []
         attempts: list[tuple[str, int]] = []
 
         def fake_create(addr, port, source_address=None):
             attempts.append((addr, port))
             if addr == "198.51.100.1":
-                stalled = _StalledConnectSocket(self._cleanup_sockets)
+                stalled = StalledConnectSocket(self._cleanup_sockets)
                 stalled_socks.append(stalled)
                 return stalled, (addr, port)
             if addr == "198.51.100.2":
@@ -1424,7 +1341,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def fake_create(addr, port, source_address=None):
             attempts.append((addr, port))
             if addr == "198.51.100.10":
-                return _StalledConnectSocket(self._cleanup_sockets), (addr, port)
+                return StalledConnectSocket(self._cleanup_sockets), (addr, port)
             return real_create("127.0.0.1", ok_port, source_address)
 
         with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
@@ -1476,7 +1393,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         _srv, ok_port = self._start_loopback_listener()
         real_create = netguard._create_nonblocking_socket
         peers_lock = threading.Lock()
-        stalled_sockets: list[_StalledConnectSocket] = []
+        stalled_sockets: list[StalledConnectSocket] = []
         peer_sockets: list[socket.socket] = []
 
         def count_fds() -> int | None:
@@ -1490,7 +1407,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def fake_fallback_create(addr, port, source_address=None):
             if addr == "2606:2800:220:1::dead":
                 local_peers: list[socket.socket] = []
-                stalled = _StalledConnectSocket(local_peers)
+                stalled = StalledConnectSocket(local_peers)
                 with peers_lock:
                     stalled_sockets.append(stalled)
                     peer_sockets.extend(local_peers)
@@ -1537,7 +1454,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def fake_stalled_create(addr, port, source_address=None):
             nonlocal entered_count
             local_peers: list[socket.socket] = []
-            stalled = _StalledConnectSocket(local_peers)
+            stalled = StalledConnectSocket(local_peers)
             with peers_lock:
                 stalled_sockets.append(stalled)
                 peer_sockets.extend(local_peers)
@@ -1581,10 +1498,10 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         cancel_r, cancel_w = socket.socketpair()
         self._cleanup_sockets.extend([cancel_r, cancel_w])
         entered = threading.Event()
-        stalled_socks: list[_StalledConnectSocket] = []
+        stalled_socks: list[StalledConnectSocket] = []
 
         def fake_create(addr, port, source_address=None):
-            stalled = _StalledConnectSocket(self._cleanup_sockets)
+            stalled = StalledConnectSocket(self._cleanup_sockets)
             stalled_socks.append(stalled)
             entered.set()
             return stalled, (addr, port)
