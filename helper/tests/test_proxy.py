@@ -17,7 +17,7 @@ from bvd.proxy import (
     proxy_env,
     redact_proxy_credentials,
 )
-from tests._http_harness import start_tracking_server
+from tests._http_harness import StalledConnectSocket, start_tracking_server
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -1291,47 +1291,6 @@ class NetguardDnsCacheTest(unittest.TestCase):
         self.assertEqual(len(netguard._DNS_CACHE), 0)
 
 
-class _StalledConnectSocket:
-    """Real OS socketpair endpoint with a full send buffer so EVENT_WRITE blocks."""
-
-    def __init__(self, cleanup_peers: list[socket.socket]) -> None:
-        a, b = socket.socketpair()
-        a.setblocking(False)
-        b.setblocking(False)
-        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        while True:
-            try:
-                a.send(b"x" * 4096)
-            except BlockingIOError:
-                break
-        cleanup_peers.append(b)
-        self._sock = a
-        self.closed = False
-
-    def fileno(self) -> int:
-        return self._sock.fileno()
-
-    def connect_ex(self, _address) -> int:
-        return errno.EINPROGRESS
-
-    def getsockopt(self, level: int, optname: int) -> int:
-        return self._sock.getsockopt(level, optname)
-
-    def setsockopt(self, *args, **kwargs) -> None:
-        self._sock.setsockopt(*args, **kwargs)
-
-    def settimeout(self, value: float | None) -> None:
-        self._sock.settimeout(value)
-
-    def shutdown(self, how: int) -> None:
-        self._sock.shutdown(how)
-
-    def close(self) -> None:
-        self.closed = True
-        self._sock.close()
-
-
 def _fake_connect_socket(family: int, connect_result: int) -> socket.socket:
     """A real non-blocking TCP socket whose connect_ex reports connect_result without connecting."""
 
@@ -1384,13 +1343,13 @@ class ConnectPinnedRacingTest(unittest.TestCase):
     def test_staggered_multi_ip_fallback_and_late_socket_cleanup(self):
         _srv, ok_port = self._start_loopback_listener()
         real_create = netguard._create_nonblocking_socket
-        stalled_socks: list[_StalledConnectSocket] = []
+        stalled_socks: list[StalledConnectSocket] = []
         attempts: list[tuple[str, int]] = []
 
         def fake_create(addr, port, source_address=None):
             attempts.append((addr, port))
             if addr == "198.51.100.1":
-                stalled = _StalledConnectSocket(self._cleanup_sockets)
+                stalled = StalledConnectSocket(self._cleanup_sockets)
                 stalled_socks.append(stalled)
                 return stalled, (addr, port)
             if addr == "198.51.100.2":
@@ -1424,7 +1383,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def fake_create(addr, port, source_address=None):
             attempts.append((addr, port))
             if addr == "198.51.100.10":
-                return _StalledConnectSocket(self._cleanup_sockets), (addr, port)
+                return StalledConnectSocket(self._cleanup_sockets), (addr, port)
             return real_create("127.0.0.1", ok_port, source_address)
 
         with mock.patch("bvd.netguard._CONNECT_STAGGER_DELAY", 0.08), \
@@ -1476,7 +1435,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         _srv, ok_port = self._start_loopback_listener()
         real_create = netguard._create_nonblocking_socket
         peers_lock = threading.Lock()
-        stalled_sockets: list[_StalledConnectSocket] = []
+        stalled_sockets: list[StalledConnectSocket] = []
         peer_sockets: list[socket.socket] = []
 
         def count_fds() -> int | None:
@@ -1490,7 +1449,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def fake_fallback_create(addr, port, source_address=None):
             if addr == "2606:2800:220:1::dead":
                 local_peers: list[socket.socket] = []
-                stalled = _StalledConnectSocket(local_peers)
+                stalled = StalledConnectSocket(local_peers)
                 with peers_lock:
                     stalled_sockets.append(stalled)
                     peer_sockets.extend(local_peers)
@@ -1537,7 +1496,7 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         def fake_stalled_create(addr, port, source_address=None):
             nonlocal entered_count
             local_peers: list[socket.socket] = []
-            stalled = _StalledConnectSocket(local_peers)
+            stalled = StalledConnectSocket(local_peers)
             with peers_lock:
                 stalled_sockets.append(stalled)
                 peer_sockets.extend(local_peers)
@@ -1581,10 +1540,10 @@ class ConnectPinnedRacingTest(unittest.TestCase):
         cancel_r, cancel_w = socket.socketpair()
         self._cleanup_sockets.extend([cancel_r, cancel_w])
         entered = threading.Event()
-        stalled_socks: list[_StalledConnectSocket] = []
+        stalled_socks: list[StalledConnectSocket] = []
 
         def fake_create(addr, port, source_address=None):
-            stalled = _StalledConnectSocket(self._cleanup_sockets)
+            stalled = StalledConnectSocket(self._cleanup_sockets)
             stalled_socks.append(stalled)
             entered.set()
             return stalled, (addr, port)

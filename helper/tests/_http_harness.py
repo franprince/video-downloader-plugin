@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 import contextlib
+import errno
 import http.server
 import socket
 import threading
@@ -140,3 +141,44 @@ def patch_loopback_connect(
     with mock.patch("bvd.netguard.socket.create_connection", side_effect=fake_create_connection), \
          mock.patch("bvd.netguard._create_nonblocking_socket", side_effect=fake_create_nonblocking):
         yield
+
+
+class StalledConnectSocket:
+    """Real OS socketpair endpoint with a full send buffer so EVENT_WRITE blocks."""
+
+    def __init__(self, cleanup_peers: list[socket.socket]) -> None:
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        while True:
+            try:
+                a.send(b"x" * 4096)
+            except BlockingIOError:
+                break
+        cleanup_peers.append(b)
+        self._sock = a
+        self.closed = False
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def connect_ex(self, _address) -> int:
+        return errno.EINPROGRESS
+
+    def getsockopt(self, level: int, optname: int) -> int:
+        return self._sock.getsockopt(level, optname)
+
+    def setsockopt(self, *args, **kwargs) -> None:
+        self._sock.setsockopt(*args, **kwargs)
+
+    def settimeout(self, value: float | None) -> None:
+        self._sock.settimeout(value)
+
+    def shutdown(self, how: int) -> None:
+        self._sock.shutdown(how)
+
+    def close(self) -> None:
+        self.closed = True
+        self._sock.close()
