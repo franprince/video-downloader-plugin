@@ -17,7 +17,7 @@ from bvd.proxy import (
     proxy_env,
     redact_proxy_credentials,
 )
-from tests._http_harness import StalledConnectSocket, start_tracking_server
+from tests._http_harness import StalledConnectSocket, start_http_server, start_tracking_server
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -170,12 +170,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        upstream = http.server.HTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        upstream_port = upstream.server_address[1]
-        t = threading.Thread(target=upstream.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(upstream.shutdown)
-        self.addCleanup(upstream.server_close)
+        upstream_port = start_http_server(self, UpstreamHandler)
 
         real_create_connection = socket.create_connection
         real_getaddrinfo = socket.getaddrinfo
@@ -374,12 +369,7 @@ class SSRFGuardProxyTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ConcurrentHandler)
-        upstream_port = upstream.server_address[1]
-        t = threading.Thread(target=upstream.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(upstream.shutdown)
-        self.addCleanup(upstream.server_close)
+        upstream_port = start_http_server(self, ConcurrentHandler, server_cls=http.server.ThreadingHTTPServer)
 
         real_create_connection = socket.create_connection
 
