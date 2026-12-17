@@ -795,6 +795,81 @@ class ProbeHlsTest(unittest.TestCase):
             self.assertIn("sub=ok", received[0][1] or "")
             self.assertEqual(received[1], ("/720.m3u8", None))
 
+    def test_probe_hls_withholds_parent_host_only_cookie_from_subdomain_variant_and_redirect(self):
+        received: list[tuple[str | None, str, str | None]] = []
+        routes: dict[str, tuple[int, dict[str, str], bytes]] = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append((self.headers.get("Host"), self.path, self.headers.get("Cookie")))
+                status, hdrs, body = routes[self.path]
+                self.send_response(status)
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        port = start_http_server(self, Handler)
+        self.addCleanup(close_hls_pool)
+        routes["/master.m3u8"] = (
+            200,
+            {},
+            f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttp://cdn.bitfan.net:{port}/720.m3u8\n".encode(),
+        )
+        routes["/redir.m3u8"] = (
+            302,
+            {"Location": f"http://cdn.bitfan.net:{port}/720.m3u8"},
+            b"",
+        )
+        routes["/720.m3u8"] = (200, {}, (MEDIA + "#EXT-X-ENDLIST\n").encode())
+
+        cookies = [
+            {"name": "host_sess", "value": "parent-only", "domain": "bitfan.net", "path": "/", "secure": False,
+             "httpOnly": True, "hostOnly": True},
+            {"name": "sub", "value": "ok", "domain": ".bitfan.net", "path": "/", "secure": False,
+             "httpOnly": False, "hostOnly": False},
+        ]
+
+        with patch_dns({
+            "bitfan.net": "93.184.216.34",
+            "cdn.bitfan.net": "93.184.216.34",
+        }), patch_loopback_connect(port):
+            res = probe_hls(
+                f"http://bitfan.net:{port}/master.m3u8",
+                {},
+                build_cookie_jar(cookies),
+                pinned_addrs=("93.184.216.34",),
+                same_site=is_same_site,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["heights"], [720])
+            self.assertEqual(len(received), 2)
+            self.assertEqual(received[0][1], "/master.m3u8")
+            self.assertIn("host_sess=parent-only", received[0][2] or "")
+            self.assertIn("sub=ok", received[0][2] or "")
+            self.assertEqual(received[1][1], "/720.m3u8")
+            self.assertEqual(received[1][2], "sub=ok")
+
+            received.clear()
+            res = probe_hls(
+                f"http://bitfan.net:{port}/redir.m3u8",
+                {},
+                build_cookie_jar(cookies),
+                pinned_addrs=("93.184.216.34",),
+                same_site=is_same_site,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(len(received), 2)
+            self.assertEqual(received[0][1], "/redir.m3u8")
+            self.assertIn("host_sess=parent-only", received[0][2] or "")
+            self.assertIn("sub=ok", received[0][2] or "")
+            self.assertEqual(received[1][1], "/720.m3u8")
+            self.assertEqual(received[1][2], "sub=ok")
+
     def test_timeout_budget_enforced_across_both_fetches(self):
         master = (
             "#EXTM3U\n"
