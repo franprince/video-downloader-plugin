@@ -718,6 +718,20 @@ class HostTest(unittest.TestCase):
         self.assertIn("FileNotFoundError", stderr_text)
         self.assertIn("xdg-open", stderr_text)
 
+    def test_shutdown_stops_downloads_and_probes_before_waiting_for_download_threads(self):
+        # Brave may kill the helper ~2 s after closing the pipe: the bounded wait for a file being
+        # placed must not delay stopping the probes' yt-dlp.
+        work_dir = Path(self._tmp.name) / "work-order"
+        work_dir.mkdir()
+        host = Host(io.BytesIO(), io.BytesIO(), ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+        order = []
+        real_shutdown_probes = host._shutdown_probes
+        with mock.patch.object(host._manager, "cancel_all", side_effect=lambda **kw: order.append(("cancel_all", kw))), \
+             mock.patch.object(host._manager, "join_threads", side_effect=lambda: order.append(("join_threads", {}))), \
+             mock.patch.object(host, "_shutdown_probes", side_effect=lambda: (order.append(("probes", {})), real_shutdown_probes())):
+            self.assertEqual(host.run(), 0)
+        self.assertEqual(order, [("cancel_all", {"join": False}), ("probes", {}), ("join_threads", {})])
+
     def test_reveal_maps_downloads_dir_and_permission_errors(self):
         root = Path(self._tmp.name)
         work_dir = root / "work"

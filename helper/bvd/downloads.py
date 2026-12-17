@@ -38,6 +38,9 @@ from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 log = logging.getLogger(__name__)
 
 _KILL_GRACE_SECONDS = 5
+# Brave kills a native host about 2 s after closing its pipe, so a file still being placed at
+# shutdown gets a short wait, after yt-dlp and the probes have been stopped.
+_THREAD_JOIN_GRACE_SECONDS = 1.5
 _PIPE_DRAIN_TIMEOUT_SECONDS = 1.0
 _PIPE_POLL_INTERVAL = 0.05
 _MAX_CANCEL_TOMBSTONES = 256
@@ -50,6 +53,7 @@ class _Download:
         self.req = req
         self.temp = temp
         self.process: subprocess.Popen | None = None
+        self.thread: threading.Thread | None = None
         self.cancelled = False
         # Only a cancel the user asked for, not cancel_all() at helper shutdown: a file that
         # finishes just as the browser closes is still placed and kept.
@@ -78,15 +82,21 @@ class DownloadManager:
             if download_id in self._cancelled_before_start:
                 del self._cancelled_before_start[download_id]
                 cancelled_early = True
-                download = None
             else:
                 cancelled_early = False
                 download = _Download(req, temp_dir)
+                thread = threading.Thread(
+                    target=self._run,
+                    args=(download,),
+                    name=f"download-{download_id}",
+                    daemon=True,
+                )
+                download.thread = thread
+                thread.start()
                 self._active[download_id] = download
         if cancelled_early:
             self._emit({"event": "cancelled", "downloadId": download_id})
             return
-        threading.Thread(target=self._run, args=(download,), name=f"download-{download_id}", daemon=True).start()
 
     def cancel(self, download_id: str) -> None:
         process = None
@@ -112,7 +122,9 @@ class DownloadManager:
                 daemon=True,
             ).start()
 
-    def cancel_all(self) -> None:
+    def cancel_all(self, *, join: bool = True) -> None:
+        """Stop every yt-dlp. With join, also wait (bounded) for the download threads; the host
+        passes join=False and calls join_threads() after stopping the probes."""
         processes: list[subprocess.Popen] = []
         to_signal: list[subprocess.Popen] = []
         with self._lock:
@@ -142,6 +154,25 @@ class DownloadManager:
             signal_process_group(process, signal.SIGKILL)
         for process in processes:
             process.wait()
+        if join:
+            self.join_threads()
+
+    def join_threads(self) -> None:
+        """Wait, up to _THREAD_JOIN_GRACE_SECONDS in all, for download threads still running (a
+        file being placed) so the host doesn't delete their work folder under them."""
+        with self._lock:
+            threads = [d.thread for d in self._active.values() if d.thread is not None]
+        current = threading.current_thread()
+        join_deadline = time.monotonic() + _THREAD_JOIN_GRACE_SECONDS
+        for thread in threads:
+            if thread is current:
+                continue
+            remaining = join_deadline - time.monotonic()
+            if remaining > 0:
+                thread.join(timeout=remaining)
+            if thread.is_alive():
+                log.warning("download thread %s did not finish within %.1fs during shutdown",
+                            thread.name, _THREAD_JOIN_GRACE_SECONDS)
 
     def _send(self, download: _Download, event: dict) -> None:
         self._emit({**event, "downloadId": download.req["downloadId"]})

@@ -168,8 +168,11 @@ class Host:
                     log.error("ignoring a message that isn't a JSON object")
         finally:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
-            self._manager.cancel_all()
+            # Stop yt-dlp for downloads and probes first, then give a file being placed a short
+            # wait: Brave may kill the helper about 2 s after closing the pipe.
+            self._manager.cancel_all(join=False)
             self._shutdown_probes()
+            self._manager.join_threads()
             close_hls_pool()
             self._proxy.close()
             self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
