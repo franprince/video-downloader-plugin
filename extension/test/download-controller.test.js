@@ -6,7 +6,7 @@ import { DownloadStore } from "../lib/downloads.js";
 import { TabStore } from "../lib/tabs.js";
 import { deferred, tick } from "./helpers/async.js";
 
-function makeHarness({ collectCookiesImpl, helperRequestImpl, isIncognitoTab } = {}) {
+function makeHarness({ collectCookiesImpl, helperRequestImpl, resolveTabContext } = {}) {
   const tabs = new TabStore();
   let clock = 1000;
   const storage = { get: async () => ({}), set: async () => {} };
@@ -34,7 +34,7 @@ function makeHarness({ collectCookiesImpl, helperRequestImpl, isIncognitoTab } =
     downloads,
     helper,
     collectCookies,
-    isIncognitoTab,
+    resolveTabContext,
     randomUUID: () => `dl-${++uuidSeq}`,
   });
 
@@ -236,7 +236,9 @@ test("clear aborts in-flight cookie preparation so helper download is not sent a
 });
 
 test("startDownload records private-window downloads as incognito and retry keeps the flag", async () => {
-  const { downloads, controller, addReadyItem } = makeHarness({ isIncognitoTab: async (tabId) => tabId === 9 });
+  const { downloads, controller, addReadyItem } = makeHarness({
+    resolveTabContext: async (tabId) => ({ cookieStoreId: null, incognito: tabId === 9 }),
+  });
   const url = "https://vimeo.com/600";
   addReadyItem(9, url);
   addReadyItem(1, url);
@@ -250,6 +252,35 @@ test("startDownload records private-window downloads as incognito and retry keep
 
   const normal = await controller.startDownload(1, url, null);
   assert.equal(normal.incognito, false);
+});
+
+test("startDownload defaults incognito to false when resolveTabContext fails or returns non-boolean", async () => {
+  const url = "https://vimeo.com/601";
+
+  const rejected = makeHarness({
+    resolveTabContext: async () => {
+      throw new Error("tab lookup failed");
+    },
+  });
+  rejected.addReadyItem(1, url);
+  const d1 = await rejected.controller.startDownload(1, url, null);
+  assert.equal(d1.incognito, false);
+
+  const threwSync = makeHarness({
+    resolveTabContext: () => {
+      throw new Error("sync failure");
+    },
+  });
+  threwSync.addReadyItem(1, url);
+  const d2 = await threwSync.controller.startDownload(1, url, null);
+  assert.equal(d2.incognito, false);
+
+  const nonBoolean = makeHarness({
+    resolveTabContext: async () => ({ cookieStoreId: "1", incognito: null }),
+  });
+  nonBoolean.addReadyItem(1, url);
+  const d3 = await nonBoolean.controller.startDownload(1, url, null);
+  assert.equal(d3.incognito, false);
 });
 
 test("createDownloadController records cookieStoreId/incognito; a retry after the store closed falls back to the worker's own profile", async () => {
