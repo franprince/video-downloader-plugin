@@ -102,9 +102,11 @@ class PinnedTransportTest(unittest.TestCase):
                 kwargs = {"context": context} if scheme == "https" else {}
                 conn = conn_cls("cdn.example", 443 if scheme == "https" else 80,
                                 pinned_addrs=("93.184.216.34",), **kwargs)
-                with mock.patch("bvd.netguard.socket.create_connection", return_value=raw_sock):
-                    with self.assertRaises(OSError) as cm:
-                        conn.connect()
+                with (
+                    mock.patch("bvd.netguard.socket.create_connection", return_value=raw_sock),
+                    self.assertRaises(OSError) as cm,
+                ):
+                    conn.connect()
                 self.assertEqual(cm.exception.errno, errno.EINVAL)
                 if scheme == "https":
                     context.wrap_socket.assert_not_called()

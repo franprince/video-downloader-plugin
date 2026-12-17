@@ -40,9 +40,9 @@ class RevealTest(unittest.TestCase):
             with (
                 mock.patch("bvd.reveal.subprocess.run", side_effect=subprocess.CalledProcessError(1, "gdbus")),
                 mock.patch("bvd.reveal.subprocess.Popen") as popen_mock,
+                self.assertRaises(ValueError) as ctx,
             ):
-                with self.assertRaises(ValueError) as ctx:
-                    reveal(bad_path)
+                reveal(bad_path)
             self.assertEqual(str(ctx.exception), "Parent folder not found.")
             self.assertNotIn(str(canary), str(ctx.exception))
             self.assertNotIn("[Errno", str(ctx.exception))
@@ -55,9 +55,9 @@ class RevealTest(unittest.TestCase):
             with (
                 mock.patch("bvd.reveal.subprocess.run", side_effect=subprocess.CalledProcessError(1, "gdbus")),
                 mock.patch("bvd.reveal.subprocess.Popen") as popen_mock,
+                self.assertRaises(ValueError) as ctx,
             ):
-                with self.assertRaises(ValueError) as ctx:
-                    reveal(bad_path)
+                reveal(bad_path)
             self.assertEqual(str(ctx.exception), "Parent folder not found.")
             self.assertNotIn(str(bad_path.parent), str(ctx.exception))
             self.assertNotIn("[Errno", str(ctx.exception))
@@ -73,9 +73,9 @@ class RevealTest(unittest.TestCase):
             with (
                 mock.patch("bvd.reveal.subprocess.run", side_effect=gdbus_err),
                 mock.patch("bvd.reveal.subprocess.Popen", side_effect=xdg_err),
+                self.assertRaises(RuntimeError) as ctx,
             ):
-                with self.assertRaises(RuntimeError) as ctx:
-                    reveal(target)
+                reveal(target)
             self.assertEqual(str(ctx.exception), "Could not open file manager.")
             self.assertNotIn("[Errno", str(ctx.exception))
             self.assertNotIn("xdg-open", str(ctx.exception))
