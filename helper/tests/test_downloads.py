@@ -364,9 +364,8 @@ class DownloadManagerTest(unittest.TestCase):
             ["d1"],
         ]
         for bad_id in invalid_ids:
-            with self.subTest(download_id=bad_id):
-                with self.assertRaises(ValueError):
-                    self.start("dl-ok", download_id=bad_id)
+            with self.subTest(download_id=bad_id), self.assertRaises(ValueError):
+                self.start("dl-ok", download_id=bad_id)
 
         with self.assertRaises(ValueError):
             self.manager.start({"url": "https://vimeo.com/1", "kind": "site", "title": "NoId"})
