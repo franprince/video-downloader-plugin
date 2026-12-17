@@ -1,5 +1,6 @@
 """Run yt-dlp downloads, report progress, and support cancelling."""
 
+import contextlib
 import errno
 import logging
 import os
@@ -115,10 +116,8 @@ class DownloadManager:
         for process in processes:
             remaining = deadline - time.monotonic()
             if remaining > 0:
-                try:
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    pass
         for process in processes:
             if process.poll() is None:
                 signal_process_group(process, signal.SIGKILL)

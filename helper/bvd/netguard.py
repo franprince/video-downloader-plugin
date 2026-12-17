@@ -1,6 +1,7 @@
 """Network target guard: allow only http(s) URLs that resolve to public IP addresses."""
 
 from collections import OrderedDict
+import contextlib
 import errno
 import ipaddress
 import os
@@ -221,14 +222,10 @@ def validate_public_url(
 
 
 def abort_socket(sock: socket.socket) -> None:
-    try:
+    with contextlib.suppress(OSError):
         sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
+    with contextlib.suppress(OSError):
         sock.close()
-    except OSError:
-        pass
 
 
 _FAILED_ADDRS_LOCK = threading.Lock()
@@ -553,10 +550,8 @@ def connect_pinned_with_addr(
                 if entry is None:
                     continue
                 if selector is not None:
-                    try:
+                    with contextlib.suppress(KeyError, ValueError):
                         selector.unregister(ready_sock)
-                    except (KeyError, ValueError):
-                        pass
                 idx, addr = entry
                 try:
                     err_code = ready_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
@@ -581,10 +576,8 @@ def connect_pinned_with_addr(
                     next_launch_at = time.monotonic()
     finally:
         if selector is not None:
-            try:
+            with contextlib.suppress(OSError):
                 selector.close()
-            except OSError:
-                pass
         for sock in list(pending):
             abort_socket(sock)
         pending.clear()

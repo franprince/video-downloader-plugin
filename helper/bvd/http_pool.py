@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
+import contextlib
 import select
 import selectors
 import socket
@@ -25,10 +26,8 @@ class _PooledConnection(NamedTuple):
 def _close_connection(conn: Any) -> None:
     if conn is None:
         return
-    try:
+    with contextlib.suppress(OSError):
         conn.close()
-    except OSError:
-        pass
 
 
 def _is_socket_readable(sock: socket.socket) -> bool:
@@ -78,10 +77,8 @@ def _is_idle_socket_alive(sock: socket.socket) -> bool:
         except OSError:
             return False
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 sock.settimeout(prev_timeout)
-            except OSError:
-                pass
 
     return False
 
