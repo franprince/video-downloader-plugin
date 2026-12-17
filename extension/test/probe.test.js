@@ -928,3 +928,107 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
   assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
 });
+
+test("onRouteTransition clears prior-route site items and stale streams, cancels prior probes, and guards rapid transitions with navGenerations", async () => {
+  const tabs = new TabStore();
+  const pendingChecks = new Map();
+  const pendingProbes = new Map();
+  const cancelledIds = [];
+  const startedProbes = [];
+  let nextId = 1;
+
+  const helper = {
+    request(method, payload, { onId } = {}) {
+      if (method === "cancel_probe") {
+        cancelledIds.push(...payload.requestIds);
+        return Promise.resolve({});
+      }
+      assert.equal(method, "probe");
+      const id = nextId++;
+      if (onId) onId(id);
+      startedProbes.push({ id, url: payload.url, kind: payload.kind });
+      const d = deferred();
+      pendingProbes.set(payload.url, d);
+      return d.promise;
+    },
+  };
+
+  let controller;
+  controller = createProbeController({
+    tabs,
+    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper,
+    checkSite: async (tabId, frameId, url) => {
+      const d = deferred();
+      pendingChecks.set(url, d);
+      const matched = await d.promise;
+      if (matched) {
+        const item = tabs.addSite(tabId, { url, pageUrl: url, referer: null, extractor: "Youtube", frameId });
+        if (item) await controller.probe(tabId, item);
+      }
+    },
+  });
+
+  // Start an active stream probe on the prior route.
+  const priorStream = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await tick();
+  assert.deepEqual(startedProbes, [{ id: 1, url: STREAM_1, kind: "stream" }]);
+
+  // Rapid route transition 1 -> 2.
+  const nav1 = controller.onRouteTransition({ tabId: 1, frameId: 0, url: SITE_B });
+  assert.deepEqual(cancelledIds, [1]);
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  pendingProbes.get(STREAM_1).reject(new Error("Probe cancelled"));
+  await priorStream;
+
+  const nav2 = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+
+  // A new-route stream arrives and is deferred behind a temporary site item while nav1/nav2 are in-flight.
+  const newStream = tabs.addStream(1, { kind: "hls", url: STREAM_2, size: null, headers: {}, pageUrl: OTHER_PAGE, title: "New" });
+  tabs.setDeferred(1, newStream.key, true);
+
+  // Superseded nav1 resolves with no match: monotonic navGenerations must prevent premature flush.
+  pendingChecks.get(SITE_B).resolve(false);
+  await nav1;
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+  assert.equal(startedProbes.length, 1);
+
+  // Latest nav2 resolves with no match: flushes deferred new-route stream once.
+  pendingChecks.get(OTHER_PAGE).resolve(false);
+  await tick();
+  assert.equal(startedProbes.length, 2);
+  assert.equal(startedProbes[1].url, STREAM_2);
+  pendingProbes.get(STREAM_2).resolve({ info: okInfo({ title: "New" }) });
+  await nav2;
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+});
+
+test("onRouteTransition on a subframe clears only that subframe's site items and preserves main-frame and sibling items", async () => {
+  const checked = [];
+  const { tabs, controller } = makeHarness({
+    checkSiteImpl: async ({ tabs: store, tabId, frameId, url }) => {
+      checked.push({ tabId, frameId, url });
+      store.addSite(tabId, { url, pageUrl: SITE_A, referer: SITE_A, extractor: "Vimeo", frameId });
+    },
+  });
+
+  const embedA = "https://player.vimeo.com/video/1";
+  const embedB = "https://player.vimeo.com/video/2";
+  const embedSibling = "https://player.vimeo.com/video/3";
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube", frameId: 0 });
+  tabs.addSite(1, { url: embedA, pageUrl: SITE_A, referer: SITE_A, extractor: "Vimeo", frameId: 5 });
+  tabs.addSite(1, { url: embedSibling, pageUrl: SITE_A, referer: SITE_A, extractor: "Vimeo", frameId: 9 });
+
+  await controller.onRouteTransition({ tabId: 1, frameId: 5, url: embedB });
+
+  assert.deepEqual(checked, [{ tabId: 1, frameId: 5, url: embedB }]);
+  assert.equal(tabs.get(1, embedA), undefined);
+  assert.ok(tabs.get(1, embedB));
+  assert.equal(tabs.get(1, embedB).frameId, 5);
+  assert.ok(tabs.get(1, SITE_A));
+  assert.ok(tabs.get(1, embedSibling));
+});
+

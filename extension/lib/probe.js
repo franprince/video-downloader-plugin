@@ -28,6 +28,7 @@ export function createProbeController({
   maxConcurrentGlobal = MAX_CONCURRENT_PROBES_GLOBAL,
 }) {
   const navGenerations = new Map(); // tabId -> number
+  let nextNavGen = 1;
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
     maxConcurrentGlobal,
@@ -112,10 +113,26 @@ export function createProbeController({
     if (tabs.get(d.tabId, d.url)) return; // same video, nothing changed
     let navGen = null;
     if (d.frameId === 0) {
-      navGen = (navGenerations.get(d.tabId) ?? 0) + 1;
+      navGen = nextNavGen++;
       navGenerations.set(d.tabId, navGen);
       cancelTab(d.tabId, { source: "site" });
       tabs.resetSite(d.tabId);
+    }
+    await checkSite(d.tabId, d.frameId, d.url);
+    if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
+      await flushDeferredStreams(d.tabId);
+    }
+  }
+
+  async function onRouteTransition(d) {
+    let navGen = null;
+    if (d.frameId === 0) {
+      cancelTab(d.tabId);
+      navGen = nextNavGen++;
+      navGenerations.set(d.tabId, navGen);
+      tabs.resetRoute(d.tabId);
+    } else {
+      tabs.resetFrame(d.tabId, d.frameId);
     }
     await checkSite(d.tabId, d.frameId, d.url);
     if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
@@ -141,6 +158,7 @@ export function createProbeController({
   return {
     onStreamFound,
     onHistoryStateUpdated,
+    onRouteTransition,
     flushDeferredStreams,
     probe,
     reprobeAll,

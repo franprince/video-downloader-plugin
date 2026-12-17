@@ -123,9 +123,9 @@ export class TabStore {
     return this._add(tabId, baseItem({ key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "" }));
   }
 
-  addSite(tabId, { url, pageUrl, referer, extractor, title } = {}) {
+  addSite(tabId, { url, pageUrl, referer, extractor, title, frameId = 0 } = {}) {
     return this._add(tabId, baseItem({
-      key: url, source: "site", kind: "site", url, pageUrl, referer, extractor,
+      key: url, source: "site", kind: "site", url, pageUrl, referer, extractor, frameId,
       title: initialSiteTitle(title, url),
     }));
   }
@@ -205,6 +205,50 @@ export class TabStore {
     }
     if (tab.items.size === 0) this._tabs.delete(tabId);
     if (removed) this._changed(tabId);
+  }
+
+  // Clears site items belonging to a specific frame (e.g. a subframe navigating independently).
+  resetFrame(tabId, frameId) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return;
+    let removed = false;
+    for (const [key, item] of tab.items) {
+      if (item.source === "site" && item.frameId === frameId) {
+        tab.items.delete(key);
+        removed = true;
+      }
+    }
+    if (tab.items.size === 0) this._tabs.delete(tabId);
+    if (removed) this._changed(tabId);
+  }
+
+  // A main-frame SPA route transition: clears prior-route site items and stale streams.
+  resetRoute(tabId) {
+    this.reset(tabId);
+  }
+
+  // Updates stored pageUrl metadata after a cosmetic main-frame URL rewrite.
+  updatePageUrl(tabId, pageUrl) {
+    if (!pageUrl) return;
+    const tab = this._tabs.get(tabId);
+    if (!tab) return;
+    for (const item of tab.items.values()) {
+      item.pageUrl = pageUrl;
+    }
+  }
+
+  getFrameUrl(tabId, frameId = 0) {
+    const tab = this._tabs.get(tabId);
+    if (!tab) return null;
+    for (const item of tab.items.values()) {
+      if (item.source === "site" && item.frameId === frameId) return item.url;
+    }
+    if (frameId === 0) {
+      for (const item of tab.items.values()) {
+        if (item.pageUrl) return item.pageUrl;
+      }
+    }
+    return null;
   }
 
   removeTab(tabId) {

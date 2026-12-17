@@ -7,6 +7,7 @@ import { DownloadStore, resolveDownloadHeight } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
+import { createNavigationController } from "./lib/navigation.js";
 import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
@@ -146,33 +147,23 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 });
 
 chrome.webNavigation.onCommitted.addListener((d) => {
-  if (d.frameId === 0) {
-    thumbnailCache.clear(d.tabId);
-    matchScheduler.cancelTab(d.tabId);
-    probeController.cancelTab(d.tabId);
-    tabs.reset(d.tabId);
-  }
-  checkSite(d.tabId, d.frameId, d.url);
+  navigationController.onCommitted(d);
 });
 
-// Same-document navigations (YouTube moving between videos without a page load).
+// Same-document navigations (SPA history updates and hash-route transitions).
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  if (d.frameId === 0 && !tabs.get(d.tabId, d.url)) {
-    thumbnailCache.clear(d.tabId);
-    matchScheduler.cancelTab(d.tabId);
-    probeController.cancelTab(d.tabId, { source: "site" });
-  }
-  probeController.onHistoryStateUpdated(d);
+  navigationController.onHistoryStateUpdated(d);
+});
+
+chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => {
+  navigationController.onReferenceFragmentUpdated(d);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   badge.clear(tabId);
-  thumbnailCache.clear(tabId);
   cookieStoreCache.clear(tabId);
   activeTabs.onTabRemoved(tabId);
-  matchScheduler.cancelTab(tabId);
-  probeController.cancelTab(tabId);
-  tabs.removeTab(tabId);
+  navigationController.onTabRemoved(tabId);
 });
 
 // ---------------------------------------------------------------- probing
@@ -204,6 +195,15 @@ const probeController = createProbeController({
   helper,
   checkSite,
 });
+
+const navigationController = createNavigationController({
+  tabs,
+  thumbnailCache,
+  matchScheduler,
+  probeController,
+  checkSite,
+});
+globalThis.bvd.navigationController = navigationController;
 
 function probe(tabId, item, options) {
   return probeController.probe(tabId, item, options);
