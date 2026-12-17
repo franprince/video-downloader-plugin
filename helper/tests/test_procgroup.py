@@ -9,6 +9,7 @@ from unittest import mock
 
 from bvd.procgroup import (
     escalate_kill,
+    escalate_kill_all,
     is_process_group_alive,
     release_process_group,
     signal_process_group,
@@ -251,6 +252,123 @@ class TerminateProcessGroupTest(unittest.TestCase):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
             proc.communicate()
+
+
+class EscalateKillAllTest(unittest.TestCase):
+    def test_empty_processes_returns_without_sleeping_or_signaling(self):
+        with mock.patch("time.sleep") as sleep, mock.patch("os.killpg") as killpg:
+            escalate_kill_all([], 1.0, wait_after_kill=True)
+        sleep.assert_not_called()
+        killpg.assert_not_called()
+
+    def test_zero_grace_kills_live_groups_immediately_without_sleeping(self):
+        proc1 = mock.Mock(pid=11111)
+        proc1.poll.return_value = None
+        proc2 = mock.Mock(pid=22222)
+        proc2.poll.return_value = 0
+        with mock.patch("time.sleep") as sleep, mock.patch("os.killpg") as killpg:
+            escalate_kill_all([proc1, proc2], 0, wait_after_kill=False)
+        sleep.assert_not_called()
+        proc1.wait.assert_not_called()
+        proc2.wait.assert_not_called()
+        killpg.assert_called_once_with(11111, signal.SIGKILL)
+
+    def test_wait_after_kill_controls_process_reaping(self):
+        proc1 = mock.Mock(pid=11111)
+        proc1.poll.return_value = None
+        proc2 = mock.Mock(pid=22222)
+        proc2.poll.return_value = None
+        with mock.patch("os.killpg") as killpg:
+            escalate_kill_all((p for p in (proc1, proc2)), 0, wait_after_kill=True)
+        self.assertEqual(
+            killpg.call_args_list,
+            [mock.call(11111, signal.SIGKILL), mock.call(22222, signal.SIGKILL)],
+        )
+        proc1.wait.assert_called_once_with()
+        proc2.wait.assert_called_once_with()
+
+    def test_escalates_multiple_sigterm_ignoring_processes_with_shared_deadline(self):
+        script = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+            for _ in range(2)
+        ]
+        try:
+            for proc in procs:
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+                signal_process_group(proc, signal.SIGTERM)
+            started = time.monotonic()
+            escalate_kill_all(procs, 0.25, wait_after_kill=True)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.2)
+            self.assertLess(elapsed, 0.45, f"expected shared parallel deadline, took {elapsed:.3f}s")
+            for proc in procs:
+                self.assertEqual(proc.poll(), -signal.SIGKILL)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                proc.communicate()
+
+    def test_kills_surviving_children_after_leaders_exit_in_parallel(self):
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", _LEADER_EXITS_CHILD_IGNORES_SIGTERM],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+            for _ in range(2)
+        ]
+        child_pids: list[int] = []
+        try:
+            for proc in procs:
+                child_pids.append(int(proc.stdout.readline().strip()))
+                signal_process_group(proc, signal.SIGTERM)
+            started = time.monotonic()
+            with mock.patch("os.killpg", wraps=os.killpg) as killpg:
+                escalate_kill_all(procs, 0.25, wait_after_kill=True)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.2)
+            self.assertLess(elapsed, 0.45, f"expected shared parallel deadline, took {elapsed:.3f}s")
+            for proc in procs:
+                self.assertEqual(proc.poll(), 0)
+            for child_pid in child_pids:
+                self.assertTrue(_wait_pid_dead(child_pid), f"child {child_pid} survived escalate_kill_all")
+            sigkills = {c.args[0] for c in killpg.call_args_list if c.args[1] == signal.SIGKILL}
+            self.assertEqual(sigkills, {p.pid for p in procs})
+        finally:
+            for child_pid in child_pids:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            for proc in procs:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                proc.communicate()
 
 
 if __name__ == "__main__":

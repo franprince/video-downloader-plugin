@@ -1,11 +1,13 @@
 """Shared process-group termination helpers for yt-dlp subprocesses."""
 
+import contextlib
 import os
 import signal
 import subprocess
 import threading
 import time
 import weakref
+from collections.abc import Iterable
 
 _GROUP_POLL_INTERVAL = 0.02
 
@@ -62,6 +64,26 @@ def signal_process_group(process: subprocess.Popen, sig: int) -> None:
         _mark_group_dead(process)
 
 
+def _poll_and_kill_surviving_groups(
+    processes: Iterable[subprocess.Popen],
+    deadline: float,
+    *,
+    check_leader: bool,
+) -> None:
+    def _is_alive(process: subprocess.Popen) -> bool:
+        return (check_leader and process.poll() is None) or is_process_group_alive(process)
+
+    alive = [p for p in processes if _is_alive(p)]
+    while alive:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_GROUP_POLL_INTERVAL, remaining))
+        alive = [p for p in alive if _is_alive(p)]
+    for process in alive:
+        signal_process_group(process, signal.SIGKILL)
+
+
 def escalate_kill(process: subprocess.Popen, grace_seconds: float, *, wait_after_kill: bool = False) -> None:
     _can_signal_group(process)
     deadline = time.monotonic() + grace_seconds
@@ -72,12 +94,30 @@ def escalate_kill(process: subprocess.Popen, grace_seconds: float, *, wait_after
         if wait_after_kill:
             process.wait()
         return
-    while is_process_group_alive(process):
+    _poll_and_kill_surviving_groups((process,), deadline, check_leader=False)
+
+
+def escalate_kill_all(
+    processes: Iterable[subprocess.Popen],
+    grace_seconds: float,
+    *,
+    wait_after_kill: bool = False,
+) -> None:
+    process_list = list(processes)
+    if not process_list:
+        return
+    for process in process_list:
+        _can_signal_group(process)
+    deadline = time.monotonic() + grace_seconds
+    for process in process_list:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            signal_process_group(process, signal.SIGKILL)
-            break
-        time.sleep(min(_GROUP_POLL_INTERVAL, remaining))
+        if remaining > 0:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=remaining)
+    _poll_and_kill_surviving_groups(process_list, deadline, check_leader=True)
+    if wait_after_kill:
+        for process in process_list:
+            process.wait()
 
 
 def release_process_group(process: subprocess.Popen) -> None:
