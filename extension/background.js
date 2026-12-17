@@ -228,9 +228,17 @@ tabs.onChange((tabId) => {
 
 // ---------------------------------------------------------------- downloads
 
-function startDownload(tabId, key, height) {
+async function startDownload(tabId, key, height) {
   const item = tabs.get(tabId, key);
   if (!item?.info) return;
+  let incognito = false;
+  if (tabId != null) {
+    try {
+      incognito = Boolean((await chrome.tabs.get(tabId))?.incognito);
+    } catch {
+      incognito = false;
+    }
+  }
   const request = {
     downloadId: crypto.randomUUID(),
     ...requestFields(item),
@@ -242,7 +250,7 @@ function startDownload(tabId, key, height) {
     useCookies: !!item.info.useCookies,
   };
   const displayHeight = resolveDownloadHeight(item, height);
-  downloads.create({ item, tabId, height: displayHeight, request });
+  downloads.create({ item, tabId, height: displayHeight, incognito, request });
   launch(request, tabId);
 }
 
@@ -265,7 +273,13 @@ function retry(downloadId) {
     key: old.itemKey, title: old.title, thumbnail: old.thumbnail,
     info: { title: old.title, thumbnail: old.thumbnail, duration: old.duration },
   };
-  downloads.replace(downloadId, { item, tabId: old.tabId, height: old.height, request });
+  downloads.replace(downloadId, {
+    item,
+    tabId: old.tabId,
+    height: old.height,
+    incognito: Boolean(old.incognito),
+    request,
+  });
   launch(request, old.tabId);
 }
 
@@ -339,6 +353,14 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // ---------------------------------------------------------------- start
 
-downloads.load().catch((e) => console.error("loading downloads failed", e));
-activeTabs.syncActiveTabs().catch(() => {});
-startHelper();
+async function start() {
+  try {
+    await downloads.load();
+  } catch (e) {
+    console.error("loading downloads failed", e);
+  }
+  activeTabs.syncActiveTabs().catch(() => {});
+  startHelper();
+}
+
+start();
