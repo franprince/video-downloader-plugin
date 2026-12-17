@@ -5,13 +5,14 @@ import { HelperClient } from "../lib/helper.js";
 class FakePort {
   constructor() {
     this.sent = [];
+    this.disconnected = 0;
     this.messageListeners = [];
     this.disconnectListeners = [];
     this.onMessage = { addListener: (fn) => this.messageListeners.push(fn) };
     this.onDisconnect = { addListener: (fn) => this.disconnectListeners.push(fn) };
   }
   postMessage(msg) { this.sent.push(msg); }
-  disconnect() {}
+  disconnect() { this.disconnected++; }
   reply(msg) { this.messageListeners.forEach((fn) => fn(msg)); }
   drop() { this.disconnectListeners.forEach((fn) => fn(this)); }
   last() { return this.sent.at(-1); }
@@ -19,7 +20,7 @@ class FakePort {
 
 const HELLO = { ok: true, version: 1, ytDlp: "2026.08.19", ffmpeg: true, node: true, downloadDir: "/home/fran/Descargas" };
 
-function setup({ reconnectDelays } = {}) {
+function setup({ reconnectDelays, connect } = {}) {
   const ports = [];
   const timers = [];
   let nextTimerId = 1;
@@ -27,7 +28,12 @@ function setup({ reconnectDelays } = {}) {
   let clock = 0;
   const client = new HelperClient({
     now: () => clock,
-    connect: () => { const p = new FakePort(); ports.push(p); return p; },
+    connect: () => {
+      if (connect) return connect(ports);
+      const p = new FakePort();
+      ports.push(p);
+      return p;
+    },
     lastError: () => error,
     setTimeout: (fn, delay) => {
       const entry = { id: nextTimerId++, fn, delay, cancelled: false };
@@ -342,4 +348,166 @@ test("a helper uninstalled after it ran shows the install hint instead of retryi
   assert.equal(client.status.status, "missing");
   assert.equal(client.status.fix, "./install.sh");
   assert.equal(pendingTimers().length, 0);
+});
+
+test("synchronous postMessage throw rejects and removes entry from pending", async () => {
+  const { client, ports } = await started();
+  const origPost = ports[0].postMessage.bind(ports[0]);
+  ports[0].postMessage = () => { throw new Error("Attempting to use a disconnected port object"); };
+
+  await assert.rejects(
+    client.request("probe", { url: "https://a/1" }),
+    { message: "Attempting to use a disconnected port object" },
+  );
+  assert.equal(client._pending.size, 0);
+
+  ports[0].postMessage = origPost;
+  const next = client.request("match", { url: "https://a/2" });
+  ports[0].reply({ id: ports[0].last().id, ok: true, extractor: "ok" });
+  assert.equal((await next).extractor, "ok");
+  assert.equal(client._pending.size, 0);
+});
+
+test("synchronous connect throw on initial start transitions to missing without retry", async () => {
+  const { client, pendingTimers } = setup({
+    connect: () => { throw new Error("Native messaging unavailable"); },
+  });
+  const statuses = [];
+  client.onStatus((s) => statuses.push(s.status));
+
+  await assert.rejects(client.start(), { message: "Native messaging unavailable" });
+  assert.deepEqual(client.status, {
+    status: "missing",
+    message: "The helper isn't installed or didn't start (Native messaging unavailable).",
+    fix: "./install.sh",
+  });
+  assert.equal(pendingTimers().length, 0);
+  assert.deepEqual(statuses, ["connecting", "missing"]);
+});
+
+test("synchronous connect throw during auto-reconnect continues backoff and reaches stopped", async () => {
+  let failConnect = false;
+  const { client, ports, setError, pendingTimers, runNextTimer } = setup({
+    connect: (list) => {
+      if (failConnect) throw new Error("connect failed");
+      const p = new FakePort();
+      list.push(p);
+      return p;
+    },
+  });
+  const hello = client.start();
+  ports[0].reply({ id: ports[0].last().id, ...HELLO });
+  await hello;
+
+  setError("Native host has exited.");
+  ports[0].drop();
+  assert.equal(client.status.status, "reconnecting");
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 1000);
+
+  failConnect = true;
+  runNextTimer();
+  await Promise.resolve();
+  assert.deepEqual(client.status, {
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (connect failed).",
+    fix: null,
+  });
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 2000);
+
+  runNextTimer();
+  await Promise.resolve();
+  assert.equal(client.status.status, "reconnecting");
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 4000);
+
+  runNextTimer();
+  await Promise.resolve();
+  assert.equal(pendingTimers().length, 0);
+  assert.deepEqual(client.status, {
+    status: "stopped",
+    message: "The helper stopped unexpectedly (connect failed).",
+    fix: null,
+  });
+});
+
+test("ok:false hello reply on open port disconnects port and transitions to missing", async () => {
+  const { client, ports, pendingTimers } = setup();
+  const hello = client.start();
+  ports[0].reply({ id: ports[0].last().id, ok: false, error: "unsupported version" });
+
+  await assert.rejects(hello, (err) => err.message === "unsupported version" && err.reply?.ok === false);
+  assert.equal(ports[0].disconnected, 1);
+  assert.equal(client._port, null);
+  assert.deepEqual(client.status, {
+    status: "missing",
+    message: "The helper isn't installed or didn't start (unsupported version).",
+    fix: "./install.sh",
+  });
+  assert.equal(pendingTimers().length, 0);
+});
+
+test("ok:false hello reply during auto-reconnect disconnects port and continues backoff", async () => {
+  const { client, ports, setError, pendingTimers, runNextTimer } = await started();
+  setError("Native host has exited.");
+  ports[0].drop();
+  assert.equal(pendingTimers()[0].delay, 1000);
+
+  runNextTimer();
+  assert.equal(ports.length, 2);
+  ports[1].reply({ id: ports[1].last().id, ok: false, error: "handshake failed" });
+  await Promise.resolve();
+  assert.equal(ports[1].disconnected, 1);
+  assert.equal(client._port, null);
+  assert.deepEqual(client.status, {
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (handshake failed).",
+    fix: null,
+  });
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 2000);
+
+  runNextTimer();
+  assert.equal(ports.length, 3);
+  ports[2].reply({ id: ports[2].last().id, ...HELLO });
+  await Promise.resolve();
+  assert.deepEqual(client.status, { status: "ok", message: null, fix: null });
+});
+
+test("port.disconnect throwing during _open error cleanup still transitions status and rethrows original error", async () => {
+  const { client, ports, pendingTimers } = setup();
+  const hello = client.start();
+  ports[0].disconnect = () => { throw new Error("disconnect boom"); };
+  ports[0].reply({ id: ports[0].last().id, ok: false, error: "bad hello" });
+
+  await assert.rejects(hello, { message: "bad hello" });
+  assert.equal(client._port, null);
+  assert.deepEqual(client.status, {
+    status: "missing",
+    message: "The helper isn't installed or didn't start (bad hello).",
+    fix: "./install.sh",
+  });
+  assert.equal(pendingTimers().length, 0);
+});
+
+test("overlapping start() during a failing hello does not clobber newer port or status", async () => {
+  const { client, ports } = setup();
+  const statuses = [];
+  client.onStatus((s) => statuses.push(s.status));
+
+  const first = client.start();
+  const firstId = ports[0].last().id;
+  ports[0].reply({ id: firstId, ok: false, error: "stale failure" });
+  const second = client.start();
+
+  await assert.rejects(first, { message: "stale failure" });
+  assert.equal(ports[1].disconnected, 0);
+  assert.equal(client.status.status, "connecting");
+  assert.deepEqual(statuses, ["connecting", "connecting"]);
+
+  ports[1].reply({ id: ports[1].last().id, ...HELLO });
+  await second;
+  assert.equal(client.status.status, "ok");
+  assert.deepEqual(statuses, ["connecting", "connecting", "ok"]);
 });

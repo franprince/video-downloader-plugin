@@ -75,16 +75,31 @@ export class HelperClient {
     if (!reconnecting) {
       this._setStatus({ status: "connecting", message: null, fix: null });
     }
-    const port = this._connect();
-    this._port = port;
-    port.onMessage.addListener((msg) => {
-      if (port === this._port) this._onMessage(msg);
-    });
-    port.onDisconnect.addListener(() => {
-      if (port === this._port) this._onDisconnect();
-    });
+    let port = null;
+    let hello;
+    try {
+      port = this._connect();
+      this._port = port;
+      port.onMessage.addListener((msg) => {
+        if (port === this._port) this._onMessage(msg);
+      });
+      port.onDisconnect.addListener(() => {
+        if (port === this._port) this._onDisconnect();
+      });
 
-    const hello = await this.request("hello", {});
+      hello = await this.request("hello", {});
+    } catch (err) {
+      if (port === null || port === this._port) {
+        this._port = null;
+        if (port) {
+          try {
+            port.disconnect();
+          } catch {}
+        }
+        this._onDisconnect(err?.message);
+      }
+      throw err;
+    }
     if (port !== this._port) return hello;
     this._hasConnected = true;
     this._connectedAt = this._now();
@@ -107,7 +122,12 @@ export class HelperClient {
     if (onId) onId(id);
     return new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject });
-      this._port.postMessage({ id, type, ...fields });
+      try {
+        this._port.postMessage({ id, type, ...fields });
+      } catch (err) {
+        this._pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -128,9 +148,9 @@ export class HelperClient {
     }
   }
 
-  _onDisconnect() {
+  _onDisconnect(reason) {
     // chrome.runtime.lastError is only readable inside this callback.
-    const reason = this._lastError() || "the helper exited";
+    reason = reason || this._lastError() || "the helper exited";
     this._cancelReconnect();
     this._port = null;
     this._rejectAll(`Helper stopped: ${reason}`);
