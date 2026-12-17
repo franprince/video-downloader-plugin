@@ -22,40 +22,97 @@ function okInfo(extra = {}) {
   };
 }
 
-function makeHarness({ checkSiteImpl, probeImpl, tabUrl = SITE_A, tabTitle = "Page" } = {}) {
+function makeHarness({
+  checkSiteImpl,
+  probeImpl,
+  tabUrl = SITE_A,
+  tabTitle = "Page",
+  getTab,
+  addThumbnail,
+  collectCookies,
+  checkSite,
+  helper: customHelper,
+  activeTabs,
+  maxConcurrentPerTab,
+  maxConcurrentGlobal,
+  deferredProbes = false,
+  onProbe,
+} = {}) {
   const tabs = new TabStore();
   const thumbnails = [];
   const cookieCalls = [];
   const probeCalls = [];
+  const pendingProbes = new Map();
+  const pendingMatches = new Map();
+  const startedProbes = [];
+  const cancelledIds = [];
+  let nextId = 1;
 
-  const helper = {
-    async request(method, payload) {
+  const helper = customHelper ?? {
+    request(method, payload, { onId } = {}) {
+      if (deferredProbes) {
+        if (method === "cancel_probe") {
+          cancelledIds.push(...payload.requestIds);
+          return Promise.resolve({});
+        }
+        if (method === "match") {
+          const d = deferred();
+          pendingMatches.set(payload.url, d);
+          return d.promise;
+        }
+        assert.equal(method, "probe");
+        const id = nextId++;
+        if (onId) onId(id);
+        probeCalls.push(payload);
+        startedProbes.push({ id, url: payload.url, kind: payload.kind, priority: payload.priority });
+        if (onProbe) onProbe(payload);
+        const d = deferred();
+        pendingProbes.set(payload.url, d);
+        return d.promise;
+      }
       assert.equal(method, "probe");
       probeCalls.push(payload);
-      if (probeImpl) return probeImpl(payload);
-      return { info: okInfo({ title: payload.title || "Video" }) };
+      if (onProbe) onProbe(payload);
+      if (probeImpl) return Promise.resolve(probeImpl(payload));
+      return Promise.resolve({ info: okInfo({ title: payload.title || "Video" }) });
     },
   };
 
   let controller;
-  controller = createProbeController({
+  const controllerOpts = {
     tabs,
-    getTab: async () => ({ url: tabUrl, title: tabTitle }),
-    addThumbnail: async (tabId, key) => {
+    getTab: getTab ?? (async () => ({ url: tabUrl, title: tabTitle })),
+    addThumbnail: addThumbnail ?? (async (tabId, key) => {
       thumbnails.push([tabId, key]);
       tabs.setItemMeta(tabId, key, { thumbnail: "https://cdn.example.com/thumb.jpg" });
-    },
-    collectCookies: async (req) => {
+    }),
+    collectCookies: collectCookies ?? (async (req) => {
       cookieCalls.push(req);
       return [];
-    },
+    }),
     helper,
-    checkSite: async (tabId, frameId, url) => {
+    checkSite: checkSite ?? (async (tabId, frameId, url) => {
       if (checkSiteImpl) return checkSiteImpl({ tabs, controller, tabId, frameId, url });
-    },
-  });
+    }),
+  };
+  if (activeTabs !== undefined) controllerOpts.activeTabs = activeTabs;
+  if (maxConcurrentPerTab !== undefined) controllerOpts.maxConcurrentPerTab = maxConcurrentPerTab;
+  if (maxConcurrentGlobal !== undefined) controllerOpts.maxConcurrentGlobal = maxConcurrentGlobal;
 
-  return { tabs, controller, thumbnails, cookieCalls, probeCalls };
+  controller = createProbeController(controllerOpts);
+
+  return {
+    tabs,
+    controller,
+    helper,
+    thumbnails,
+    cookieCalls,
+    probeCalls,
+    pendingProbes,
+    pendingMatches,
+    startedProbes,
+    cancelledIds,
+  };
 }
 
 test("hidden streams on a site-matched tab trigger 0 thumbnail, cookie, and probe calls", async () => {
@@ -143,7 +200,7 @@ test("onStreamFound skips duplicate URL check only when urlValidated is true", a
 test("reprobeAll skips hidden streams on site-matched tabs and reprobes only visible non-ready items", async () => {
   const { tabs, controller, probeCalls } = makeHarness();
   tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
-  tabs.setProbe(1, SITE_A, { ok: false, error: "Helper disconnected", drm: false });
+  tabs.setProbe(1, SITE_A, { ok: false, error: "DRM protected", drm: true });
   await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
   await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
 
@@ -231,35 +288,15 @@ test("setProbe with isPlaylist: true removes site item and flushes newly visible
 });
 
 test("flushed deferred streams respect per-tab concurrency cap, support cancelTab, and honor priority reprobe", async () => {
-  const tabs = new TabStore();
-  const pending = new Map();
-  const started = [];
-  const cancelledIds = [];
-  let nextId = 1;
-
-  const helper = {
-    request(method, payload, { onId } = {}) {
-      if (method === "cancel_probe") {
-        cancelledIds.push(...payload.requestIds);
-        return Promise.resolve({});
-      }
-      assert.equal(method, "probe");
-      const id = nextId++;
-      if (onId) onId(id);
-      started.push({ id, url: payload.url, priority: payload.priority });
-      return new Promise((resolve, reject) => {
-        pending.set(payload.url, { resolve, reject });
-      });
-    },
-  };
-
-  const controller = createProbeController({
+  const {
     tabs,
-    getTab: async () => ({ url: SITE_A, title: "Page" }),
+    controller,
+    pendingProbes: pending,
+    startedProbes: started,
+    cancelledIds,
+  } = makeHarness({
+    deferredProbes: true,
     addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper,
-    checkSite: async () => {},
     maxConcurrentPerTab: 2,
   });
 
@@ -299,31 +336,25 @@ test("flushed deferred streams respect per-tab concurrency cap, support cancelTa
 });
 
 test("probeStream dispatches probe without waiting for delayed addThumbnail", async () => {
-  const tabs = new TabStore();
   const events = [];
   let releaseThumbnail;
   let probeDispatched;
   const probeDispatchedPromise = new Promise((resolve) => { probeDispatched = resolve; });
 
-  const controller = createProbeController({
-    tabs,
-    getTab: async () => ({ url: OTHER_PAGE, title: "Live" }),
+  const { tabs, controller } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    tabTitle: "Live",
     addThumbnail: async (tabId, key) => {
       events.push("thumb:start");
       await new Promise((resolve) => { releaseThumbnail = resolve; });
       tabs.setItemMeta(tabId, key, { thumbnail: "https://cdn.example.com/thumb.jpg" });
       events.push("thumb:end");
     },
-    collectCookies: async () => [],
-    helper: {
-      async request(method, payload) {
-        assert.equal(method, "probe");
-        events.push("probe:dispatch");
-        probeDispatched();
-        return { info: okInfo({ title: payload.title }) };
-      },
+    probeImpl: async (payload) => {
+      events.push("probe:dispatch");
+      probeDispatched();
+      return { info: okInfo({ title: payload.title }) };
     },
-    checkSite: async () => {},
   });
 
   const foundPromise = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
@@ -342,33 +373,22 @@ test("probeStream dispatches probe without waiting for delayed addThumbnail", as
 });
 
 test("addThumbnail rejections and sync throws never block or abort probe", async () => {
-  const tabs = new TabStore();
-  const probeCalls = [];
   let callCount = 0;
 
-  const controller = createProbeController({
-    tabs,
-    getTab: async () => ({ url: OTHER_PAGE, title: "Live" }),
+  const { tabs, controller, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    tabTitle: "Live",
     addThumbnail: () => {
       callCount++;
       if (callCount === 1) return Promise.reject(new Error("Cannot access contents of url"));
       throw new Error("Unexpected sync error");
     },
-    collectCookies: async () => [],
-    helper: {
-      async request(method, payload) {
-        assert.equal(method, "probe");
-        probeCalls.push(payload.url);
-        return { info: okInfo({ title: payload.title }) };
-      },
-    },
-    checkSite: async () => {},
   });
 
   await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
   await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
 
-  assert.deepEqual(probeCalls, [STREAM_1, STREAM_2]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1, STREAM_2]);
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
   assert.equal(tabs.get(1, STREAM_1).thumbnail, null);
   assert.equal(tabs.get(1, STREAM_2).status, "ready");
@@ -498,55 +518,34 @@ test("full-tab cancelTab prevents in-flight onHistoryStateUpdated from flushing 
 });
 
 test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandoned site probes, preserve stream probes, and ignore subframe/same-URL updates", async () => {
-  const tabs = new TabStore();
-  const pendingMatches = new Map();
-  const pendingProbes = new Map();
-  const startedProbes = [];
-  const cancelledIds = [];
-  let nextId = 1;
   let currentTabUrl = SITE_A;
+  let siteMatcher;
 
-  const helper = {
-    request(method, payload, { onId } = {}) {
-      if (method === "cancel_probe") {
-        cancelledIds.push(...payload.requestIds);
-        return Promise.resolve({});
-      }
-      if (method === "match") {
-        const d = deferred();
-        pendingMatches.set(payload.url, d);
-        return d.promise;
-      }
-      assert.equal(method, "probe");
-      const id = nextId++;
-      if (onId) onId(id);
-      startedProbes.push({ id, url: payload.url, kind: payload.kind });
-      const d = deferred();
-      pendingProbes.set(payload.url, d);
-      return d.promise;
-    },
-  };
+  const {
+    tabs,
+    controller: probeController,
+    helper,
+    pendingMatches,
+    pendingProbes,
+    startedProbes,
+    cancelledIds,
+  } = makeHarness({
+    deferredProbes: true,
+    getTab: async () => ({ url: currentTabUrl, title: "Watch" }),
+    addThumbnail: async () => {},
+    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
+  });
 
   const matchScheduler = new MatchScheduler({
     runMatch: async (url) => (await helper.request("match", { url })).extractor,
   });
 
-  let probeController;
-  const siteMatcher = createSiteMatcher({
+  siteMatcher = createSiteMatcher({
     scheduler: matchScheduler,
     tabs,
     getTab: async () => ({ url: currentTabUrl, title: "Watch" }),
     queryTabs: async () => [],
     probe: (tabId, item, options) => probeController.probe(tabId, item, options),
-  });
-
-  probeController = createProbeController({
-    tabs,
-    getTab: async () => ({ url: currentTabUrl, title: "Watch" }),
-    addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper,
-    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
   });
 
   // Mirrors background.js onHistoryStateUpdated listener.
@@ -562,16 +561,22 @@ test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandone
   // Start an active stream probe on tab 1 before site navigation.
   const streamFound = probeController.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
   await tick();
-  assert.deepEqual(startedProbes, [{ id: 1, url: STREAM_1, kind: "stream" }]);
+  assert.deepEqual(
+    startedProbes.map(({ id, url, kind }) => ({ id, url, kind })),
+    [{ id: 1, url: STREAM_1, kind: "stream" }],
+  );
 
   // Navigate to SITE_A -> matches and starts active site probe (id 2).
   const navA = dispatchHistoryStateUpdated({ tabId: 1, frameId: 0, url: SITE_A });
   pendingMatches.get(SITE_A).resolve({ extractor: "Youtube" });
   await navA;
-  assert.deepEqual(startedProbes, [
-    { id: 1, url: STREAM_1, kind: "stream" },
-    { id: 2, url: SITE_A, kind: "site" },
-  ]);
+  assert.deepEqual(
+    startedProbes.map(({ id, url, kind }) => ({ id, url, kind })),
+    [
+      { id: 1, url: STREAM_1, kind: "stream" },
+      { id: 2, url: SITE_A, kind: "site" },
+    ],
+  );
 
   // Same-URL history update must NOT cancel SITE_A probe or STREAM_1 probe.
   await dispatchHistoryStateUpdated({ tabId: 1, frameId: 0, url: SITE_A });
@@ -625,33 +630,20 @@ test("rapid main-frame SPA navigations leave 0 stale site items, cancel abandone
 
 test("reprobeAll dispatches active-tab items before background-tab items while preserving batched onChange", async () => {
   const events = [];
-  const started = [];
-  const pending = new Map();
-
-  const tabs = new TabStore();
-  const helper = {
-    request(method, payload, { onId } = {}) {
-      assert.equal(method, "probe");
-      if (onId) onId(started.length + 1);
-      started.push(payload.url);
-      events.push(`probe:${payload.url}`);
-      return new Promise((resolve, reject) => {
-        pending.set(payload.url, { resolve, reject });
-      });
-    },
-  };
-
   const activeTabs = createActiveTabTracker();
-  const controller = createProbeController({
+  const {
     tabs,
-    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    controller,
+    startedProbes: started,
+    pendingProbes: pending,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
     activeTabs,
     addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper,
-    checkSite: async () => {},
     maxConcurrentPerTab: 2,
     maxConcurrentGlobal: 4,
+    onProbe: (payload) => events.push(`probe:${payload.url}`),
   });
 
   // Tabs 1, 2, 3 are background; Tab 4 is active (added last in TabStore).
@@ -675,7 +667,7 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
   assert.deepEqual(events.slice(0, firstProbeIdx), ["change:1", "change:2", "change:3", "change:4"]);
 
   // Active tab 4's items claimed the first 2 global slots; background tab 1 filled slots 3-4.
-  assert.deepEqual(started, [
+  assert.deepEqual(started.map((s) => s.url), [
     "https://cdn.example.com/t4-1.m3u8",
     "https://cdn.example.com/t4-2.m3u8",
     "https://cdn.example.com/t1-1.m3u8",
@@ -694,39 +686,19 @@ test("reprobeAll dispatches active-tab items before background-tab items while p
 });
 
 test("createProbeController coordinates with activeTabs on sync, activation, removal, clear, and manual priority bypass", async () => {
-  const tabs = new TabStore();
-  const started = [];
-  const pending = new Map();
-  const cancelledIds = [];
-  let nextId = 1;
-
-  const helper = {
-    request(method, payload, { onId } = {}) {
-      if (method === "cancel_probe") {
-        cancelledIds.push(...payload.requestIds);
-        return Promise.resolve({});
-      }
-      assert.equal(method, "probe");
-      const id = nextId++;
-      if (onId) onId(id);
-      started.push({ id, url: payload.url, priority: payload.priority });
-      return new Promise((resolve, reject) => {
-        pending.set(payload.url, { resolve, reject });
-      });
-    },
-  };
-
   const activeTabs = createActiveTabTracker({
     queryTabs: async () => [{ id: 1, windowId: 10, active: true }],
   });
-  const controller = createProbeController({
+  const {
     tabs,
-    getTab: async () => ({ url: OTHER_PAGE, title: "Page" }),
+    controller,
+    startedProbes: started,
+    cancelledIds,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
     activeTabs,
     addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper,
-    checkSite: async () => {},
     maxConcurrentPerTab: 2,
     maxConcurrentGlobal: 4,
   });
@@ -773,26 +745,14 @@ test("createProbeController coordinates with activeTabs on sync, activation, rem
 });
 
 test("onStreamFound invokes getTab once for duplicate live refreshes and zero additional times past MAX_STREAMS_PER_TAB", async () => {
-  const tabs = new TabStore();
   let getTabCalls = 0;
-  const probeCalls = [];
 
-  const controller = createProbeController({
-    tabs,
+  const { tabs, controller, probeCalls } = makeHarness({
     getTab: async () => {
       getTabCalls++;
       return { url: OTHER_PAGE, title: "Live" };
     },
     addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper: {
-      async request(method, payload) {
-        assert.equal(method, "probe");
-        probeCalls.push(payload.url);
-        return { info: okInfo({ title: payload.title }) };
-      },
-    },
-    checkSite: async () => {},
   });
 
   // Repeated refreshes of the same live stream URL call getTab only once.
@@ -818,27 +778,15 @@ test("onStreamFound invokes getTab once for duplicate live refreshes and zero ad
 });
 
 test("concurrent first-seen onStreamFound calls for the same URL store and probe only once", async () => {
-  const tabs = new TabStore();
   const pendingGetTabs = [];
-  const probeCalls = [];
 
-  const controller = createProbeController({
-    tabs,
+  const { tabs, controller, probeCalls } = makeHarness({
     getTab: () => {
       const d = deferred();
       pendingGetTabs.push(d);
       return d.promise;
     },
     addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper: {
-      async request(method, payload) {
-        assert.equal(method, "probe");
-        probeCalls.push(payload.url);
-        return { info: okInfo({ title: payload.title }) };
-      },
-    },
-    checkSite: async () => {},
   });
 
   const p1 = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {}, { urlValidated: true });
@@ -850,31 +798,19 @@ test("concurrent first-seen onStreamFound calls for the same URL store and probe
   await Promise.all([p1, p2]);
 
   assert.equal(tabs.items(1).length, 1);
-  assert.deepEqual(probeCalls, [STREAM_1]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
 });
 
 test("background onHeadersReceived gating skips pickReplayHeaders and getTab on duplicate and post-cap streams", async () => {
-  const tabs = new TabStore();
   let getTabCalls = 0;
   let pickHeadersCalls = 0;
-  const probeCalls = [];
 
-  const probeController = createProbeController({
-    tabs,
+  const { tabs, controller: probeController, probeCalls } = makeHarness({
     getTab: async () => {
       getTabCalls++;
       return { url: OTHER_PAGE, title: "Live" };
     },
     addThumbnail: async () => {},
-    collectCookies: async () => [],
-    helper: {
-      async request(method, payload) {
-        assert.equal(method, "probe");
-        probeCalls.push(payload.url);
-        return { info: okInfo({ title: payload.title }) };
-      },
-    },
-    checkSite: async () => {},
   });
 
   const requestHeaders = new Map();
@@ -927,4 +863,182 @@ test("background onHeadersReceived gating skips pickReplayHeaders and getTab on 
   assert.equal(getTabCalls, MAX_STREAMS_PER_TAB);
   assert.equal(probeCalls.length, MAX_STREAMS_PER_TAB);
   assert.equal(tabs.items(2).length, MAX_STREAMS_PER_TAB);
+});
+
+test("non-DRM site probe failure flushes and probes deferred streams once", async () => {
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      if (payload.url === SITE_A) throw new Error("Extractor failed");
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  const siteItem = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+  assert.equal(probeCalls.length, 0);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+
+  await controller.probe(1, siteItem);
+
+  assert.equal(tabs.hasSite(1), false);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_1, STREAM_2]);
+  assert.deepEqual(thumbnails, [[1, STREAM_1], [1, STREAM_2]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [SITE_A, STREAM_1, STREAM_2]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).deferred, false);
+
+  // Calling flushDeferredStreams again does not trigger duplicate probes.
+  await controller.flushDeferredStreams(1);
+  assert.equal(probeCalls.length, 3);
+});
+
+test("late-arriving stream after non-DRM site failure emits onChange and probes immediately without deferring", async () => {
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      if (payload.url === SITE_A) throw new Error("Extractor failed");
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  const siteItem = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.probe(1, siteItem);
+
+  // Zero streams: failed site item stays visible for Retry.
+  assert.deepEqual(tabs.items(1).map((i) => [i.url, i.status]), [[SITE_A, "failed"]]);
+  assert.equal(probeCalls.length, 1);
+
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  assert.ok(changed.includes(1));
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [SITE_A, STREAM_1]);
+  assert.deepEqual(tabs.items(1).map((i) => [i.url, i.status, i.deferred]), [
+    [STREAM_1, "ready", false],
+  ]);
+});
+
+test("DRM site probe failure keeps streams hidden and deferred with zero stream probes", async () => {
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      if (payload.url === SITE_A) {
+        const err = new Error("DRM protected");
+        err.reply = { drm: true };
+        throw err;
+      }
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  const siteItem = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.probe(1, siteItem);
+
+  assert.equal(tabs.hasSite(1), true);
+  assert.deepEqual(tabs.items(1).map((i) => [i.url, i.status, i.drm]), [[SITE_A, "failed", true]]);
+  assert.equal(thumbnails.length, 0);
+  assert.deepEqual(probeCalls.map((p) => p.url), [SITE_A]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+
+  // Late-arriving stream is also deferred without probing or emitting onChange.
+  const changed = [];
+  tabs.onChange((tabId) => changed.push(tabId));
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  assert.deepEqual(changed, []);
+  assert.equal(thumbnails.length, 0);
+  assert.deepEqual(probeCalls.map((p) => p.url), [SITE_A]);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+});
+
+test("multi-site tab keeps streams hidden while any site is probing or ready and falls back only after all sites fail non-DRM", async () => {
+  const pending = new Map();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    probeImpl: (payload) => {
+      if (payload.kind === "site") {
+        const d = deferred();
+        pending.set(`${payload.url}:${probeCalls.length}`, d);
+        return d.promise;
+      }
+      return Promise.resolve({ info: okInfo({ title: payload.title }) });
+    },
+  });
+
+  // Tab 1: both site items eventually fail non-DRM -> falls back only after the second fails.
+  const t1SiteA = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  const t1SiteB = tabs.addSite(1, { url: SITE_B, pageUrl: SITE_B, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  const p1A = controller.probe(1, t1SiteA);
+  const p1B = controller.probe(1, t1SiteB);
+  await tick();
+
+  // First site fails non-DRM while second site is still probing.
+  pending.get(`${SITE_A}:1`).reject(new Error("Extractor failed"));
+  await p1A;
+  assert.equal(tabs.hasSite(1), true);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [SITE_A, SITE_B]);
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(thumbnails.length, 0);
+
+  // Second site fails non-DRM -> deferred stream flushes and probes once.
+  pending.get(`${SITE_B}:2`).reject(new Error("Extractor failed"));
+  await p1B;
+  assert.equal(tabs.hasSite(1), false);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_1]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+
+  // Tab 2: first site fails non-DRM while second site succeeds -> stream stays hidden and deferred.
+  const t2SiteA = tabs.addSite(2, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  const t2SiteB = tabs.addSite(2, { url: SITE_B, pageUrl: SITE_B, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(2, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  const p2A = controller.probe(2, t2SiteA);
+  const p2B = controller.probe(2, t2SiteB);
+  await tick();
+
+  pending.get(`${SITE_B}:5`).resolve({ info: okInfo({ title: "Ready Site" }) });
+  await p2B;
+  pending.get(`${SITE_A}:4`).reject(new Error("Extractor failed"));
+  await p2A;
+
+  assert.equal(tabs.hasSite(2), true);
+  assert.deepEqual(tabs.items(2).map((i) => i.url), [SITE_A, SITE_B]);
+  assert.equal(tabs.get(2, STREAM_2).deferred, true);
+  assert.deepEqual(
+    probeCalls.filter((p) => p.kind === "stream").map((p) => p.url),
+    [STREAM_1],
+  );
+});
+
+test("reprobeAll retries a failed site that a stream hides, so it comes back after the helper does", async () => {
+  let helperUp = false;
+  const { tabs, controller, probeCalls } = makeHarness({
+    probeImpl: async (payload) => {
+      if (payload.url === SITE_A && !helperUp) throw new Error("Helper stopped: not connected");
+      return { info: okInfo({ title: payload.title }) };
+    },
+  });
+
+  const siteItem = tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Vimeo" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.probe(1, siteItem);
+  // The failed site falls back to the stream, which is probed and shown.
+  assert.equal(tabs.get(1, SITE_A).status, "failed");
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_1]);
+
+  helperUp = true;
+  const before = probeCalls.length;
+  await controller.reprobeAll();
+  assert.deepEqual(probeCalls.slice(before).map((p) => p.url), [SITE_A]);
+  assert.equal(tabs.get(1, SITE_A).status, "ready");
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [SITE_A]);
 });
