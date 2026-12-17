@@ -28,9 +28,9 @@ jobs:
       - run: npm test
       - name: Test native helper
         run: |
-          python3 -m venv "$RUNNER_TEMP/koma"
-          source "$RUNNER_TEMP/koma/bin/activate"
-          pip install yt-dlp==2026.10.21
+          /usr/bin/python3 -m pip install --target "$RUNNER_TEMP/koma" yt-dlp==2026.10.21
+          export PYTHONPATH="$RUNNER_TEMP/koma"
+          /usr/bin/python3 -c "import yt_dlp"
           python -m unittest discover -s helper/tests -t helper -v
           bash -n install.sh
   package:
