@@ -968,7 +968,7 @@ class PlaceFileTest(unittest.TestCase):
                             place_file(src, self.dl, "FailCopy")
                     self.assertEqual(ctx.exception.errno, errno.ENOSPC)
                 else:
-                    def fail_staged_link(link_src, link_dst):
+                    def fail_staged_link(link_src, _link_dst):
                         if Path(link_src).parent == self.src_dir:
                             raise OSError(errno.EXDEV, "EXDEV")
                         raise OSError(errno.EACCES, "Permission denied")

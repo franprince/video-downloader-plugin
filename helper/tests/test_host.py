@@ -770,7 +770,6 @@ class HostTest(unittest.TestCase):
             host.run()
 
     def test_probe_and_download_receive_guarding_proxy_and_block_ssrf(self):
-        import base64
         import socket
         import urllib.parse
 
@@ -1077,7 +1076,7 @@ class HostTest(unittest.TestCase):
         probe_entered = threading.Event()
         release_probe = threading.Event()
 
-        def stalled_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+        def stalled_run_probe(*_args, **_kwargs):
             probe_entered.set()
             release_probe.wait(timeout=5.0)
             return {"ok": False, "error": "stalled", "drm": False}

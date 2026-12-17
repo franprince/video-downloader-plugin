@@ -2699,7 +2699,7 @@ test("reprobing a failed item keeps focus on the active card across failed, prob
   const readyBeta = makeItem("beta", { title: "Ready Video Beta" });
 
   emitState({ items: [failedAlpha, readyBeta] });
-  const [alphaCardBefore, betaCardBefore] = getCards(list);
+  const [alphaCardBefore] = getCards(list);
   const retryBtn = Array.from(alphaCardBefore.querySelectorAll("button")).find((b) => b.textContent === "Retry");
   assert.ok(retryBtn);
   retryBtn.focus();
