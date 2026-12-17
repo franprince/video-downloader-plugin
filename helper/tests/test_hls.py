@@ -1,4 +1,3 @@
-import errno
 import http.cookiejar
 import http.server
 import socket
@@ -28,6 +27,7 @@ from bvd.netguard import (
     validate_public_url,
 )
 from tests._http_harness import (
+    StalledConnectSocket,
     patch_loopback_connect,
     start_http_server,
     start_route_server,
@@ -412,48 +412,6 @@ class FetchTextTest(unittest.TestCase):
                 self.assertIsInstance(outcome.get("exc"), FetchCancelled)
                 self.assertLess(elapsed, 0.2)
 
-    def _make_stalled_socket(self, cleanup_peers: list[socket.socket]):
-        a, b = socket.socketpair()
-        a.setblocking(False)
-        b.setblocking(False)
-        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        while True:
-            try:
-                a.send(b"x" * 4096)
-            except BlockingIOError:
-                break
-        cleanup_peers.append(b)
-
-        class _Stalled:
-            def __init__(self, sock_obj):
-                self._sock = sock_obj
-                self.closed = False
-
-            def fileno(self):
-                return self._sock.fileno()
-
-            def connect_ex(self, _address):
-                return errno.EINPROGRESS
-
-            def getsockopt(self, level, optname):
-                return self._sock.getsockopt(level, optname)
-
-            def setsockopt(self, *args, **kwargs):
-                self._sock.setsockopt(*args, **kwargs)
-
-            def settimeout(self, value):
-                self._sock.settimeout(value)
-
-            def shutdown(self, how):
-                self._sock.shutdown(how)
-
-            def close(self):
-                self.closed = True
-                self._sock.close()
-
-        return _Stalled(a)
-
     def test_multi_ip_racing_staggers_past_stalled_ip_and_demotes_it(self):
         from bvd import netguard as netguard_mod
 
@@ -476,7 +434,7 @@ class FetchTextTest(unittest.TestCase):
         def fake_create_nonblocking(addr, target_port, source_address=None):
             attempts.append((addr, target_port))
             if addr == "2606:2800:220:1::1":
-                return self._make_stalled_socket(cleanup_peers), (addr, target_port)
+                return StalledConnectSocket(cleanup_peers), (addr, target_port)
             if (addr, target_port) == ("93.184.216.34", port):
                 return real_create("127.0.0.1", port, source_address)
             return real_create(addr, target_port, source_address)
@@ -517,7 +475,7 @@ class FetchTextTest(unittest.TestCase):
                 stalled_socks = []
 
                 def stalled_create_nonblocking(addr, target_port, source_address=None):
-                    stalled = self._make_stalled_socket(cleanup_peers)
+                    stalled = StalledConnectSocket(cleanup_peers)
                     stalled_socks.append(stalled)
                     entered.set()
                     return stalled, (addr, target_port)
