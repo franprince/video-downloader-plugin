@@ -93,8 +93,9 @@ chrome.webRequest.onHeadersReceived.addListener(
     const sent = requestHeaders.get(d.requestId);
     const media = classifyRequest({
       url: d.url, parsedUrl, method: d.method, statusCode: d.statusCode, requestHeaders: sent, responseHeaders: d.responseHeaders,
+      type: d.type,
     });
-    if (!media || !tabs.canAddStream(d.tabId, media.url, media.kind)) return;
+    if (!media || !tabs.canAddStream(d.tabId, media.url, media.kind, media.mediaElement)) return;
     probeController.onStreamFound(d.tabId, media, pickReplayHeaders(sent), { urlValidated: true });
   },
   STREAM_REQUEST_FILTER,

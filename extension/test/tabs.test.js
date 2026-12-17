@@ -875,3 +875,13 @@ test("resetRoute clears the site items but keeps streams, while updatePageUrl an
   assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
   assert.equal(store.canAddStream(1, MASTER), false);
 });
+
+test("files a <video> element loads itself are never taken for a chunk series", () => {
+  const store = new TabStore();
+  for (const n of [1, 2, 3, 4]) {
+    const url = `https://school.example/lessons/lesson-${n}.mp4`;
+    assert.equal(store.canAddStream(1, url, "file", true), true);
+    assert.ok(store.addStream(1, { kind: "file", url, size: 50_000_000, headers: {}, pageUrl: PAGE, mediaElement: true }));
+  }
+  assert.equal(store.items(1).length, 4);
+});

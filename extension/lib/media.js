@@ -64,7 +64,9 @@ function isChunkPath(path) {
   return CHUNK_FILENAME_RE.test(filename) || CHUNK_DIR_RE.test(path);
 }
 
-export function classifyRequest({ url, parsedUrl, method, statusCode, requestHeaders, responseHeaders }) {
+// `type` is the webRequest resource type: "media" is a <video>/<audio> element loading the file
+// itself; players fetching chunks do it by script ("xmlhttprequest").
+export function classifyRequest({ url, parsedUrl, method, statusCode, requestHeaders, responseHeaders, type }) {
   if (method !== "GET" || (statusCode !== 200 && statusCode !== 206)) return null;
 
   let urlObj;
@@ -88,7 +90,7 @@ export function classifyRequest({ url, parsedUrl, method, statusCode, requestHea
     if (range && !range.replace(/\s/g, "").startsWith("bytes=0-")) return null; // mid-file range
     const size = fileSize(statusCode, responseHeaders);
     if (size === null || size < MIN_FILE_SIZE) return null;
-    return { kind: "file", url, size };
+    return type === "media" ? { kind: "file", url, size, mediaElement: true } : { kind: "file", url, size };
   }
   return null;
 }
