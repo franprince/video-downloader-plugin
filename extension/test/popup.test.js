@@ -1241,6 +1241,71 @@ test("Copy command failure cancels active Copied timer, works without Selection 
   );
 });
 
+test("re-rendering the same helper.fix keeps Copied feedback active, while connecting and disconnected states reset it", async () => {
+  const { banner, copyCommand, ports, emitState, disconnectPort, setConnectBehavior, window: win } = await mountPopup();
+
+  try {
+    await withClipboardAndTimerMocks(
+      {
+        async writeText() {},
+      },
+      async ({ timers }) => {
+        const depsHelper = {
+          status: "deps",
+          message: "Missing: yt-dlp",
+          fix: "sudo dnf install yt-dlp",
+        };
+        emitState({ helper: depsHelper });
+
+        copyCommand.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(copyCommand.textContent, "Copied");
+        assert.equal(timers.length, 1);
+        const firstCopyTimer = timers[0];
+        assert.equal(firstCopyTimer.cleared, false);
+
+        // Re-rendering with the same helper.fix preserves active Copied feedback and timer.
+        emitState({ helper: { ...depsHelper, fix: "  sudo dnf install yt-dlp  " } });
+        assert.equal(copyCommand.textContent, "Copied");
+        assert.equal(firstCopyTimer.cleared, false);
+
+        // Switching to connecting resets the copy button and clears its timer.
+        emitState({ helper: { status: "connecting", message: null, fix: null } });
+        assert.equal(banner.className, "banner connecting");
+        assert.equal(firstCopyTimer.cleared, true);
+        assert.equal(copyCommand.textContent, "Copy command");
+
+        // Trigger Copied again on deps, then exhaust port reconnects to enter disconnected state.
+        emitState({ helper: depsHelper });
+        copyCommand.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(copyCommand.textContent, "Copied");
+        const secondCopyTimer = timers[timers.length - 1];
+        assert.equal(secondCopyTimer.cleared, false);
+
+        setConnectBehavior(() => {
+          throw new Error("Service worker unavailable");
+        });
+        disconnectPort(ports[0]);
+        for (let i = 0; i < 10; i++) {
+          const reconnectTimer = timers[timers.length - 1];
+          reconnectTimer.fn();
+        }
+
+        assert.equal(banner.hidden, false);
+        assert.equal(banner.className, "banner");
+        assert.equal(banner.querySelector(".banner-message").textContent, PORT_DISCONNECTED_MESSAGE);
+        assert.equal(secondCopyTimer.cleared, true);
+        assert.equal(copyCommand.textContent, "Copy command");
+      },
+    );
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
 test("long card error renders Show details toggle, expands inline, persists across progress ticks, and preserves focus", async () => {
   const { doc, list, emitState } = await mountPopup();
   const longError = "ffmpeg exited with status 1: No space left on device while writing to /home/fran/Descargas/Large Direct MP4 Recording (1080p60 Master Archive Copy).mp4 after downloading 412 fragments from remote origin server without retry budget remaining.";
