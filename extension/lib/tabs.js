@@ -341,12 +341,6 @@ export class TabStore {
     if (removed) this._changed(tabId);
   }
 
-  // A main-frame SPA route transition: clears the site items; streams stay (a stream fetched just
-  // before pushState is never requested again).
-  resetRoute(tabId) {
-    this.resetSite(tabId);
-  }
-
   // Updates stored pageUrl metadata after a cosmetic main-frame URL rewrite.
   updatePageUrl(tabId, pageUrl) {
     if (!pageUrl) return;
