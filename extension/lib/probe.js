@@ -90,12 +90,16 @@ export function createProbeController({
 
   function onHelperDisconnected(reason) {
     clear();
-    // Streams held back only for a route that clear() just forgot would stay "probing" until the
-    // helper is back: release them so they fail with the rest (and are retried on reconnect).
-    for (const tabId of tabs.tabIds()) {
-      if (!tabs.hasSite(tabId)) tabs.takeDeferredVisibleStreams(tabId);
-    }
-    tabs.failProbing(reason);
+    tabs.batch(() => {
+      tabs.failProbing(reason);
+      // Streams held back for a site that just failed (or a route that clear() just forgot)
+      // would stay "probing" until the helper is back: release them so they fail with the rest
+      // (and are retried on reconnect).
+      for (const tabId of tabs.tabIds()) {
+        if (!tabs.hasSite(tabId)) tabs.takeDeferredVisibleStreams(tabId);
+      }
+      tabs.failProbing(reason);
+    });
   }
 
   async function probeStream(tabId, item) {
@@ -104,6 +108,7 @@ export function createProbeController({
       tabs.setDeferred(tabId, item.key, true);
       return;
     }
+    tabs.setProbing(tabId, item.key);
     const thumbPromise = (async () => {
       try {
         await addThumbnail(tabId, item.key);
@@ -116,7 +121,13 @@ export function createProbeController({
 
   function flushDeferredStreams(tabId) {
     if (pendingMainRoutes.has(tabId)) return Promise.resolve([]);
-    const items = tabs.takeDeferredVisibleStreams(tabId);
+    const items = tabs.batch(() => {
+      const released = tabs.takeDeferredVisibleStreams(tabId);
+      for (const item of released) {
+        tabs.setProbing(tabId, item.key);
+      }
+      return released;
+    });
     return Promise.all(items.map((item) => probeStream(tabId, item)));
   }
 

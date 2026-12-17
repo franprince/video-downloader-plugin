@@ -1249,8 +1249,10 @@ test("onHelperDisconnected clears active and queued probes, fails probing items 
   assert.equal(tabs.get(1, "https://cdn.example.com/t1-ready.m3u8").status, "ready");
   assert.equal(tabs.get(2, SITE_A).status, "failed");
   assert.equal(tabs.get(2, SITE_A).error, HELPER_STOPPED);
-  // Deferred hidden stream stays deferred.
-  assert.equal(tabs.get(2, STREAM_1).deferred, true);
+  // Newly exposed fallback stream fails with the rest instead of staying stuck in probing.
+  assert.equal(tabs.get(2, STREAM_1).status, "failed");
+  assert.equal(tabs.get(2, STREAM_1).error, HELPER_STOPPED);
+  assert.equal(tabs.get(2, STREAM_1).deferred, false);
 
   // When helper returns to ok, reprobeAll() re-probes all failed visible items.
   pending.clear();
@@ -1894,4 +1896,166 @@ test("a stream held for a pending route fails with the rest when the helper stop
 
   releaseCheck();
   await route;
+});
+
+test("onHelperDisconnected fails probing site and newly exposed fallback streams in a single batched onChange", async () => {
+  const { tabs, controller } = makeHarness({ tabUrl: SITE_A });
+  const reason = "The helper stopped.";
+
+  // Tab 1: probing site with two deferred fallback streams.
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(tabs.get(1, STREAM_2).deferred, true);
+
+  // Tab 2: ready site with a deferred stream -> must remain untouched and hidden.
+  tabs.addSite(2, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  tabs.setProbe(2, SITE_A, { ok: true, info: okInfo({ title: "Ready Site" }) });
+  await controller.onStreamFound(2, { kind: "hls", url: STREAM_1, size: null }, {});
+
+  // Tab 3: DRM-failed site with a deferred stream -> must remain untouched and hidden.
+  tabs.addSite(3, { url: SITE_B, pageUrl: SITE_B, referer: null, extractor: "Youtube" });
+  tabs.setProbe(3, SITE_B, { ok: false, error: "DRM protected", drm: true });
+  await controller.onStreamFound(3, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  const snapshots = [];
+  tabs.onChange((tabId) => {
+    snapshots.push({
+      tabId,
+      items: tabs.items(tabId).map((i) => ({
+        url: i.url,
+        status: i.status,
+        error: i.error,
+        deferred: i.deferred,
+      })),
+    });
+  });
+
+  controller.onHelperDisconnected(reason);
+
+  // Only tab 1 emitted onChange, exactly once, with fallback streams already failed.
+  assert.deepEqual(snapshots, [
+    {
+      tabId: 1,
+      items: [
+        { url: STREAM_1, status: "failed", error: reason, deferred: false },
+        { url: STREAM_2, status: "failed", error: reason, deferred: false },
+      ],
+    },
+  ]);
+  assert.equal(tabs.get(1, SITE_A).status, "failed");
+  assert.equal(tabs.get(1, SITE_A).error, reason);
+
+  // Ready and DRM-failed sites keep their deferred streams hidden.
+  assert.equal(tabs.hasSite(2), true);
+  assert.equal(tabs.get(2, STREAM_1).deferred, true);
+  assert.equal(tabs.get(2, STREAM_1).status, "probing");
+  assert.deepEqual(tabs.items(2).map((i) => i.url), [SITE_A]);
+
+  assert.equal(tabs.hasSite(3), true);
+  assert.equal(tabs.get(3, STREAM_2).deferred, true);
+  assert.equal(tabs.get(3, STREAM_2).status, "probing");
+  assert.deepEqual(tabs.items(3).map((i) => i.url), [SITE_B]);
+});
+
+test("reprobeAll reconnect fallback from a non-DRM failed site sets previously failed stream to probing before probe completes", async () => {
+  const {
+    tabs,
+    controller,
+    pendingProbes,
+    startedProbes,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: SITE_A,
+    addThumbnail: async () => {},
+  });
+
+  // Simulate state after a helper disconnect: failed non-DRM site + failed fallback stream.
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube" });
+  tabs.setProbe(1, SITE_A, { ok: false, error: "The helper stopped.", drm: false });
+  tabs.addStream(1, { kind: "hls", url: STREAM_1, size: null, headers: {}, pageUrl: SITE_A, title: "Stream 1" });
+  tabs.setProbe(1, STREAM_1, { ok: false, error: "The helper stopped.", drm: false });
+
+  const reprobePromise = controller.reprobeAll();
+  await tick();
+
+  // Site is being retried and stream is deferred behind it.
+  assert.deepEqual(startedProbes.map((p) => p.url), [SITE_A]);
+  assert.equal(tabs.get(1, SITE_A).status, "probing");
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+
+  // Retried site fails again without DRM -> fallback stream must immediately show "probing" with error: null.
+  pendingProbes.get(SITE_A).reject(new Error("Extractor failed"));
+  await tick();
+
+  assert.deepEqual(startedProbes.map((p) => p.url), [SITE_A, STREAM_1]);
+  const visible = tabs.items(1);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].url, STREAM_1);
+  assert.equal(visible[0].status, "probing");
+  assert.equal(visible[0].error, null);
+  assert.equal(visible[0].deferred, false);
+
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Recovered Stream" }) });
+  await reprobePromise;
+  await tick();
+
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_1).error, null);
+});
+
+test("flushDeferredStreams batches onChange once for multiple previously failed streams before probes start", async () => {
+  const events = [];
+  const {
+    tabs,
+    controller,
+    pendingProbes,
+    startedProbes,
+  } = makeHarness({
+    deferredProbes: true,
+    tabUrl: OTHER_PAGE,
+    addThumbnail: async () => {},
+    onProbe: (payload) => events.push(`probe:${payload.url}`),
+  });
+
+  for (const url of [STREAM_1, STREAM_2]) {
+    tabs.addStream(1, { kind: "hls", url, size: null, headers: {}, pageUrl: OTHER_PAGE, title: url });
+    tabs.setProbe(1, url, { ok: false, error: "The helper stopped.", drm: false });
+    tabs.setDeferred(1, url, true);
+  }
+
+  const changeSnapshots = [];
+  tabs.onChange((tabId) => {
+    events.push(`change:${tabId}`);
+    changeSnapshots.push(
+      tabs.items(tabId).map((i) => ({
+        url: i.url,
+        status: i.status,
+        error: i.error,
+        deferred: i.deferred,
+      })),
+    );
+  });
+
+  const flushPromise = controller.flushDeferredStreams(1);
+  await tick();
+
+  const firstProbeIdx = events.findIndex((e) => e.startsWith("probe:"));
+  assert.ok(firstProbeIdx > 0, "expected batched onChange before first probe");
+  assert.deepEqual(events.slice(0, firstProbeIdx), ["change:1"]);
+  assert.deepEqual(changeSnapshots, [
+    [
+      { url: STREAM_1, status: "probing", error: null, deferred: false },
+      { url: STREAM_2, status: "probing", error: null, deferred: false },
+    ],
+  ]);
+  assert.deepEqual(startedProbes.map((p) => p.url), [STREAM_1, STREAM_2]);
+
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "S1" }) });
+  pendingProbes.get(STREAM_2).resolve({ info: okInfo({ title: "S2" }) });
+  await flushPromise;
+
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
 });
