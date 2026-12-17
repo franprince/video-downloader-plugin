@@ -13,6 +13,17 @@ import bvd.netguard as netguard
 DEFAULT_PUBLIC_IPS = ("93.184.216.34", "93.184.216.35")
 
 
+def _start_server(
+    test_case: unittest.TestCase,
+    server: http.server.HTTPServer,
+) -> http.server.HTTPServer:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    test_case.addCleanup(server.server_close)
+    test_case.addCleanup(server.shutdown)
+    return server
+
+
 def start_http_server(
     test_case: unittest.TestCase,
     handler_cls: type[http.server.BaseHTTPRequestHandler],
@@ -21,12 +32,57 @@ def start_http_server(
 ) -> int:
     """Start a local HTTPServer on an ephemeral loopback port and register cleanup."""
     server = server_cls(("127.0.0.1", 0), handler_cls)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    test_case.addCleanup(server.server_close)
-    test_case.addCleanup(server.shutdown)
-    return port
+    _start_server(test_case, server)
+    return server.server_address[1]
+
+
+class _TrackingServerMixin:
+    accepted: list[tuple[str, int]]
+    sockets: list[socket.socket]
+    _record_sockets: bool
+
+    def __init__(self, *args, record_sockets: bool = False, **kwargs):
+        self.accepted = []
+        self.sockets = []
+        self._record_sockets = record_sockets
+        super().__init__(*args, **kwargs)
+
+    @property
+    def port(self) -> int:
+        return self.server_address[1]
+
+    @property
+    def accepted_connections(self) -> int:
+        return len(self.accepted)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        self.accepted.append(addr)
+        if self._record_sockets:
+            self.sockets.append(sock)
+        return sock, addr
+
+
+class TrackingHTTPServer(_TrackingServerMixin, http.server.HTTPServer):
+    pass
+
+
+class ThreadingTrackingHTTPServer(_TrackingServerMixin, http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def start_tracking_server(
+    test_case: unittest.TestCase,
+    handler_cls: type[http.server.BaseHTTPRequestHandler],
+    *,
+    threaded: bool = False,
+    record_sockets: bool = False,
+) -> TrackingHTTPServer | ThreadingTrackingHTTPServer:
+    """Start a loopback HTTP server that tracks accepted connections and optionally sockets."""
+    server_cls = ThreadingTrackingHTTPServer if threaded else TrackingHTTPServer
+    server = server_cls(("127.0.0.1", 0), handler_cls, record_sockets=record_sockets)
+    _start_server(test_case, server)
+    return server
 
 
 def start_route_server(

@@ -17,6 +17,7 @@ from bvd.proxy import (
     proxy_env,
     redact_proxy_credentials,
 )
+from tests._http_harness import start_tracking_server
 
 
 def _auth_header(proxy_url: str) -> str:
@@ -812,16 +813,6 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
         self.auth = _auth_header(self.proxy.url)
 
     def _start_keepalive_upstream(self, handler_cls=None):
-        class CountingServer(http.server.ThreadingHTTPServer):
-            def __init__(self, addr, cls):
-                self.accepted_connections = 0
-                super().__init__(addr, cls)
-
-            def get_request(self):
-                sock, addr = super().get_request()
-                self.accepted_connections += 1
-                return sock, addr
-
         if handler_cls is None:
             class DefaultHandler(http.server.BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
@@ -844,12 +835,7 @@ class PlainHttpKeepAliveTest(unittest.TestCase):
 
             handler_cls = DefaultHandler
 
-        server = CountingServer(("127.0.0.1", 0), handler_cls)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
+        return start_tracking_server(self, handler_cls, threaded=True)
 
     def test_reuses_single_client_and_upstream_tcp_connection_across_requests(self):
         upstream = self._start_keepalive_upstream()
