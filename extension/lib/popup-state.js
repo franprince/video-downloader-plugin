@@ -65,7 +65,7 @@ export function buildPopupState({ helper, items, downloads }) {
   };
 }
 
-function postToPopup(popups, port, message) {
+export function postToPopup(popups, port, message) {
   if (!popups.has(port)) return;
   try {
     port.postMessage(message);

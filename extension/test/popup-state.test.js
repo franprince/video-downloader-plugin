@@ -9,6 +9,7 @@ import {
   handleCancelRequest,
   handleFetchThumbnailRequest,
   handleRevealRequest,
+  postToPopup,
   projectDownload,
   projectItem,
   safeThumbnailDataUrl,
@@ -1212,4 +1213,37 @@ test("createPopupMessageHandler validates tabId on subscribe, download, and repr
   await pendingSub;
   assert.equal(popups.has(slowPort), false);
   assert.deepEqual(slowPortMessages, []);
+});
+
+test("postToPopup delivers messages, catches disconnected-port errors and prunes dead ports, and skips untracked ports", () => {
+  const received = [];
+  const okPort = { postMessage: (msg) => received.push(msg) };
+  const brokenPort = {
+    postMessage() {
+      throw new Error("Attempting to use a disconnected port object");
+    },
+  };
+  let untrackedCalled = 0;
+  const untrackedPort = {
+    postMessage() {
+      untrackedCalled++;
+    },
+  };
+
+  const popups = new Map([
+    [okPort, 1],
+    [brokenPort, 2],
+  ]);
+
+  postToPopup(popups, okPort, { type: "state", items: [] });
+  assert.deepEqual(received, [{ type: "state", items: [] }]);
+  assert.equal(popups.has(okPort), true);
+
+  assert.doesNotThrow(() => {
+    postToPopup(popups, brokenPort, { type: "state", items: [] });
+  });
+  assert.equal(popups.has(brokenPort), false);
+
+  postToPopup(popups, untrackedPort, { type: "state", items: [] });
+  assert.equal(untrackedCalled, 0);
 });
