@@ -108,6 +108,10 @@ class CookieFileTest(unittest.TestCase):
         return req.get_header("Cookie")
 
     def test_build_cookie_jar_matches_yt_dlp_headers_across_scenarios(self):
+        # yt-dlp runs with --plugin-dirs PLUGIN_DIR, so compare against the jar it really builds:
+        # the host_only_cookies plugin gives YoutubeDLCookieJar the same DomainStrictNonDomain rule.
+        from bvd.ytdlp_plugins import load_plugins
+        load_plugins()
         from yt_dlp.cookies import YoutubeDLCookieJar
 
         future = 4102444800.5  # 2100-01-01
@@ -146,25 +150,12 @@ class CookieFileTest(unittest.TestCase):
             "https://other.example/live/stream.m3u8",
             "https://unrelated.example/",
         )
-        subdomain_live_urls = {
-            "https://www.bitfan.net/live/stream.m3u8",
-            "https://cdn.bitfan.net/live/stream.m3u8",
-        }
         for url in urls:
             with self.subTest(url=url):
-                mem_header = self._cookie_header(mem_jar, url)
-                disk_header = self._cookie_header(disk_jar, url)
-                if url in subdomain_live_urls:
-                    # YoutubeDLCookieJar uses DomainLiberal and leaks parent hostOnly cookies
-                    # to subdomains; build_cookie_jar enforces DomainStrictNonDomain.
-                    self.assertNotIn("tok=host-sess", mem_header or "")
-                    disk_without_leaked_tok = "; ".join(
-                        part for part in (disk_header or "").split("; ")
-                        if part and part != "tok=host-sess"
-                    ) or None
-                    self.assertEqual(mem_header, disk_without_leaked_tok)
-                else:
-                    self.assertEqual(mem_header, disk_header)
+                self.assertEqual(self._cookie_header(mem_jar, url), self._cookie_header(disk_jar, url))
+        # The host-only parent cookie stays off subdomains in both jars.
+        for jar in (mem_jar, disk_jar):
+            self.assertNotIn("tok=host-sess", self._cookie_header(jar, "https://cdn.bitfan.net/live/stream.m3u8") or "")
 
         # Verify HttpOnly metadata, hostOnly domain flags, session discard flag, and expired exclusion explicitly.
         by_name = {c.name: c for c in mem_jar}
