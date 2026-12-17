@@ -4,6 +4,7 @@ import {
   CONNECTING_MESSAGE,
   DRM_MESSAGE,
   LIVE_MESSAGE,
+  RECONNECTING_MESSAGE,
   createLiveAnnouncer,
   diffAnnouncements,
   formatBannerMessage,
@@ -1094,7 +1095,7 @@ function selectBannerFixCommand() {
 
 function renderBanner(helper) {
   const status = helper?.status;
-  const isError = status === "missing" || status === "deps" || status === "stopped";
+  const isError = status === "missing" || status === "deps" || status === "reconnecting" || status === "stopped";
   const isConnecting = status === "connecting";
   const show = isError || isConnecting;
   banner.hidden = !show;
@@ -1156,7 +1157,11 @@ function render(state) {
   currentHelperReady = helperReady;
   const helperDisabledTitle = helperReady
     ? null
-    : (state.helper?.status === "connecting" ? CONNECTING_MESSAGE : "Helper unavailable");
+    : state.helper?.status === "connecting"
+      ? CONNECTING_MESSAGE
+      : state.helper?.status === "reconnecting"
+        ? RECONNECTING_MESSAGE
+        : "Helper unavailable";
   if (!helperReady) {
     menuController.close();
     pendingThumbnails.clear();

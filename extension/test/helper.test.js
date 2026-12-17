@@ -120,7 +120,11 @@ test("test_disconnect_rejects_pending", async () => {
   ports[0].drop();
   await assert.rejects(a, { message: "Helper stopped: Native host has exited." });
   await assert.rejects(b, { message: "Helper stopped: Native host has exited." });
-  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
+  assert.deepEqual(client.status, {
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (Native host has exited).",
+    fix: null,
+  });
   assert.equal(pendingTimers().length, 1);
   assert.equal(pendingTimers()[0].delay, 1000);
 });
@@ -178,28 +182,43 @@ test("transient disconnect after healthy hello auto-reconnects with backoff and 
   const statuses = [];
   client.onStatus((s) => statuses.push(s.status));
 
-  // First crash: schedules 1000ms retry, stays in connecting (never emits missing).
+  // First crash: schedules 1000ms retry, transitions to reconnecting with crash reason (never emits missing or connecting).
   setError("Native host has exited.");
   ports[0].drop();
-  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
+  assert.deepEqual(client.status, {
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (Native host has exited).",
+    fix: null,
+  });
   assert.equal(pendingTimers().length, 1);
   assert.equal(pendingTimers()[0].delay, 1000);
 
-  // Attempt 1 disconnects -> schedules 2000ms retry.
+  // Attempt 1 timer keeps reconnecting status and does not revert to connecting.
   runNextTimer();
   assert.equal(ports.length, 2);
+  assert.deepEqual(client.status, {
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (Native host has exited).",
+    fix: null,
+  });
   ports[1].drop();
-  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
+  assert.deepEqual(client.status, {
+    status: "reconnecting",
+    message: "The helper stopped unexpectedly (Native host has exited).",
+    fix: null,
+  });
   assert.equal(pendingTimers().length, 1);
   assert.equal(pendingTimers()[0].delay, 2000);
 
   // Attempt 2 succeeds -> status returns to ok and retry counter resets.
   runNextTimer();
   assert.equal(ports.length, 3);
+  assert.equal(client.status.status, "reconnecting");
   ports[2].reply({ id: ports[2].last().id, ...HELLO });
   await Promise.resolve();
   assert.deepEqual(client.status, { status: "ok", message: null, fix: null });
   assert.equal(statuses.includes("missing"), false);
+  assert.equal(statuses.includes("connecting"), false);
 
   // A crash after the connection has been up a while starts backoff fresh from 1000ms.
   advanceClock(60_000);
@@ -208,40 +227,48 @@ test("transient disconnect after healthy hello auto-reconnects with backoff and 
   assert.equal(pendingTimers()[0].delay, 1000);
 });
 
-test("exhausted automatic reconnects transition to stopped with fix null instead of missing", async () => {
+test("exhausted automatic reconnects transition to stopped with no install hint, not missing", async () => {
   const { client, ports, setError, pendingTimers, runNextTimer } = await started();
   const observed = [];
   client.onStatus((s) => observed.push(s));
 
   setError("Native host has exited.");
   ports[0].drop();
+  assert.equal(client.status.status, "reconnecting");
+  assert.equal(client.status.fix, null);
   assert.equal(pendingTimers()[0].delay, 1000);
 
   runNextTimer();
+  assert.equal(client.status.status, "reconnecting");
   ports[1].drop();
   assert.equal(pendingTimers()[0].delay, 2000);
 
   runNextTimer();
+  assert.equal(client.status.status, "reconnecting");
   ports[2].drop();
   assert.equal(pendingTimers()[0].delay, 4000);
 
   runNextTimer();
+  assert.equal(client.status.status, "reconnecting");
   ports[3].drop();
   assert.equal(pendingTimers().length, 0);
   assert.equal(client.status.status, "stopped");
   assert.equal(client.status.fix, null);
   assert.equal(client.status.message, "The helper stopped unexpectedly (Native host has exited).");
-  assert.equal(observed.some((s) => s.status === "missing" || s.fix === "./install.sh"), false);
+  assert.equal(observed.some((s) => s.status === "missing" || s.status === "connecting"), false);
+  assert.equal(observed.filter((s) => s.status === "reconnecting").every((s) => s.fix === null), true);
 });
 
-test("manual start cancels pending automatic reconnect timer", async () => {
+test("manual start during reconnecting cancels pending timer and resets status to connecting", async () => {
   const { client, ports, setError, pendingTimers } = await started();
   setError("Native host has exited.");
   ports[0].drop();
+  assert.equal(client.status.status, "reconnecting");
   assert.equal(pendingTimers().length, 1);
 
   const manual = client.start();
   assert.equal(pendingTimers().length, 0);
+  assert.deepEqual(client.status, { status: "connecting", message: null, fix: null });
   assert.equal(ports.length, 2);
   ports[1].reply({ id: ports[1].last().id, ...HELLO });
   await manual;

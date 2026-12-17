@@ -3188,6 +3188,135 @@ test("stopped banner renders crash message without install copy, hides copy-comm
   assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
 });
 
+test("reconnecting banner shows error styling, keeps Try again visible, emits one alert, and stopped shows no install command", async () => {
+  const { list, banner, bannerFix, bannerActions, copyCommand, reconnect, empty, livePolite, liveAssertive, sent, emitState } =
+    await mountPopup();
+
+  // Start with ok helper, one probing item, and one active download.
+  emitState({
+    helper: { status: "ok", message: null, fix: null },
+    items: [
+      {
+        key: "https://example.com/probe-1",
+        source: "site",
+        kind: "site",
+        url: "https://example.com/probe-1",
+        title: "Probing Video",
+        status: "probing",
+        error: null,
+        drm: false,
+        info: null,
+      },
+    ],
+    downloads: [
+      {
+        downloadId: "dl-active",
+        itemKey: "https://example.com/dl-1",
+        title: "Active Download",
+        state: "downloading",
+        percent: 35,
+        speed: 1024 * 1024,
+        error: null,
+        request: { kind: "site", url: "https://example.com/dl-1" },
+      },
+    ],
+  });
+  livePolite.textContent = "";
+  liveAssertive.textContent = "";
+
+  // Mid-session crash -> reconnecting alongside failed probe and failed download.
+  emitState({
+    helper: {
+      status: "reconnecting",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+    items: [
+      {
+        key: "https://example.com/probe-1",
+        source: "site",
+        kind: "site",
+        url: "https://example.com/probe-1",
+        title: "Probing Video",
+        status: "failed",
+        error: "The helper stopped before this video could be checked.",
+        drm: false,
+        info: null,
+      },
+    ],
+    downloads: [
+      {
+        downloadId: "dl-active",
+        itemKey: "https://example.com/dl-1",
+        title: "Active Download",
+        state: "error",
+        percent: 35,
+        speed: null,
+        error: "The helper stopped, so this download stopped.",
+        request: { kind: "site", url: "https://example.com/dl-1" },
+      },
+    ],
+  });
+
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(
+    banner.querySelector(".banner-message").textContent,
+    "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+  );
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(copyCommand.hidden, true);
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(reconnect.hidden, false);
+  assert.equal(empty.hidden, true);
+
+  // One assertive crash-recovery alert and zero polite connecting notices.
+  assert.equal(
+    liveAssertive.textContent,
+    "The helper stopped unexpectedly (Native host has exited). Reconnecting…",
+  );
+  assert.equal(livePolite.textContent, "");
+
+  // Disabled action buttons explain that the helper is reconnecting.
+  const retryButtons = Array.from(list.querySelectorAll("button.secondary")).filter(
+    (btn) => btn.textContent === "Retry",
+  );
+  assert.equal(retryButtons.length, 2);
+  for (const btn of retryButtons) {
+    assert.notEqual(btn.getAttribute("disabled"), null);
+    assert.equal(btn.getAttribute("title"), "Reconnecting to helper…");
+  }
+
+  // Clicking Try again immediately sends reconnect.
+  reconnect.click();
+  assert.deepEqual(sent.at(-1), { type: "reconnect" });
+
+  // Exhausted retries -> stopped: no install command (it ran, so reinstalling won't help), Try again stays.
+  emitState({
+    helper: {
+      status: "stopped",
+      message: "The helper stopped unexpectedly (Native host has exited).",
+      fix: null,
+    },
+    items: [],
+    downloads: [],
+  });
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.className, "banner");
+  assert.equal(banner.querySelector(".banner-message").textContent, "The helper stopped unexpectedly (Native host has exited).");
+  assert.equal(bannerFix.hidden, true);
+  assert.equal(bannerActions.hidden, false);
+  assert.equal(copyCommand.hidden, true);
+  assert.equal(reconnect.hidden, false);
+  assert.equal(liveAssertive.textContent, "The helper stopped unexpectedly (Native host has exited).");
+
+  // Recovery from stopped -> ok hides banner and announces recovery politely.
+  emitState({ helper: { status: "ok", message: null, fix: null }, items: [], downloads: [] });
+  assert.equal(banner.hidden, true);
+  assert.equal(empty.hidden, false);
+  assert.equal(livePolite.textContent, "Helper connected. Waiting for media…");
+});
+
 test("error card disables Retry with Already downloading tooltip while an active download shares itemKey", async () => {
   const { list, sent, emitState } = await mountPopup();
   const errMatching = makeDownload("d-err", { itemKey: "video-1", state: "error", error: "Network failed" });
