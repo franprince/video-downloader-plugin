@@ -120,7 +120,7 @@ export class TabStore {
   }
 
   _notifyIfVisible(tabId, item) {
-    if (item.source !== "stream" || !this.hasSite(tabId)) {
+    if (item.source !== "stream" || (!item.deferred && !this.hasSite(tabId))) {
       this._changed(tabId);
     }
   }
@@ -237,10 +237,11 @@ export class TabStore {
   }
 
   // `title` is the tab title when the stream was found: an SPA can change it later.
-  addStream(tabId, { kind, url, size, headers, pageUrl, title, mediaElement = false }) {
+  addStream(tabId, { kind, url, size, headers, pageUrl, title, mediaElement = false, deferred = false }) {
     return this._add(tabId, baseItem({
       key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "",
       ...(mediaElement ? { mediaElement: true } : {}),
+      deferred: !!deferred,
     }));
   }
 
@@ -371,6 +372,10 @@ export class TabStore {
     this._tabs.delete(tabId);
   }
 
+  tabIds() {
+    return [...this._tabs.keys()];
+  }
+
   hasSite(tabId) {
     const tab = this._tabs.get(tabId);
     if (!tab) return false;
@@ -403,6 +408,7 @@ export class TabStore {
         ready.push(item);
       }
     }
+    if (ready.length > 0) this._changed(tabId);
     return ready;
   }
 }
