@@ -10,6 +10,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Sequence
@@ -34,6 +35,7 @@ MAX_PENDING_PROBES = 8
 REVEAL_WORKERS = 2
 THUMBNAIL_WORKERS = 4
 WRITER_JOIN_TIMEOUT = 5.0
+PROBE_JOIN_TIMEOUT = 5.0
 
 
 def _hashable_field(value: object) -> object:
@@ -309,8 +311,12 @@ class Host:
             self._in_flight_by_url.clear()
             self._jobs_by_id.clear()
             self._probe_cond.notify_all()
+        deadline = time.monotonic() + PROBE_JOIN_TIMEOUT
         for thread in self._probe_threads:
-            thread.join()
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                log.warning("timed out waiting for probe worker %s to exit", thread.name)
 
     def _hello(self, msg: dict) -> dict:
         return {"version": PROTOCOL_VERSION, **find_tools(), "downloadDir": str(self._downloads_dir)}

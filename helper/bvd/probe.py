@@ -1,5 +1,6 @@
 """Probe a URL with yt-dlp --print templates and summarize it for the popup."""
 
+import contextlib
 import http.cookiejar
 import ipaddress
 import logging
@@ -15,7 +16,7 @@ from .commands import build_probe_cmd, decode_json_value, parse_json_values, val
 from .cookiefile import build_cookie_jar, write_cookie_file
 from .hls import FetchCancelled, fetch_text, hls_summary, probe_hls
 from .netguard import is_local_or_private_host, validate_public_url
-from .procgroup import terminate_process_group
+from .procgroup import terminate_process_group, track_process_group
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
 from .psl_data import PSL_RULES
 
@@ -196,6 +197,7 @@ class _Cancelled(Exception):
 
 _CANCEL_POLL_SECONDS = 0.1
 _KILL_GRACE_SECONDS = 1.0
+_PIPE_DRAIN_TIMEOUT_SECONDS = 1.0
 
 
 def _parse_probe_stdout(stdout: str) -> dict | None:
@@ -246,6 +248,7 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
         start_new_session=True,
         env=proxy_env(proxy_url) if proxy_url else None,
     )
+    track_process_group(proc)
     deadline = time.monotonic() + timeout
     try:
         while True:
@@ -263,7 +266,13 @@ def _ytdlp_json(cmd: list[str], timeout: float, cancel_event: threading.Event | 
                     raise _Timeout from e
     except BaseException:
         terminate_process_group(proc, _KILL_GRACE_SECONDS)
-        proc.communicate()
+        try:
+            proc.communicate(timeout=_PIPE_DRAIN_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
         raise
     if cancel_event and cancel_event.is_set():
         raise _Cancelled
