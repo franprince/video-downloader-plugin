@@ -1681,5 +1681,61 @@ class ConnectPinnedRacingTest(unittest.TestCase):
             self.assertEqual(list(netguard._FAILED_ADDRS), [("198.51.100.2", 443)])
 
 
+class NetguardLocalPrivateHostTest(unittest.TestCase):
+    def test_rejects_empty_localhost_and_non_public_hosts(self):
+        for host in (
+            "",
+            ".",
+            "...",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "LocalHost.",
+            "sub.localhost",
+            "Sub.LocalHost",
+            "sub.localhost.",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "fe80::1%eth0",
+            "::1%lo0",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "2130706433",
+            "127.1",
+            "0x7f000001",
+            "10.1",
+            "0",
+        ):
+            with self.subTest(host=host):
+                self.assertTrue(netguard.is_local_or_private_host(host))
+
+    def test_allows_public_ips_shorthand_and_domains(self):
+        for host in (
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2606:2800:220:1:248:1893:25c8:1946%eth0",
+            "::ffff:93.184.216.34",
+            "1572395042",
+            "93.184.55330",
+            "example.com",
+            "example.com.",
+            "notlocalhost.example",
+            "例え.jp",
+            "münchen.de",
+        ):
+            with self.subTest(host=host):
+                self.assertFalse(netguard.is_local_or_private_host(host))
+
+
 if __name__ == "__main__":
     unittest.main()
