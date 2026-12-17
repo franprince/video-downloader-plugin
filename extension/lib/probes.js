@@ -91,19 +91,25 @@ export class ProbeScheduler {
     const tab = this._tabs.get(tabId);
     if (!tab) return;
     const source = options?.source ?? null;
+    const frameId = options?.frameId ?? null;
+    const filtered = source != null || frameId != null;
 
     if (tab.queued.size > 0) {
       const kept = [];
       const dropped = [];
       for (const entry of this._queue) {
-        if (entry.tabId === tabId && (source == null || entry.item.source === source)) {
+        if (
+          entry.tabId === tabId &&
+          (source == null || entry.item.source === source) &&
+          (frameId == null || (entry.item.frameId ?? null) === frameId)
+        ) {
           dropped.push(entry);
         } else {
           kept.push(entry);
         }
       }
       this._queue = kept;
-      if (source == null) {
+      if (!filtered) {
         tab.queued.clear();
       } else {
         for (const queued of dropped) tab.queued.delete(queued.item.key);
@@ -114,6 +120,7 @@ export class ProbeScheduler {
     const requestIds = [];
     for (const [key, entry] of tab.active) {
       if (source != null && entry.source !== source) continue;
+      if (frameId != null && entry.frameId !== frameId) continue;
       entry.cancelled = true;
       if (entry.requestId !== null) requestIds.push(entry.requestId);
       tab.active.delete(key);
@@ -195,7 +202,13 @@ export class ProbeScheduler {
   }
 
   _start(tabId, tab, item, priority) {
-    const entry = { source: item.source, requestId: null, cancelled: false, promise: null };
+    const entry = {
+      source: item.source,
+      frameId: item.frameId ?? null,
+      requestId: null,
+      cancelled: false,
+      promise: null,
+    };
     tab.active.set(item.key, entry);
     this._activeTotal++;
     const promise = (async () => {

@@ -1362,6 +1362,149 @@ test("a flood of LL-HLS reloads and numbered fMP4 chunks doesn't fill the tab, a
   assert.equal(probeCalls.length, 3);
 });
 
+test("subframe onRouteTransition cancels only that subframe's site probes and guards rapid transitions with per-frame generations", async () => {
+  const pendingChecks = new Map();
+  const embedA = "https://player.vimeo.com/video/111";
+  const embedB = "https://player.vimeo.com/video/222";
+  const embedC = "https://player.vimeo.com/video/333";
+  const embedSibling = "https://player.vimeo.com/video/999";
+
+  const { tabs, controller, thumbnails, pendingProbes, startedProbes, cancelledIds } = makeHarness({
+    deferredProbes: true,
+    maxConcurrentPerTab: 2,
+    checkSiteImpl: async ({ tabs: store, controller: ctrl, tabId, frameId, url }) => {
+      const d = deferred();
+      pendingChecks.set(url, d);
+      const matched = await d.promise;
+      if (matched) {
+        const item = store.addSite(tabId, { url, pageUrl: OTHER_PAGE, referer: OTHER_PAGE, extractor: "Vimeo", frameId });
+        if (item) ctrl.probe(tabId, item);
+      }
+    },
+  });
+
+  const siblingItem = tabs.addSite(1, { url: embedSibling, pageUrl: OTHER_PAGE, referer: OTHER_PAGE, extractor: "Vimeo", frameId: 8 });
+  const frame5Item = tabs.addSite(1, { url: embedA, pageUrl: OTHER_PAGE, referer: OTHER_PAGE, extractor: "Vimeo", frameId: 5 });
+  const pSibling = controller.probe(1, siblingItem);
+  const pFrame5 = controller.probe(1, frame5Item);
+  await tick();
+  assert.deepEqual(startedProbes.map((p) => [p.id, p.url]), [
+    [1, embedSibling],
+    [2, embedA],
+  ]);
+
+  // Add a deferred stream hidden behind the active site items.
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+
+  // Rapid transitions on subframe 5 cancel only subframe 5's probe (id 2), leaving sibling probe (id 1) running.
+  const nav1 = controller.onRouteTransition({ tabId: 1, frameId: 5, url: embedB });
+  const nav2 = controller.onRouteTransition({ tabId: 1, frameId: 5, url: embedC });
+  assert.deepEqual(cancelledIds, [2]);
+  pendingProbes.get(embedA).reject(new Error("Probe cancelled"));
+  await pFrame5;
+
+  // Remove sibling so no site remains, then resolve superseded nav1 with no match:
+  // per-frame generation must block nav1 from flushing deferred streams while nav2 is still in flight.
+  tabs.resetFrame(1, 8);
+  pendingChecks.get(embedB).resolve(false);
+  await nav1;
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(startedProbes.length, 2);
+
+  // Latest nav2 resolves with no match -> deferred stream now flushes and probes.
+  pendingChecks.get(embedC).resolve(false);
+  await tick();
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+  assert.equal(thumbnails.length, 1);
+  assert.equal(startedProbes.at(-1).url, STREAM_1);
+
+  pendingProbes.get(embedSibling).resolve({ info: okInfo({ title: "Sibling" }) });
+  pendingProbes.get(STREAM_1).resolve({ info: okInfo({ title: "Stream 1" }) });
+  await Promise.all([pSibling, nav2]);
+});
+
+test("subframe transitions do not flush deferred streams while a main-frame onRouteTransition is in flight", async () => {
+  const pendingChecks = new Map();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    checkSiteImpl: async ({ url }) => {
+      if (url === "about:blank") return;
+      const d = deferred();
+      pendingChecks.set(url, d);
+      await d.promise;
+    },
+  });
+
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube", frameId: 0 });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(probeCalls.length, 0);
+
+  // Start a main-frame SPA route transition (drops SITE_A, awaits checkSite).
+  const mainNav = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  assert.equal(tabs.hasSite(1), false);
+
+  // While main-frame checkSite is pending, a subframe commits about:blank and another completes a fast check.
+  await controller.onRouteTransition({ tabId: 1, frameId: 5, url: "about:blank" });
+  const fastSub = controller.onRouteTransition({ tabId: 1, frameId: 6, url: "https://ads.example/frame" });
+  pendingChecks.get("https://ads.example/frame").resolve();
+  await fastSub;
+
+  // Deferred stream must remain deferred with 0 premature thumbnail/probe calls.
+  assert.equal(tabs.get(1, STREAM_1).deferred, true);
+  assert.equal(thumbnails.length, 0);
+  assert.equal(probeCalls.length, 0);
+
+  // Once the main-frame route check finishes with no match, deferred stream flushes and probes normally.
+  pendingChecks.get(OTHER_PAGE).resolve();
+  await mainNav;
+  assert.equal(tabs.get(1, STREAM_1).deferred, false);
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+});
+
+test("full-tab cancelTab and clear reset pending main-frame route state", async () => {
+  const mainGate1 = deferred();
+  const mainGate2 = deferred();
+  let call = 0;
+  const { tabs, controller, probeCalls } = makeHarness({
+    checkSiteImpl: async () => {
+      call++;
+      if (call === 1) await mainGate1.promise;
+      if (call === 2) await mainGate2.promise;
+    },
+  });
+
+  // Case 1: cancelTab(tabId) without source filter unblocks subsequent flushDeferredStreams.
+  tabs.addSite(1, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube", frameId: 0 });
+  await controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  const nav1 = controller.onRouteTransition({ tabId: 1, frameId: 0, url: OTHER_PAGE });
+  await controller.flushDeferredStreams(1);
+  assert.equal(probeCalls.length, 0);
+
+  controller.cancelTab(1);
+  await controller.flushDeferredStreams(1);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+  mainGate1.resolve();
+  await nav1;
+
+  // Case 2: clear() unblocks subsequent flushDeferredStreams.
+  tabs.addSite(2, { url: SITE_A, pageUrl: SITE_A, referer: null, extractor: "Youtube", frameId: 0 });
+  await controller.onStreamFound(2, { kind: "hls", url: STREAM_2, size: null }, {});
+  const nav2 = controller.onRouteTransition({ tabId: 2, frameId: 0, url: OTHER_PAGE });
+  await controller.flushDeferredStreams(2);
+  assert.equal(probeCalls.length, 1);
+
+  controller.clear();
+  await controller.flushDeferredStreams(2);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1, STREAM_2]);
+  mainGate2.resolve();
+  await nav2;
+});
+
 test("chunk-series confirmation cancels active chunk probes and immediately probes an incoming HLS manifest", async () => {
   const {
     tabs,

@@ -645,3 +645,103 @@ test("checkSite sanitizes subframe referer for same-origin, cross-origin, downgr
   await matcher.checkSite(3, 5, "https://player.vimeo.com/video/123");
   assert.equal(tabs.get(3, "https://player.vimeo.com/video/123").referer, null);
 });
+
+test("cancelFrame increments frame generation, cancels only matching frame waiters, recomputes shared priority, and preserves deduplication", async () => {
+  const { scheduler, started, pending } = makeMatchScheduler({ maxConcurrent: 1 });
+
+  // Occupy the in-flight slot with a shared URL awaited by frame 5 and frame 8 on tab 1.
+  const pInFlightFrame5 = scheduler.match("https://shared.example/in-flight", {
+    tabId: 1, frameId: 5, priority: MATCH_PRIORITY.ACTIVE_SUBFRAME,
+  });
+  const pInFlightFrame8 = scheduler.match("https://shared.example/in-flight", {
+    tabId: 1, frameId: 8, priority: MATCH_PRIORITY.ACTIVE_SUBFRAME,
+  });
+
+  // Queue a frame-5-only URL, a shared URL (frame 5 ACTIVE_SUBFRAME + tab 2 BACKGROUND_SUBFRAME),
+  // and a tab 3 BACKGROUND_MAIN URL.
+  const pFrame5Only = scheduler.match("https://frame5.example/only", {
+    tabId: 1, frameId: 5, priority: MATCH_PRIORITY.ACTIVE_SUBFRAME,
+  });
+  const pSharedFrame5 = scheduler.match("https://shared.example/queued", {
+    tabId: 1, frameId: 5, priority: MATCH_PRIORITY.ACTIVE_SUBFRAME,
+  });
+  const pSharedTab2 = scheduler.match("https://shared.example/queued", {
+    tabId: 2, frameId: 9, priority: MATCH_PRIORITY.BACKGROUND_SUBFRAME,
+  });
+  const pBgMain = scheduler.match("https://bg.example/main", {
+    tabId: 3, frameId: 0, priority: MATCH_PRIORITY.BACKGROUND_MAIN,
+  });
+
+  assert.equal(scheduler.frameGeneration(1, 5), 0);
+  assert.equal(scheduler.frameGeneration(1, 8), 0);
+
+  scheduler.cancelFrame(1, 5);
+
+  assert.equal(scheduler.frameGeneration(1, 5), 1);
+  assert.equal(scheduler.frameGeneration(1, 8), 0);
+  assert.equal(scheduler.generation(1), 0);
+  assert.equal(await pInFlightFrame5, null);
+  assert.equal(await pFrame5Only, null);
+  assert.equal(await pSharedFrame5, null);
+  // Exclusive frame-5 entry dropped; shared entry remains for tab 2 (recomputed to BACKGROUND_SUBFRAME).
+  assert.equal(scheduler.queuedCount(), 2);
+
+  // In-flight match was not aborted and still resolves for frame 8.
+  pending.get("https://shared.example/in-flight").resolve("Vimeo");
+  assert.equal(await pInFlightFrame8, "Vimeo");
+  await tick();
+
+  // Tab 3 (BACKGROUND_MAIN) now beats the demoted shared entry (BACKGROUND_SUBFRAME).
+  assert.deepEqual(started, [
+    "https://shared.example/in-flight",
+    "https://bg.example/main",
+  ]);
+  pending.get("https://bg.example/main").resolve(null);
+  assert.equal(await pBgMain, null);
+  await tick();
+
+  assert.deepEqual(started, [
+    "https://shared.example/in-flight",
+    "https://bg.example/main",
+    "https://shared.example/queued",
+  ]);
+  pending.get("https://shared.example/queued").resolve("Youtube");
+  assert.equal(await pSharedTab2, "Youtube");
+
+  // cancelTab clears per-frame generations for that tab.
+  scheduler.cancelTab(1);
+  assert.equal(scheduler.generation(1), 1);
+  assert.equal(scheduler.frameGeneration(1, 5), 0);
+});
+
+test("checkSite ignores stale subframe results when cancelFrame runs during scheduler.match or getTab", async () => {
+  const getTabGate = deferred();
+  let getTabCalls = 0;
+  const { tabs, scheduler, matcher, pending, probed } = makeSiteMatcherHarness({
+    getTab: async (tabId) => {
+      getTabCalls++;
+      if (getTabCalls === 1) await getTabGate.promise;
+      return { id: tabId, url: "https://host.example/page", title: "Host" };
+    },
+  });
+
+  // Case 1: cancelFrame runs while checkSite is awaiting scheduler.match.
+  const staleDuringMatch = matcher.checkSite(1, 5, "https://player.vimeo.com/video/old-1");
+  scheduler.cancelFrame(1, 5);
+  pending.get("https://player.vimeo.com/video/old-1").resolve("Vimeo");
+  await staleDuringMatch;
+  assert.equal(tabs.items(1).length, 0);
+  assert.equal(probed.length, 0);
+  assert.equal(getTabCalls, 0);
+
+  // Case 2: cancelFrame runs while checkSite is awaiting getTab.
+  const staleDuringGetTab = matcher.checkSite(1, 5, "https://player.vimeo.com/video/old-2");
+  pending.get("https://player.vimeo.com/video/old-2").resolve("Vimeo");
+  await tick();
+  assert.equal(getTabCalls, 1);
+  scheduler.cancelFrame(1, 5);
+  getTabGate.resolve();
+  await staleDuringGetTab;
+  assert.equal(tabs.items(1).length, 0);
+  assert.equal(probed.length, 0);
+});

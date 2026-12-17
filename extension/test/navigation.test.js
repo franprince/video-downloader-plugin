@@ -438,3 +438,133 @@ test("when the iframe whose site hid the page's stream navigates away, the strea
   assert.ok(probeCalls.some((p) => p.url === STREAM_OLD));
   assert.equal(tabs.get(1, STREAM_OLD).status, "ready");
 });
+
+test("subframe navigation cancels in-flight match so superseded iframe site never re-enters TabStore or starts a probe", async () => {
+  const pendingMatches = new Map();
+  const { tabs, navigationController, probeCalls } = makeNavigationHarness({
+    initialTabUrl: ARTICLE,
+    matchImpl: (url) => {
+      const d = deferred();
+      pendingMatches.set(url, d);
+      return d.promise;
+    },
+  });
+
+  const mainCommit = navigationController.onCommitted({ tabId: 1, frameId: 0, url: ARTICLE });
+  pendingMatches.get(ARTICLE).resolve(null);
+  await mainCommit;
+
+  // Subframe 5 starts matching EMBED_1, then navigates to a non-video page before match resolves.
+  const sub1 = navigationController.onCommitted({ tabId: 1, frameId: 5, url: EMBED_1 });
+  const sub2 = navigationController.onCommitted({ tabId: 1, frameId: 5, url: "https://ads.example/blank" });
+
+  pendingMatches.get(EMBED_1).resolve("Vimeo");
+  await sub1;
+  await tick();
+  pendingMatches.get("https://ads.example/blank").resolve(null);
+  await sub2;
+
+  assert.equal(tabs.get(1, EMBED_1), undefined);
+  assert.equal(tabs.items(1).length, 0);
+  assert.equal(probeCalls.length, 0);
+
+  // Same-document route change in subframe 5 also cancels an in-flight match.
+  const sub3 = navigationController.onHistoryStateUpdated({ tabId: 1, frameId: 5, url: EMBED_2 });
+  const sub4 = navigationController.onHistoryStateUpdated({ tabId: 1, frameId: 5, url: "https://ads.example/other" });
+
+  pendingMatches.get(EMBED_2).resolve("Vimeo");
+  await sub3;
+  await tick();
+  pendingMatches.get("https://ads.example/other").resolve(null);
+  await sub4;
+
+  assert.equal(tabs.get(1, EMBED_2), undefined);
+  assert.equal(tabs.items(1).length, 0);
+  assert.equal(probeCalls.length, 0);
+});
+
+test("subframe navigation cancels its active site probe with cancel_probe without affecting main-frame or sibling probes", async () => {
+  const pendingProbes = new Map();
+  const embedSibling = "https://player.vimeo.com/video/999";
+
+  const { tabs, navigationController, cancelledProbeIds, probeCalls } = makeNavigationHarness({
+    initialTabUrl: ARTICLE,
+    matchImpl: async (url) => {
+      if (url === ARTICLE) return "ArticleSite";
+      if (url.startsWith("https://player.vimeo.com/")) return "Vimeo";
+      return null;
+    },
+    probeImpl: (payload) => {
+      const d = deferred();
+      pendingProbes.set(payload.url, d);
+      return d.promise;
+    },
+  });
+
+  await navigationController.onCommitted({ tabId: 1, frameId: 0, url: ARTICLE });
+  await navigationController.onCommitted({ tabId: 1, frameId: 5, url: EMBED_1 });
+  await navigationController.onCommitted({ tabId: 1, frameId: 8, url: embedSibling });
+  await tick();
+
+  // ARTICLE (id 1) and EMBED_1 (id 2) are active; embedSibling is queued (per-tab cap is 2).
+  assert.deepEqual(probeCalls.map((p) => [p.id, p.url]), [
+    [1, ARTICLE],
+    [2, EMBED_1],
+  ]);
+
+  // Navigating subframe 5 away cancels only EMBED_1 (id 2), letting sibling drain into slot 2.
+  await navigationController.onCommitted({ tabId: 1, frameId: 5, url: "https://ads.example/empty" });
+  await tick();
+
+  assert.deepEqual(cancelledProbeIds, [2]);
+  assert.equal(tabs.get(1, EMBED_1), undefined);
+  assert.ok(tabs.get(1, ARTICLE));
+  assert.ok(tabs.get(1, embedSibling));
+  assert.deepEqual(probeCalls.map((p) => [p.id, p.url]), [
+    [1, ARTICLE],
+    [2, EMBED_1],
+    [3, embedSibling],
+  ]);
+
+  pendingProbes.get(EMBED_1).reject(new Error("Probe cancelled"));
+  pendingProbes.get(ARTICLE).resolve({ info: okInfo({ title: "Article" }) });
+  pendingProbes.get(embedSibling).resolve({ info: okInfo({ title: "Sibling" }) });
+  await tick();
+  assert.equal(tabs.get(1, ARTICLE).status, "ready");
+  assert.equal(tabs.get(1, embedSibling).status, "ready");
+});
+
+test("subframe about:blank commit during main-frame SPA navigation does not flush deferred streams early", async () => {
+  const pendingMatches = new Map();
+  const { tabs, probeController, navigationController, probeCalls, setTabUrl } = makeNavigationHarness({
+    initialTabUrl: VIDEO_A,
+    matchImpl: (url) => {
+      if (url === VIDEO_A) return Promise.resolve("Youtube");
+      const d = deferred();
+      pendingMatches.set(url, d);
+      return d.promise;
+    },
+  });
+
+  await navigationController.onCommitted({ tabId: 1, frameId: 0, url: VIDEO_A });
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+  assert.equal(probeCalls.length, 1); // only VIDEO_A site probe
+
+  // Main-frame SPA transition starts awaiting match for FEED.
+  setTabUrl(FEED);
+  const mainNav = navigationController.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: FEED });
+  assert.equal(tabs.hasSite(1), false);
+
+  // Subframe commits about:blank while main-frame match is still pending.
+  await navigationController.onCommitted({ tabId: 1, frameId: 5, url: "about:blank" });
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+  assert.equal(probeCalls.length, 1);
+
+  // Once main-frame match resolves with no extractor, deferred stream flushes and probes normally.
+  pendingMatches.get(FEED).resolve(null);
+  await mainNav;
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, false);
+  assert.equal(tabs.get(1, STREAM_OLD).status, "ready");
+  assert.deepEqual(probeCalls.map((p) => p.url), [VIDEO_A, STREAM_OLD]);
+});
