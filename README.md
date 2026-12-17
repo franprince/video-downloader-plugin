@@ -1,6 +1,6 @@
-# <img src="extension/icons/logo.svg" alt="" width="32" height="32" align="absmiddle"> Brave Video Downloader
+# <img src="extension/icons/logo.svg" alt="" width="32" height="32" align="absmiddle"> Koma — Video Downloader
 
-A personal Video DownloadHelper replacement for Brave on Fedora: click the icon, pick the highest quality, download. No speed cap. The extension finds videos, and a local helper does the downloading with yt-dlp and ffmpeg.
+**Koma** (from Japanese コマ, meaning a single film or video frame) is a personal Video DownloadHelper replacement for Chromium-based browsers (such as Brave) on Fedora: click the icon, pick the highest quality, download. No speed cap. The extension finds videos on the page, and a local helper does the downloading with `yt-dlp` and `ffmpeg`.
 
 ## Status (2026-10-26)
 
@@ -15,12 +15,14 @@ v1 is built. Automated tests pass, and most of the end-to-end checklist passed i
 ./install.sh
 ```
 
-The script checks for `python3`, `yt-dlp` and `ffmpeg` and prints the `dnf` line if any is missing. It registers the helper with Brave by writing one file under `~/.config`, so no sudo is needed. Then:
+The script checks for `python3`, `yt-dlp` and `ffmpeg` and prints the `dnf` line if any is missing. It registers the native helper with Brave by writing one file under `~/.config`, so no sudo is needed. Then:
 
 1. Open `brave://extensions` and turn on **Developer mode**.
 2. Click **Load unpacked** and pick the `extension/` folder.
 
 The extension ID is always `ighfmliadocnhmlklegpoghakpacgfnf`, because the key is fixed in `manifest.json`. The helper runs straight from this repo, so edits take effect without reinstalling: reload the extension in `brave://extensions` to restart the helper.
+
+> **Backward compatibility:** Although the extension is branded **Koma**, internal identifiers (`com.fran.video_downloader` native messaging host ID, `helper/bvd_host.py`, and the repository folder name `brave-video-downloader`) remain unchanged so already-installed native helpers continue to work without re-registration.
 
 ## Use
 

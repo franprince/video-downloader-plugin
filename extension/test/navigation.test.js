@@ -247,7 +247,7 @@ test("onReferenceFragmentUpdated with hash-route change clears prior-route items
   assert.equal(tabs.get(1, hash2).status, "ready");
 });
 
-test("main-frame SPA route transition clears prior-route streams, cancels prior stream probes, and keeps streams sniffed for the new route", async () => {
+test("main-frame SPA route transition keeps streams fetched before it (as develop did) and adds new ones", async () => {
   const pendingMatches = new Map();
   const pendingProbes = new Map();
 
@@ -284,10 +284,11 @@ test("main-frame SPA route transition clears prior-route streams, cancels prior 
   setTabUrl(FEED);
   const navPromise = navigationController.onHistoryStateUpdated({ tabId: 1, frameId: 0, url: FEED });
 
-  // Prior-route stream is cleared and its active probe (id 1) is cancelled synchronously.
-  assert.equal(tabs.get(1, STREAM_OLD), undefined);
-  assert.deepEqual(cancelledProbeIds, [1]);
-  pendingProbes.get(STREAM_OLD).reject(new Error("Probe cancelled"));
+  // A stream fetched just before pushState is never requested again, so it stays and its probe
+  // goes on; only site probes are cancelled on a route change.
+  assert.ok(tabs.get(1, STREAM_OLD));
+  assert.deepEqual(cancelledProbeIds, []);
+  pendingProbes.get(STREAM_OLD).resolve({ info: okInfo({ title: "Old Stream" }) });
   await oldStreamPromise;
 
   // A new stream sniffed AFTER the transition started (while checkSite is still in-flight) must survive.
@@ -301,7 +302,7 @@ test("main-frame SPA route transition clears prior-route streams, cancels prior 
   pendingProbes.get(STREAM_NEW).resolve({ info: okInfo({ title: "New Stream" }) });
   await newStreamPromise;
 
-  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_NEW]);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_OLD, STREAM_NEW]);
   assert.equal(tabs.get(1, STREAM_NEW).status, "ready");
 });
 
@@ -407,4 +408,33 @@ test("onTabRemoved clears lastUrl entries, cancels active probes/navGenerations,
   await navInFlight;
   assert.equal(tabs.items(42).length, 0);
   assert.equal(tabs._tabs.has(42), false);
+});
+
+test("when the iframe whose site hid the page's stream navigates away, the stream is released and probed", async () => {
+  const { tabs, probeController, navigationController, probeCalls } = makeNavigationHarness({
+    initialTabUrl: ARTICLE,
+    matchImpl: async (url) => (url === EMBED_1 ? "Vimeo" : null),
+    probeImpl: async (payload) => {
+      if (payload.url === EMBED_1) return new Promise(() => {}); // the embed's probe is still running
+      return { info: okInfo({ title: payload.title || "Video" }) };
+    },
+  });
+  await navigationController.onCommitted({ tabId: 1, frameId: 0, url: ARTICLE });
+  navigationController.onCommitted({ tabId: 1, frameId: 5, url: EMBED_1 });
+  await tick();
+  await tick();
+  assert.ok(tabs.get(1, EMBED_1));
+
+  // The page's own stream waits behind the embed's site row.
+  await probeController.onStreamFound(1, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, true);
+
+  // The iframe loads a page without a video: its site row goes, and the stream must not stay stuck.
+  await navigationController.onCommitted({ tabId: 1, frameId: 5, url: "https://ads.example/promo" });
+  await tick();
+  assert.equal(tabs.get(1, EMBED_1), undefined);
+  assert.deepEqual(tabs.items(1).map((i) => i.url), [STREAM_OLD]);
+  assert.equal(tabs.get(1, STREAM_OLD).deferred, false);
+  assert.ok(probeCalls.some((p) => p.url === STREAM_OLD));
+  assert.equal(tabs.get(1, STREAM_OLD).status, "ready");
 });

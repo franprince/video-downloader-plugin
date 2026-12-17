@@ -120,10 +120,12 @@ export function createNavigationController({
       matchScheduler?.cancelTab(tabId);
       probeController?.cancelTab(tabId);
       tabs?.reset(tabId);
-    } else {
-      setLastUrl(tabId, frameId, url);
-      tabs?.resetFrame?.(tabId, frameId);
+      return checkSite?.(tabId, frameId, url);
     }
+    setLastUrl(tabId, frameId, url);
+    // Through the probe controller, so streams waiting on this frame's old site are released.
+    if (probeController?.onRouteTransition) return probeController.onRouteTransition(d);
+    tabs?.resetFrame?.(tabId, frameId);
     return checkSite?.(tabId, frameId, url);
   }
 

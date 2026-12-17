@@ -2,6 +2,7 @@
 // behind a site match until they become visible.
 
 import { createActiveTabTracker } from "./active-tabs.js";
+import { isUnloadedTab } from "./matches.js";
 import {
   MAX_CONCURRENT_PROBES_GLOBAL,
   MAX_CONCURRENT_PROBES_PER_TAB,
@@ -67,6 +68,11 @@ export function createProbeController({
     scheduler.clear();
   }
 
+  function onHelperDisconnected(reason) {
+    clear();
+    tabs.failProbing(reason);
+  }
+
   async function probeStream(tabId, item) {
     if (!tabs.get(tabId, item.key)) return;
     if (tabs.hasSite(tabId)) {
@@ -99,7 +105,7 @@ export function createProbeController({
 
   async function onStreamFound(tabId, media, headers, { urlValidated = false } = {}) {
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
-    if (!tabs.canAddStream(tabId, media.url)) return;
+    if (!tabs.canAddStream(tabId, media.url, media.kind)) return;
     const tab = await getTab(tabId).catch(() => null);
     if (!tab) return;
     const item = tabs.addStream(tabId, {
@@ -129,31 +135,61 @@ export function createProbeController({
     }
   }
 
+  // A real same-document route change in a frame. In the main frame this is what develop did for
+  // any history update: drop the site rows and site probes, keep the streams (one fetched just
+  // before pushState is never requested again), recheck, and release streams if no site is left.
+  // In a subframe only that frame's site rows go; its streams are released the same way.
   async function onRouteTransition(d) {
     let navGen = null;
     if (d.frameId === 0) {
-      cancelTab(d.tabId);
       navGen = nextNavGen++;
       navGenerations.set(d.tabId, navGen);
-      tabs.resetRoute(d.tabId);
+      cancelTab(d.tabId, { source: "site" });
+      tabs.resetSite(d.tabId);
     } else {
       tabs.resetFrame(d.tabId, d.frameId);
     }
     await checkSite(d.tabId, d.frameId, d.url);
-    if (d.frameId === 0 && navGenerations.get(d.tabId) === navGen && !tabs.hasSite(d.tabId)) {
+    const current = d.frameId !== 0 || navGenerations.get(d.tabId) === navGen;
+    if (current && !tabs.hasSite(d.tabId)) {
       await flushDeferredStreams(d.tabId);
     }
   }
 
-  function reprobeAll() {
+  async function reprobeAll() {
+    const candidates = [];
+    const tabIds = new Set();
+    for (const [tabId, item] of tabs.reprobeCandidates()) {
+      if (item.status === "ready") continue;
+      candidates.push([tabId, item]);
+      tabIds.add(tabId);
+    }
+    if (!candidates.length) return [];
+
+    const loadedTabs = new Set();
+    await Promise.all(
+      [...tabIds].map(async (tabId) => {
+        const tab = await getTab(tabId).catch(() => null);
+        if (!isUnloadedTab(tab)) loadedTabs.add(tabId);
+      }),
+    );
+
     const activeItems = [];
     const backgroundItems = [];
     tabs.batch(() => {
-      for (const [tabId, item] of tabs.reprobeCandidates()) {
-        if (item.status === "ready") continue;
-        tabs.setProbing(tabId, item.key);
-        if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, item]);
-        else backgroundItems.push([tabId, item]);
+      for (const [tabId, item] of candidates) {
+        if (!loadedTabs.has(tabId)) continue;
+        const current = tabs.get(tabId, item.key);
+        if (!current || current.status === "ready") continue;
+        // Candidates list a tab's sites first, so a site being retried already hides its streams:
+        // those wait for the site, as in probeStream, instead of being probed alongside it.
+        if (current.source === "stream" && tabs.hasSite(tabId)) {
+          tabs.setDeferred(tabId, current.key, true);
+          continue;
+        }
+        tabs.setProbing(tabId, current.key);
+        if (scheduler.isActiveTab(tabId)) activeItems.push([tabId, current]);
+        else backgroundItems.push([tabId, current]);
       }
     });
     const ordered = activeItems.concat(backgroundItems);
@@ -169,5 +205,6 @@ export function createProbeController({
     reprobeAll,
     cancelTab,
     clear,
+    onHelperDisconnected,
   };
 }

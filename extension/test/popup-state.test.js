@@ -1080,6 +1080,77 @@ test("handleFetchThumbnailRequest skips postMessage when port is absent from pop
   assert.equal(called, 0);
 });
 
+test("handleCancelRequest skips helper.request when markCancelling returns false", async () => {
+  const storage = { get: async () => ({}), set: async () => {} };
+  const downloads = new DownloadStore({ storage, now: () => 1000 });
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-done", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
+  });
+  downloads.apply({ event: "done", downloadId: "dl-done", path: "/tmp/done.mp4" });
+
+  downloads.create({
+    item: fullItem(),
+    tabId: 1,
+    height: 1080,
+    request: { downloadId: "dl-cancelling", url: "https://cdn.example.com/live/master.m3u8", kind: "stream" },
+  });
+  downloads.markCancelling("dl-cancelling");
+
+  const received = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const popups = new Map([[port, 1]]);
+  const calls = [];
+  const helper = {
+    request(type, fields) {
+      calls.push({ type, fields });
+      return Promise.resolve({ ok: true });
+    },
+  };
+
+  for (const downloadId of ["dl-unknown", "dl-done", "dl-cancelling"]) {
+    await handleCancelRequest({
+      downloads,
+      helper,
+      popups,
+      port,
+      msg: { type: "cancel", downloadId },
+      warn: () => {},
+    });
+  }
+
+  assert.deepEqual(calls, []);
+  assert.deepEqual(received, []);
+});
+
+test("handleCancelRequest delegates to downloadController and posts cancel_error on rejection", async () => {
+  const received = [];
+  const warnings = [];
+  const port = { postMessage: (msg) => received.push(msg) };
+  const popups = new Map([[port, 1]]);
+  const cancelledIds = [];
+  const downloadController = {
+    cancel(downloadId) {
+      cancelledIds.push(downloadId);
+      return Promise.reject(new Error("Cancel failed"));
+    },
+  };
+
+  await handleCancelRequest({
+    downloadController,
+    popups,
+    port,
+    msg: { type: "cancel", downloadId: "dl-77" },
+    warn: (...args) => warnings.push(args),
+  });
+
+  assert.deepEqual(cancelledIds, ["dl-77"]);
+  assert.deepEqual(received, [{ type: "cancel_error", downloadId: "dl-77", message: "Cancel failed" }]);
+  assert.equal(warnings.length, 1);
+});
+
 test("postToPopup delivers messages, catches disconnected-port errors and prunes dead ports, and skips untracked ports", () => {
   const received = [];
   const okPort = { postMessage: (msg) => received.push(msg) };
