@@ -336,22 +336,6 @@ def fetch_pooled_get(
 
             ssl_context = _get_default_https_context() if scheme == "https" else None
 
-            def release_hop_connection(
-                active_conn: _PinnedConn | None,
-                response: http.client.HTTPResponse,
-            ) -> bool:
-                return _release_if_clean(
-                    pool,
-                    scheme,
-                    host,
-                    port,
-                    ssl_context,
-                    active_conn,
-                    response,
-                    cancel_state,
-                    caller_requested_close=caller_requested_close,
-                )
-
             conn = pool.acquire(scheme, host, port, ssl_context, addrs)
             reused = conn is not None
 
@@ -445,7 +429,17 @@ def fetch_pooled_get(
                     ):
                         try:
                             drained = resp.read(_READ_CHUNK_BYTES + 1)
-                            if len(drained) <= _READ_CHUNK_BYTES and release_hop_connection(conn, resp):
+                            if len(drained) <= _READ_CHUNK_BYTES and _release_if_clean(
+                                pool,
+                                scheme,
+                                host,
+                                port,
+                                ssl_context,
+                                conn,
+                                resp,
+                                cancel_state,
+                                caller_requested_close=caller_requested_close,
+                            ):
                                 conn = None
                         except (OSError, http.client.HTTPException) as e:
                             if cancel_state is not None and cancel_state.is_cancelled():
@@ -467,7 +461,17 @@ def fetch_pooled_get(
                 result = consume(resp, current_url, check_cancelled)
                 check_cancelled()
 
-                if release_hop_connection(conn, resp):
+                if _release_if_clean(
+                    pool,
+                    scheme,
+                    host,
+                    port,
+                    ssl_context,
+                    conn,
+                    resp,
+                    cancel_state,
+                    caller_requested_close=caller_requested_close,
+                ):
                     conn = None
 
                 return result
