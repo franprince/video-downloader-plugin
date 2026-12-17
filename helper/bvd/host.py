@@ -42,6 +42,17 @@ def _hashable_field(value: object) -> object:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def _resolve_strict_path(path: Path, missing_message: str) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError as e:
+        raise ValueError(missing_message) from e
+    except PermissionError as e:
+        raise ValueError("Permission denied accessing the file.") from e
+    except (OSError, RuntimeError) as e:
+        raise ValueError("Could not access the file.") from e
+
+
 def _probe_dedup_key(msg: dict) -> tuple | None:
     """Key for sharing one yt-dlp probe between identical concurrent requests, or None to run alone.
 
@@ -341,22 +352,8 @@ class Host:
         raw_path = msg.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise ValueError("reveal path is required")
-        try:
-            downloads_root = self._downloads_dir.resolve(strict=True)
-        except FileNotFoundError as e:
-            raise ValueError("Downloads folder not found.") from e
-        except PermissionError as e:
-            raise ValueError("Permission denied accessing the file.") from e
-        except (OSError, RuntimeError) as e:
-            raise ValueError("Could not access the file.") from e
-        try:
-            resolved = Path(raw_path).resolve(strict=True)
-        except FileNotFoundError as e:
-            raise ValueError("File not found. It may have been moved or deleted.") from e
-        except PermissionError as e:
-            raise ValueError("Permission denied accessing the file.") from e
-        except (OSError, RuntimeError) as e:
-            raise ValueError("Could not access the file.") from e
+        downloads_root = _resolve_strict_path(self._downloads_dir, "Downloads folder not found.")
+        resolved = _resolve_strict_path(Path(raw_path), "File not found. It may have been moved or deleted.")
         if not resolved.is_relative_to(downloads_root):
             raise ValueError("path is outside downloads directory")
         if not resolved.is_file():
