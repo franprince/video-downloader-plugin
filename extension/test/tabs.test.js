@@ -931,3 +931,54 @@ test("hidden stream playlist removal skips onChange while visible stream playlis
   assert.equal(store.get(2, MEDIA), undefined);
   assert.equal(store._tabs.has(2), false);
 });
+
+test("onRemove emits deleted chunk keys on series confirmation and skips subsequent rejections", () => {
+  const store = new TabStore();
+  const removed = [];
+  store.onRemove((tabId, keys) => removed.push({ tabId, keys: [...keys] }));
+
+  const chunk1 = "https://cdn/v/720p/12.m4v?sig=a";
+  const chunk2 = "https://cdn/v/720p/13.m4v?sig=b";
+  const chunk3 = "https://cdn/v/720p/14.m4v?sig=c";
+  const chunk4 = "https://cdn/v/720p/15.m4v?sig=d";
+
+  assert.ok(fileStream(store, chunk1, 3));
+  assert.ok(fileStream(store, chunk2, 3));
+  assert.deepEqual(removed, []);
+
+  // Third chunk confirms the series and emits only the two keys deleted from tab.items.
+  assert.equal(fileStream(store, chunk3, 3), null);
+  assert.deepEqual(removed, [{ tabId: 3, keys: [chunk1, chunk2] }]);
+
+  // Subsequent chunks in the confirmed series do not emit onRemove again.
+  assert.equal(fileStream(store, chunk4, 3), null);
+  assert.deepEqual(removed, [{ tabId: 3, keys: [chunk1, chunk2] }]);
+});
+
+test("onRemove emits evicted key on per-tab cap eviction before returning the newly admitted manifest", () => {
+  const store = new TabStore({ maxStreams: 2 });
+  const events = [];
+  store.onRemove((tabId, keys) => events.push({ type: "remove", tabId, keys: [...keys] }));
+  store.onChange((tabId) => events.push({ type: "change", tabId }));
+
+  const f1 = "https://cdn/alpha.mp4";
+  const f2 = "https://cdn/bravo.mp4";
+  assert.ok(fileStream(store, f1, 5));
+  assert.ok(fileStream(store, f2, 5));
+  events.length = 0;
+
+  // Non-manifest at cap is rejected without eviction.
+  assert.equal(fileStream(store, "https://cdn/charlie.mp4", 5), null);
+  assert.deepEqual(events, []);
+
+  // HLS manifest evicts the oldest file stream, emitting onRemove before onChange and returning the new item.
+  const admitted = stream(store, MASTER, 5);
+  assert.ok(admitted);
+  assert.equal(admitted.key, MASTER);
+  assert.equal(store.get(5, f1), undefined);
+  assert.deepEqual(events, [
+    { type: "remove", tabId: 5, keys: [f1] },
+    { type: "change", tabId: 5 },
+  ]);
+});
+

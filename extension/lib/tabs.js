@@ -83,6 +83,7 @@ export class TabStore {
   constructor({ maxStreams = MAX_STREAMS_PER_TAB } = {}) {
     this._tabs = new Map(); // tabId -> {items: Map<key, Item>}
     this._listeners = [];
+    this._removeListeners = [];
     this._maxStreams = maxStreams;
     this._batchDepth = 0;
     this._batchedTabs = new Set();
@@ -90,6 +91,15 @@ export class TabStore {
 
   onChange(fn) {
     this._listeners.push(fn);
+  }
+
+  onRemove(fn) {
+    this._removeListeners.push(fn);
+  }
+
+  _removed(tabId, keys) {
+    if (!keys.length) return;
+    this._removeListeners.forEach((fn) => fn(tabId, keys));
   }
 
   _tab(tabId) {
@@ -205,10 +215,15 @@ export class TabStore {
         entry.keys.push(item.key);
         if (entry.keys.length >= SERIES_MIN) {
           entry.confirmed = true;
-          let removed = false;
-          for (const key of entry.keys) removed = tab.items.delete(key) || removed;
+          const removedKeys = [];
+          for (const key of entry.keys) {
+            if (tab.items.delete(key)) removedKeys.push(key);
+          }
           entry.keys = [];
-          if (removed) this._changed(tabId);
+          if (removedKeys.length > 0) {
+            this._removed(tabId, removedKeys);
+            this._changed(tabId);
+          }
           return null;
         }
       }
@@ -218,6 +233,7 @@ export class TabStore {
         if (evictKey === null) return null;
         tab.items.delete(evictKey);
         tab.evictions = (tab.evictions ?? 0) + 1;
+        this._removed(tabId, [evictKey]);
       }
     }
     const tab = this._tab(tabId);

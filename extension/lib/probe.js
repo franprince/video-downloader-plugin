@@ -74,6 +74,8 @@ export function createProbeController({
     onDemote: (tabId) => scheduler.demoteTab(tabId),
   });
 
+  tabs.onRemove?.((tabId, keys) => scheduler.cancelKeys(tabId, keys));
+
   function clear() {
     navGenerations.clear();
     scheduler.clear();
