@@ -28,6 +28,7 @@ from bvd.netguard import (
 )
 from tests._http_harness import (
     StalledConnectSocket,
+    patch_dns,
     patch_loopback_connect,
     start_http_server,
     start_route_server,
@@ -146,14 +147,7 @@ class FetchTextTest(unittest.TestCase):
 
         redir_port = start_http_server(self, RedirectHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
-
-        def fake_getaddrinfo(host, port, *args, **kwargs):
-            if host == "public.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
-            return real_getaddrinfo(host, port, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"public.example": "93.184.216.34"}), \
              patch_loopback_connect(redir_port):
             for code in (301, 302, 307, 308):
                 status_holder["code"] = code
@@ -178,19 +172,11 @@ class FetchTextTest(unittest.TestCase):
 
         port = start_http_server(self, OkHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         getaddrinfo_calls = []
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "cdn.example":
-                getaddrinfo_calls.append(host)
-                # Simulate DNS rebinding if called a second time: first call returns public IP, second returns loopback.
-                ip = "93.184.216.34" if len(getaddrinfo_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        # Simulate DNS rebinding if called a second time: first call returns public IP, second returns loopback.
+        with patch_dns({"cdn.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=getaddrinfo_calls), \
              patch_loopback_connect(port, recorded_addrs=connected_addrs):
             body = fetch_text(f"http://cdn.example:{port}/media.m3u8", {}, None)
 
@@ -215,7 +201,6 @@ class FetchTextTest(unittest.TestCase):
 
         port = start_http_server(self, OkHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         wrapped_hostnames = []
 
@@ -231,14 +216,7 @@ class FetchTextTest(unittest.TestCase):
 
         getaddrinfo_calls = []
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "cdn.example":
-                getaddrinfo_calls.append(host)
-                ip = "93.184.216.34" if len(getaddrinfo_calls) == 1 else "127.0.0.1"
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"cdn.example": ["93.184.216.34", "127.0.0.1"]}, recorded_hosts=getaddrinfo_calls), \
              patch_loopback_connect(port, recorded_addrs=connected_addrs), \
              mock.patch("bvd.http_fetch._DEFAULT_HTTPS_CONTEXT", None), \
              mock.patch("ssl._create_default_https_context", return_value=FakeSSLContext()):
@@ -265,16 +243,10 @@ class FetchTextTest(unittest.TestCase):
 
         port = start_http_server(self, OkHandler)
 
-        real_getaddrinfo = socket.getaddrinfo
         connected_addrs = []
         hostname_lookups = []
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "cdn.example":
-                hostname_lookups.append(host)
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns(recorded_hosts=hostname_lookups), \
              patch_loopback_connect(port, recorded_addrs=connected_addrs):
             body = fetch_text(
                 f"http://cdn.example:{port}/media.m3u8",
@@ -774,15 +746,8 @@ class ProbeHlsTest(unittest.TestCase):
         ).encode()
         routes = {"/m.m3u8": (200, {}, master)}
         port, hits = start_route_server(self, routes)
-        real_getaddrinfo = socket.getaddrinfo
-
-        def fake_getaddrinfo(host, *args, **kwargs):
-            if host == "unresolvable.invalid":
-                raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
-            return real_getaddrinfo(host, *args, **kwargs)
-
         with patch_loopback_connect(port), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+             patch_dns({"unresolvable.invalid": socket.gaierror(socket.EAI_NONAME, "Name or service not known")}):
             res = probe_hls(f"http://93.184.216.34:{port}/m.m3u8", {}, None, pinned_addrs=("93.184.216.34",))
         self.assertIsNone(res)
         self.assertEqual(hits, ["/m.m3u8"])
@@ -851,16 +816,13 @@ class ProbeHlsTest(unittest.TestCase):
              "httpOnly": False, "hostOnly": False},
         ]
 
-        real_getaddrinfo = socket.getaddrinfo
-
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host in ("www.bitfan.net", "cdn.bitfan.net", "other.example"):
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
         blocked = {"yt_dlp": None, "yt_dlp.cookies": None}
         with mock.patch.dict(sys.modules, blocked), \
-             mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch_dns({
+                 "www.bitfan.net": "93.184.216.34",
+                 "cdn.bitfan.net": "93.184.216.34",
+                 "other.example": "93.184.216.34",
+             }), \
              patch_loopback_connect(port):
             # Same-site master + variant with pre-built CookieJar: jar reused without rebuilding, cookies sent to both (with hostOnly isolation).
             with mock.patch("bvd.hls.build_cookie_jar", wraps=build_cookie_jar) as build_jar:
@@ -1096,14 +1058,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
         server = start_tracking_server(self, KeepAliveHandler)
         port = server.port
         self.addCleanup(close_hls_pool)
-        real_getaddrinfo = socket.getaddrinfo
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "cdn.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"cdn.example": "93.184.216.34"}), \
              patch_loopback_connect(port):
             # Cold probe_hls fetches master + variant over a single TCP connection.
             res = probe_hls(
@@ -1437,14 +1393,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
         server = start_tracking_server(self, RedirectHandler)
         port = server.port
         self.addCleanup(close_hls_pool)
-        real_getaddrinfo = socket.getaddrinfo
 
-        def fake_getaddrinfo(host, p, *args, **kwargs):
-            if host == "cdn.example":
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))]
-            return real_getaddrinfo(host, p, *args, **kwargs)
-
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+        with patch_dns({"cdn.example": "93.184.216.34"}), \
              patch_loopback_connect(port):
             text, final_url = fetch_text_with_url(
                 f"http://cdn.example:{port}/start.m3u8",
