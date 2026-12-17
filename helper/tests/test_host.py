@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -131,10 +131,8 @@ class HostTest(unittest.TestCase):
                 if not stream.closed:
                     stream.close()
             for fd in raw_fds:
-                try:
+                with suppress(OSError):
                     os.close(fd)
-                except OSError:
-                    pass
 
     def test_hello(self):
         r = self.reply(self.converse([{"id": 1, "type": "hello"}]), 1)
@@ -394,7 +392,7 @@ class HostTest(unittest.TestCase):
         release_match = threading.Event()
         revealed: list[Path] = []
 
-        def slow_match(url: str) -> str | None:
+        def slow_match(_url: str) -> str | None:
             match_started.set()
             release_match.wait(timeout=2.0)
             return "Vimeo"
@@ -1020,7 +1018,7 @@ class HostTest(unittest.TestCase):
 
     def test_broken_stdout_stops_writer_and_drops_subsequent_frames(self):
         class _BrokenStream:
-            def write(self, data: bytes) -> int:
+            def write(self, _data: bytes) -> int:
                 raise BrokenPipeError("browser closed stdout")
 
             def flush(self) -> None:
@@ -1061,13 +1059,35 @@ class HostTest(unittest.TestCase):
             self.assertFalse(h.thread.is_alive(), "Host.run hung waiting on stalled stdout writer")
             self.assertLess(elapsed, 1.0)
 
+    def test_shutdown_probes_does_not_hang_when_probe_worker_stalls(self):
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+
+        def stalled_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+            probe_entered.set()
+            release_probe.wait(timeout=5.0)
+            return {"ok": False, "error": "stalled", "drm": False}
+
+        with (
+            mock.patch("bvd.host.PROBE_JOIN_TIMEOUT", 0.1),
+            mock.patch("bvd.host.run_probe", side_effect=stalled_run_probe),
+            self._run_host(release_events=(release_probe,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {"id": 1, "type": "probe", "url": "https://example.com/v", "kind": "site"})
+            self.assertTrue(probe_entered.wait(timeout=2.0))
+            t_close = time.monotonic()
+            h.stop(timeout=2.0)
+            elapsed = time.monotonic() - t_close
+            self.assertFalse(h.thread.is_alive(), "Host.run hung waiting on stalled probe worker")
+            self.assertLess(elapsed, 1.0)
+
     def test_probe_isolates_concurrent_requests_by_context_cookies_headers_and_incognito(self):
         barrier_lock = threading.Lock()
         seen_calls: list[dict] = []
         two_entered = threading.Event()
         release = threading.Event()
 
-        def fake_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+        def fake_run_probe(msg, *_args, **_kwargs):
             with barrier_lock:
                 seen_calls.append(msg)
                 if len(seen_calls) >= 2:
@@ -1156,7 +1176,7 @@ class HostTest(unittest.TestCase):
         release = threading.Event()
         calls: list[dict] = []
 
-        def fake_run_probe(msg, work_dir, ytdlp_cmd, cancel_event=None, proxy_url=None):
+        def fake_run_probe(msg, *_args, **_kwargs):
             calls.append(msg)
             started.set()
             release.wait(timeout=2.0)

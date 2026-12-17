@@ -1,3 +1,4 @@
+import contextlib
 import http.cookiejar
 import http.server
 import socket
@@ -105,21 +106,27 @@ class FetchTextTest(unittest.TestCase):
                 fetch_text(url, {}, None)
 
     def test_fails_closed_on_dns_error_or_empty_result(self):
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=socket.gaierror("fail")):
-            with self.assertRaises(ValueError):
-                validate_public_url("http://nonexistent.invalid/x.m3u8")
-        with mock.patch("bvd.netguard.socket.getaddrinfo", return_value=[]):
-            with self.assertRaises(ValueError):
-                validate_public_url("http://empty.invalid/x.m3u8")
+        with (
+            mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=socket.gaierror("fail")),
+            self.assertRaises(ValueError),
+        ):
+            validate_public_url("http://nonexistent.invalid/x.m3u8")
+        with (
+            mock.patch("bvd.netguard.socket.getaddrinfo", return_value=[]),
+            self.assertRaises(ValueError),
+        ):
+            validate_public_url("http://empty.invalid/x.m3u8")
 
     def test_rejects_hostname_with_any_non_public_address(self):
         mixed = [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80)),
         ]
-        with mock.patch("bvd.netguard.socket.getaddrinfo", return_value=mixed):
-            with self.assertRaises(ValueError):
-                fetch_text("http://dual.example/x.m3u8", {}, None)
+        with (
+            mock.patch("bvd.netguard.socket.getaddrinfo", return_value=mixed),
+            self.assertRaises(ValueError),
+        ):
+            fetch_text("http://dual.example/x.m3u8", {}, None)
 
     def test_rejects_http_redirects_to_loopback(self):
         canary_hits = []
@@ -278,23 +285,24 @@ class FetchTextTest(unittest.TestCase):
 
         redir_port = start_http_server(self, RedirectHandler)
 
-        with patch_loopback_connect(redir_port):
-            with self.assertRaises(ValueError):
-                fetch_text(
-                    f"http://public.example:{redir_port}/playlist.m3u8",
-                    {},
-                    None,
-                    pinned_addrs=("93.184.216.34",),
-                )
+        with patch_loopback_connect(redir_port), self.assertRaises(ValueError):
+            fetch_text(
+                f"http://public.example:{redir_port}/playlist.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
 
         self.assertEqual(canary_hits, [])
 
     def test_cancel_event_interrupts_stalled_fetch_promptly(self):
         preset = threading.Event()
         preset.set()
-        with mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")):
-            with self.assertRaises(FetchCancelled):
-                fetch_text("http://cdn.example/x.m3u8", {}, None, cancel_event=preset)
+        with (
+            mock.patch("bvd.netguard.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")),
+            self.assertRaises(FetchCancelled),
+        ):
+            fetch_text("http://cdn.example/x.m3u8", {}, None, cancel_event=preset)
 
         for mode in ("headers", "body"):
             with self.subTest(mode=mode):
@@ -388,7 +396,7 @@ class FetchTextTest(unittest.TestCase):
                 self.addCleanup(lambda peers=cleanup_peers: [s.close() for s in peers])
                 stalled_socks = []
 
-                def stalled_create_nonblocking(addr, target_port, source_address=None):
+                def stalled_create_nonblocking(addr, target_port, _source_address=None):
                     stalled = StalledConnectSocket(cleanup_peers)
                     stalled_socks.append(stalled)
                     entered.set()
@@ -668,14 +676,13 @@ class ProbeHlsTest(unittest.TestCase):
         ).encode()
         routes = {"/evil.m3u8": (200, {}, evil_master)}
         port, _hits = start_route_server(self, routes)
-        with patch_loopback_connect(port):
-            with self.assertRaises(ValueError) as cm:
-                probe_hls(
-                    f"http://93.184.216.34:{port}/evil.m3u8",
-                    {},
-                    None,
-                    pinned_addrs=("93.184.216.34",),
-                )
+        with patch_loopback_connect(port), self.assertRaises(ValueError) as cm:
+            probe_hls(
+                f"http://93.184.216.34:{port}/evil.m3u8",
+                {},
+                None,
+                pinned_addrs=("93.184.216.34",),
+            )
         self.assertNotIsInstance(cm.exception, UnresolvableHostError)
 
     def test_unresolvable_variant_host_falls_back_without_fetching_it(self):
@@ -702,7 +709,7 @@ class ProbeHlsTest(unittest.TestCase):
         )
         seen_cookies = []
 
-        def fake_fetch(url, headers, cookies, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fake_fetch(url, _headers, cookies, *_args, **_kwargs):
             seen_cookies.append((url, cookies))
             if url.endswith("master.m3u8"):
                 return master, url
@@ -715,7 +722,7 @@ class ProbeHlsTest(unittest.TestCase):
                 {},
                 jar,
                 pinned_addrs=("93.184.216.34",),
-                same_site=lambda a, b: False,
+                same_site=lambda _a, _b: False,
             )
         self.assertIsNotNone(res)
         self.assertEqual(seen_cookies, [
@@ -803,31 +810,35 @@ class ProbeHlsTest(unittest.TestCase):
         )
         timeouts_seen = []
 
-        def slow_first_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def slow_first_fetch(url, *_args, timeout=15, **_kwargs):
             timeouts_seen.append(timeout)
             time.sleep(0.08)
             return master, url
 
-        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=slow_first_fetch):
-            with self.assertRaises(TimeoutError):
-                probe_hls(
-                    "https://93.184.216.34/master.m3u8",
-                    {},
-                    None,
-                    timeout=0.05,
-                    pinned_addrs=("93.184.216.34",),
-                )
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=slow_first_fetch),
+            self.assertRaises(TimeoutError),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                timeout=0.05,
+                pinned_addrs=("93.184.216.34",),
+            )
         self.assertEqual(len(timeouts_seen), 1)
 
-        with mock.patch("bvd.hls.fetch_text_with_url", side_effect=urllib.error.URLError(TimeoutError("timed out"))):
-            with self.assertRaises(TimeoutError):
-                probe_hls(
-                    "https://93.184.216.34/master.m3u8",
-                    {},
-                    None,
-                    timeout=5.0,
-                    pinned_addrs=("93.184.216.34",),
-                )
+        with (
+            mock.patch("bvd.hls.fetch_text_with_url", side_effect=urllib.error.URLError(TimeoutError("timed out"))),
+            self.assertRaises(TimeoutError),
+        ):
+            probe_hls(
+                "https://93.184.216.34/master.m3u8",
+                {},
+                None,
+                timeout=5.0,
+                pinned_addrs=("93.184.216.34",),
+            )
 
     def test_pre_fetch_cancellation_skips_fetch_and_variant_dns(self):
         cancel = threading.Event()
@@ -852,7 +863,7 @@ class ProbeHlsTest(unittest.TestCase):
         cancel_after_master = threading.Event()
         calls: list[str] = []
 
-        def fetch_then_cancel(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fetch_then_cancel(url, *_args, **_kwargs):
             calls.append(url)
             cancel_after_master.set()
             return master, url
@@ -874,7 +885,7 @@ class ProbeHlsTest(unittest.TestCase):
     def test_post_error_cancellation_translates_to_fetch_cancelled(self):
         cancel_initial = threading.Event()
 
-        def fail_and_cancel_initial(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fail_and_cancel_initial(*_args, **_kwargs):
             cancel_initial.set()
             raise OSError("connection reset")
 
@@ -897,7 +908,7 @@ class ProbeHlsTest(unittest.TestCase):
         )
         cancel_variant = threading.Event()
 
-        def fail_and_cancel_variant(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fail_and_cancel_variant(url, *_args, **_kwargs):
             if url.endswith("master.m3u8"):
                 return master, url
             cancel_variant.set()
@@ -934,7 +945,7 @@ class ProbeHlsTest(unittest.TestCase):
             "https://93.184.216.35/720.m3u8\n"
         )
 
-        def fake_fetch(url, headers, cookie_path, timeout=15, *, pinned_addrs=None, cancel_event=None):
+        def fake_fetch(url, *_args, **_kwargs):
             if url.endswith("master.m3u8"):
                 return master, url
             raise UnresolvableHostError("redirect host unresolvable")
@@ -1002,7 +1013,7 @@ class ProbeHlsTest(unittest.TestCase):
                     f"{variant_uri}\n"
                 )
 
-                def fake_fetch(url, headers, cookie_jar, timeout=15, *, pinned_addrs=None, cancel_event=None):
+                def fake_fetch(url, headers, *_args, **_kwargs):
                     seen_calls.append((url, dict(headers)))
                     if url == master_url:
                         return master, final_master_url
@@ -1101,17 +1112,13 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
                     if mode["chunked"]:
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
-                        try:
+                        with contextlib.suppress(OSError):
                             self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n")
-                        except OSError:
-                            pass
                     else:
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
-                        try:
+                        with contextlib.suppress(OSError):
                             self.wfile.write(payload)
-                        except OSError:
-                            pass
                     return
                 body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
                 self.send_response(200)
@@ -1249,10 +1256,8 @@ class HlsKeepAlivePoolTest(unittest.TestCase):
             self.assertEqual(server.accepted_connections, 1)
 
             # 2. Server closes socket while idle; acquire discards it and opens fresh connection.
-            try:
+            with contextlib.suppress(OSError):
                 server.sockets[0].shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
             server.sockets[0].close()
 
             self.assertEqual(

@@ -54,9 +54,7 @@ def _is_local_ffmpeg_input(fmt: dict, fallback_protocol: str | None = None) -> b
     if "://" in stripped or stripped.startswith("//"):
         return False
     if _SCHEME_RE.match(stripped):
-        if os.name == "nt" and _WINDOWS_DRIVE_RE.match(stripped):
-            return True
-        return False
+        return os.name == "nt" and bool(_WINDOWS_DRIVE_RE.match(stripped))
     return True
 
 

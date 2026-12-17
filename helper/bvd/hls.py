@@ -42,9 +42,7 @@ def _is_drm_key(attributes: str) -> bool:
     keyformat = _KEYFORMAT.search(attributes)
     if method and method.group(1) == "NONE":
         return False
-    if method and method.group(1) == "AES-128" and (not keyformat or keyformat.group(1) == "identity"):
-        return False
-    return True
+    return not (method and method.group(1) == "AES-128" and (not keyformat or keyformat.group(1) == "identity"))
 
 
 def hls_summary(text: str) -> dict:

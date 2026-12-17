@@ -90,6 +90,22 @@ def _normalized_origin(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]
     return scheme, host, effective_port
 
 
+def _url_origin(url: object) -> tuple[str, str, int] | None:
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    return _normalized_origin(parsed)
+
+
+def _is_same_origin(first_url: object, second_url: object) -> bool:
+    first_origin = _url_origin(first_url)
+    second_origin = _url_origin(second_url)
+    return first_origin is not None and second_origin is not None and first_origin == second_origin
+
+
 def sanitize_referer(referer: object, target_url: str | None = None) -> str | None:
     """Enforce strict-origin-when-cross-origin Referer sanitization.
 
@@ -116,13 +132,7 @@ def sanitize_referer(referer: object, target_url: str | None = None) -> str | No
     origin_str = f"{scheme}://{netloc}"
 
     if target_url is not None:
-        if not isinstance(target_url, str) or not target_url:
-            return None
-        try:
-            target_parsed = urllib.parse.urlsplit(target_url)
-        except ValueError:
-            return None
-        target_origin = _normalized_origin(target_parsed)
+        target_origin = _url_origin(target_url)
         if target_origin is None:
             return None
         target_scheme = target_origin[0]
@@ -135,16 +145,6 @@ def sanitize_referer(referer: object, target_url: str | None = None) -> str | No
     return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
 
 
-def _url_origin(url: object) -> tuple[str, str, int] | None:
-    if not isinstance(url, str) or not url:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(url)
-    except ValueError:
-        return None
-    return _normalized_origin(parsed)
-
-
 def sanitize_headers_for_target(
     headers: Mapping[str, str],
     from_url: str,
@@ -154,9 +154,7 @@ def sanitize_headers_for_target(
 
     Preserves headers verbatim when from_url and to_url share the same normalized origin.
     """
-    from_origin = _url_origin(from_url)
-    to_origin = _url_origin(to_url)
-    if from_origin is not None and to_origin is not None and from_origin == to_origin:
+    if _is_same_origin(from_url, to_url):
         return dict(headers)
 
     sanitized: dict[str, str] = {}
@@ -206,12 +204,7 @@ def validate_headers(
                 header_referer = value
             else:
                 extra[canonical] = value
-    same_origin = True
-    if source_url is not None:
-        src_origin = _url_origin(source_url)
-        dst_origin = _url_origin(target_url)
-        same_origin = src_origin is not None and dst_origin is not None and src_origin == dst_origin
-    if not same_origin:
+    if source_url is not None and not _is_same_origin(source_url, target_url):
         extra.pop("Origin", None)
         effective_referer = header_referer if header_referer is not None else raw_referer
         validated_referer = sanitize_referer(effective_referer, target_url) if effective_referer is not None else None

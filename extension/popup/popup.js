@@ -10,6 +10,7 @@ import {
   createLiveAnnouncer,
   diffAnnouncements,
   formatBannerMessage,
+  isHelperErrorStatus,
 } from "../lib/announcements.js";
 import { formatDuration, formatSpeed, qualityLabel, typeTag } from "../lib/format.js";
 import { validateTabId } from "../lib/tab-id.js";
@@ -1141,8 +1142,7 @@ function resolveBannerView(helper) {
       forceResetCopy: true,
     };
   }
-  const isError = status === "missing" || status === "deps" || status === "reconnecting" || status === "stopped";
-  if (!isError) return null;
+  if (!isHelperErrorStatus(status)) return null;
   return {
     className: "banner",
     message: formatBannerMessage(helper),
