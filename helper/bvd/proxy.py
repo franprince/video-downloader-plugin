@@ -15,6 +15,7 @@ import urllib.parse
 from collections.abc import Mapping
 
 from . import netguard
+from .framing import read_exact
 from .http_fetch import _PinnedHTTPConnection
 from .http_pool import _KeepAliveConnectionPool, _connection_header_tokens
 
@@ -268,15 +269,7 @@ class _GuardingProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _read_exact(self, size: int) -> bytes:
         """Read up to size bytes from self.rfile, looping until size bytes are read or EOF is reached."""
-        chunks: list[bytes] = []
-        remaining = size
-        while remaining > 0:
-            chunk = self.rfile.read(remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+        return read_exact(self.rfile, size)
 
     def _drain_rfile_buffer(self) -> bytes:
         """Drain any bytes already buffered in self.rfile without blocking on self.connection."""

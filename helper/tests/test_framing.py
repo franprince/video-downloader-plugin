@@ -8,6 +8,7 @@ from bvd.framing import (
     FramingError,
     MessageTooLarge,
     encode_message,
+    read_exact,
     read_message,
     write_encoded_message,
     write_message,
@@ -72,6 +73,25 @@ class FramingTest(unittest.TestCase):
         self.assertEqual(len(body), MAX_INCOMING)
         msg = read_message(io.BytesIO(struct.pack("=I", len(body)) + body))
         self.assertEqual(msg, {"x": pad})
+
+    def test_read_exact_reassembles_multi_chunk_reads(self):
+        reader = _ChunkedReader(b"abcdefghijkl", chunk_size=3)
+        self.assertEqual(read_exact(reader, 10), b"abcdefghij")
+        self.assertEqual(read_exact(reader, 2), b"kl")
+
+    def test_read_exact_returns_partial_bytes_on_premature_eof(self):
+        reader = _ChunkedReader(b"abcde", chunk_size=2)
+        self.assertEqual(read_exact(reader, 10), b"abcde")
+        self.assertEqual(read_exact(io.BytesIO(b""), 4), b"")
+
+    def test_read_exact_zero_or_negative_size_does_not_read_stream(self):
+        class _FailOnRead:
+            def read(self, size: int = -1) -> bytes:
+                raise AssertionError(f"unexpected read({size})")
+
+        stream = _FailOnRead()
+        self.assertEqual(read_exact(stream, 0), b"")
+        self.assertEqual(read_exact(stream, -5), b"")
 
     def test_chunked_reads_reassemble_message(self):
         buf = io.BytesIO()
