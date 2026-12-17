@@ -401,15 +401,21 @@ function progressLabelTarget(download) {
   return typeof download.request?.url === "string" ? download.request.url.trim() : "";
 }
 
-function progressBar({ label, percent, indeterminate = false }) {
+function progressBar({
+  label,
+  percent,
+  indeterminate = false,
+  indeterminateText = "Merging…",
+  indeterminateValueText = "Merging",
+}) {
   if (indeterminate) {
     const fill = el("div", { className: "fill", "aria-hidden": "true" });
-    const pct = el("span", { className: "pct" }, "Merging…");
+    const pct = el("span", { className: "pct" }, indeterminateText);
     const bar = el("div", {
       className: "bar indeterminate",
       role: "progressbar",
       "aria-label": label,
-      "aria-valuetext": "Merging",
+      "aria-valuetext": indeterminateValueText,
     }, fill, pct);
     return { bar, fill, pct };
   }
@@ -577,6 +583,8 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         label,
         percent: d.percent,
         indeterminate: d.cancellingFrom === "merging",
+        indeterminateText: "Cancelling…",
+        indeterminateValueText: "Cancelling",
       });
       const cancellingBtn = scopedButton(
         "Cancelling…",
