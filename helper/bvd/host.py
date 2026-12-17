@@ -17,6 +17,7 @@ from typing import BinaryIO
 from .downloads import DownloadManager, sweep_stale_work_dirs
 from .env import cache_dir, downloads_dir, find_tools
 from .framing import FramingError, MessageTooLarge, encode_message, read_message, write_encoded_message
+from .hls import close_hls_pool
 from . import matching
 from .probe import run_probe
 from .proxy import SSRFGuardProxy
@@ -98,6 +99,7 @@ class Host:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
             self._manager.cancel_all()
             self._shutdown_probes()
+            close_hls_pool()
             self._proxy.close()
             self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
             close_thumbnail_pool()

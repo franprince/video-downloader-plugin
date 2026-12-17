@@ -10,9 +10,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bvd.cookiefile import write_cookie_file as real_write_cookie_file
+from bvd.cookiefile import (
+    build_cookie_jar as real_build_cookie_jar,
+    write_cookie_file as real_write_cookie_file,
+)
 from bvd.hls import fetch_text as real_fetch_text
-from bvd.http_fetch import build_pinned_opener as real_build_pinned_opener
 from bvd.netguard import clear_dns_cache
 from bvd.probe import _parse_probe_stdout, is_same_site, run_probe, vimeo_player_url
 from tests._http_harness import patch_loopback_connect, start_http_server, start_route_server
@@ -1064,13 +1066,13 @@ class HlsFastPathProbeTest(unittest.TestCase):
                 url=f"http://www.bitfan.net:{port}/same-master.m3u8",
                 cookies=cookies,
             )
-            with mock.patch("bvd.hls.build_pinned_opener", wraps=real_build_pinned_opener) as build_opener:
+            with mock.patch("bvd.probe.build_cookie_jar", wraps=real_build_cookie_jar) as build_jar:
                 reply = run_probe(same_req, absent_work, FAKE)
             self.assertTrue(reply["ok"])
             self.assertTrue(reply["info"]["useCookies"])
             self.assertEqual(reply["info"]["heights"], [720])
             self.assertFalse(absent_work.exists())
-            self.assertEqual(build_opener.call_count, 1)
+            self.assertEqual(build_jar.call_count, 1)
             self.assertEqual(received, [("/same-master.m3u8", "sid=abc"), ("/720.m3u8", "sid=abc")])
 
             # Cross-site variant omits cookies
@@ -1082,11 +1084,11 @@ class HlsFastPathProbeTest(unittest.TestCase):
                 url=f"http://www.bitfan.net:{port}/cross-master.m3u8",
                 cookies=cookies,
             )
-            with mock.patch("bvd.hls.build_pinned_opener", wraps=real_build_pinned_opener) as build_opener:
+            with mock.patch("bvd.probe.build_cookie_jar", wraps=real_build_cookie_jar) as build_jar:
                 reply = run_probe(cross_req, absent_work, FAKE)
             self.assertTrue(reply["ok"])
             self.assertTrue(reply["info"]["useCookies"])
-            self.assertEqual(build_opener.call_count, 1)
+            self.assertEqual(build_jar.call_count, 1)
             self.assertEqual(received, [("/cross-master.m3u8", "sid=abc"), ("/720.m3u8", None)])
 
     def test_non_hls_streams_stay_on_ytdlp_path(self):

@@ -871,7 +871,15 @@ class HostTest(unittest.TestCase):
 
         events: list[str] = []
         host = Host(c2h_in, h2c_out, ytdlp_cmd=FAKE, downloads_dir=self.dl, work_dir=work_dir)
+        orig_shutdown_probes = host._shutdown_probes
         orig_shutdown = host._thumbnail_pool.shutdown
+
+        def record_shutdown_probes():
+            events.append("shutdown_probes")
+            return orig_shutdown_probes()
+
+        def record_close_hls_pool():
+            events.append("close_hls_pool")
 
         def record_shutdown(*args, **kwargs):
             events.append("thumbnail_pool_shutdown")
@@ -881,7 +889,9 @@ class HostTest(unittest.TestCase):
             events.append("close_thumbnail_pool")
 
         try:
-            with mock.patch.object(host._thumbnail_pool, "shutdown", side_effect=record_shutdown), \
+            with mock.patch.object(host, "_shutdown_probes", side_effect=record_shutdown_probes), \
+                 mock.patch("bvd.host.close_hls_pool", side_effect=record_close_hls_pool), \
+                 mock.patch.object(host._thumbnail_pool, "shutdown", side_effect=record_shutdown), \
                  mock.patch("bvd.host.close_thumbnail_pool", side_effect=record_close_pool):
                 c2h_out.close()
                 self.assertEqual(host.run(), 0)
@@ -890,7 +900,10 @@ class HostTest(unittest.TestCase):
             h2c_in.close()
             h2c_out.close()
 
-        self.assertEqual(events, ["thumbnail_pool_shutdown", "close_thumbnail_pool"])
+        self.assertEqual(
+            events,
+            ["shutdown_probes", "close_hls_pool", "thumbnail_pool_shutdown", "close_thumbnail_pool"],
+        )
 
     @unittest.skipUnless(Path("/proc").is_dir(), "requires /proc filesystem")
     def test_probe_child_proc_cmdline_never_contains_proxy_credentials(self):
