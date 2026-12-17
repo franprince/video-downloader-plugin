@@ -1,6 +1,7 @@
 {
   "private": true,
-  "version": "0.1.6",
+  "version": "0.2.0",
+  "description": "Koma — Video Downloader browser extension and local yt-dlp helper.",
   "type": "module",
   "scripts": {
     "test": "node --test 'extension/test/*.test.js'",

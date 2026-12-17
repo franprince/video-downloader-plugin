@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate crisp extension PNG icons (16, 32, 48, 128) from the brand SVG.
+"""Generate crisp Koma extension PNG icons (16, 32, 48, 128) from the brand SVG.
 
 Uses headless Chromium via Playwright to render the vector artwork with accurate
 SVG gradients/filters, and Pillow to verify dimensions and save optimized RGBA PNGs.
 
 Small toolbar sizes (16px and 32px) use an optically tuned variant with slightly
-bolder foreground proportions and no blur filters so the shield, play triangle,
-and download chevron stay razor-sharp at native pixel resolution.
+bolder foreground proportions and no blur filters so the hanko frame, play
+triangle, and download chevron stay razor-sharp at native pixel resolution.
 """
 
 from __future__ import annotations
@@ -23,42 +23,48 @@ MASTER_SVG = ICONS_DIR / "logo.svg"
 SIZES = (16, 32, 48, 128)
 
 # Optically simplified/bolder SVG for 16px and 32px toolbar legibility.
-# Shares the exact shield silhouette and Brave Ember palette of logo.svg,
-# with crisper geometry and larger foreground mark at small pixel grids.
+# Shares the exact rounded-square hanko silhouette and Torii Vermilion (Shu-iro)
+# palette of logo.svg, with crisper geometry and larger foreground marks.
 SMALL_ICON_SVG = """\
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="shield-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF7828"/>
-      <stop offset="50%" stop-color="#E83A22"/>
-      <stop offset="100%" stop-color="#AE1748"/>
-    </linearGradient>
-    <linearGradient id="facet-left" x1="16" y1="10" x2="64" y2="114" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFD07A" stop-opacity="0.32"/>
-      <stop offset="100%" stop-color="#FF6B2B" stop-opacity="0"/>
+    <linearGradient id="seal-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E84D2C"/>
+      <stop offset="52%" stop-color="#C93722"/>
+      <stop offset="100%" stop-color="#9A1D26"/>
     </linearGradient>
   </defs>
-  <path
-    d="M64 4 L112 17 C115.5 18 118 21.3 117.8 25 L114.5 70 C113.4 86.5 103.5 101 89 109.5 L67.5 122 C65.3 123.3 62.7 123.3 60.5 122 L39 109.5 C24.5 101 14.6 86.5 13.5 70 L10.2 25 C10 21.3 12.5 18 16 17 Z"
-    fill="url(#shield-bg)"
-    stroke="#2A0B18"
-    stroke-opacity="0.40"
-    stroke-width="3"
-    stroke-linejoin="round"
+  <rect
+    x="6"
+    y="6"
+    width="116"
+    height="116"
+    rx="28"
+    fill="url(#seal-bg)"
+    stroke="#240A0E"
+    stroke-opacity="0.42"
+    stroke-width="3.5"
   />
-  <path
-    d="M64 5.5 L17 18.2 C14.2 19 12.2 21.8 12.4 25 L15.5 69.5 C16.5 85 26 99 40 107.2 L64 121.2 Z"
-    fill="url(#facet-left)"
+  <!-- Crisp inner hanko rim for small-grid definition on light & dark toolbars -->
+  <rect
+    x="16"
+    y="16"
+    width="96"
+    height="96"
+    rx="20"
+    stroke="#FFE8B8"
+    stroke-opacity="0.58"
+    stroke-width="3.5"
   />
   <!-- Bolder Play Triangle for 16px/32px clarity -->
   <path
-    d="M46 28 C46 24.5 49.8 22.4 52.8 24.2 L89.5 46.2 C92.4 47.9 92.4 52.1 89.5 53.8 L52.8 75.8 C49.8 77.6 46 75.5 46 72 Z"
+    d="M46 28.5 C46 25.0 49.8 22.9 52.8 24.7 L88.5 46.2 C91.4 47.9 91.4 52.1 88.5 53.8 L52.8 75.3 C49.8 77.1 46 75.0 46 71.5 Z"
     fill="#FFFFFF"
   />
-  <!-- Bolder Download Chevron -->
+  <!-- Bolder Warm-Gold Download Chevron -->
   <path
-    d="M32 78 L64 99 L96 78"
-    stroke="#FFE9B3"
+    d="M34 79 L64 100 L94 79"
+    stroke="#FFE5A8"
     stroke-width="14"
     stroke-linecap="round"
     stroke-linejoin="round"
