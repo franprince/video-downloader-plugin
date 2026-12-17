@@ -301,6 +301,39 @@ class ConnectionHeaderTokensTest(unittest.TestCase):
         self.assertEqual(_connection_header_tokens(headers), {"close", "keep-alive"})
         self.assertEqual(_connection_header_tokens({}), set())
 
+    def test_plain_mapping_case_insensitive_and_duplicate_cased_keys(self):
+        self.assertEqual(
+            _connection_header_tokens({"connection": "close, Keep-Alive"}),
+            {"close", "keep-alive"},
+        )
+        self.assertEqual(
+            _connection_header_tokens(
+                {"CoNnEcTiOn": "Upgrade, X-Hop", "proxy-connection": "close"},
+                ("Connection", "Proxy-Connection"),
+            ),
+            {"upgrade", "x-hop", "close"},
+        )
+        self.assertEqual(
+            _connection_header_tokens(
+                {
+                    "Connection": "keep-alive",
+                    "connection": "close, x-custom",
+                    "CONNECTION": "  upgrade ",
+                }
+            ),
+            {"keep-alive", "close", "x-custom", "upgrade"},
+        )
+        self.assertEqual(
+            _connection_header_tokens(
+                {
+                    "connection": "",
+                    "Connection": None,  # type: ignore[dict-item]
+                    "CONNECTION": " ,  ",
+                }
+            ),
+            set(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

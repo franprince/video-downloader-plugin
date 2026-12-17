@@ -90,20 +90,26 @@ def _connection_header_tokens(
     headers: Mapping[str, str],
     header_names: tuple[str, ...] = ("Connection",),
 ) -> set[str]:
+    if hasattr(headers, "get_all"):
+        values: list[Any] = []
+        for header_name in header_names:
+            values.extend(headers.get_all(header_name, []) or [])
+    else:
+        target_names = {name.lower() for name in header_names}
+        values = [
+            value
+            for key, value in headers.items()
+            if key.lower() in target_names
+        ]
+
     tokens: set[str] = set()
-    for header_name in header_names:
-        values = (
-            headers.get_all(header_name, [])
-            if hasattr(headers, "get_all")
-            else [headers.get(header_name, "")]
-        )
-        for value in values:
-            if not value:
-                continue
-            for item in value.split(","):
-                token = item.strip().lower()
-                if token:
-                    tokens.add(token)
+    for value in values:
+        if not value:
+            continue
+        for item in str(value).split(","):
+            token = item.strip().lower()
+            if token:
+                tokens.add(token)
     return tokens
 
 
