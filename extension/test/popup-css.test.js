@@ -1,25 +1,8 @@
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { extractBlock, readPopupCss, stripCssComments } from "./helpers/css.js";
 
-const css = readFileSync(new URL("../popup/popup.css", import.meta.url), "utf8");
-
-function extractBlock(source, headerRegex) {
-  const match = headerRegex.exec(source);
-  assert.ok(match, `Expected CSS block matching ${headerRegex}`);
-  const openBraceIndex = source.indexOf("{", match.index);
-  assert.notEqual(openBraceIndex, -1, `Expected opening brace for ${headerRegex}`);
-
-  let depth = 0;
-  for (let i = openBraceIndex; i < source.length; i++) {
-    if (source[i] === "{") depth++;
-    else if (source[i] === "}") {
-      depth--;
-      if (depth === 0) return source.slice(openBraceIndex + 1, i);
-    }
-  }
-  assert.fail(`Unclosed CSS block matching ${headerRegex}`);
-}
+const css = readPopupCss();
 
 test("button:focus-visible defines a high-contrast outline and offset", () => {
   const block = extractBlock(css, /(?:^|\n)\s*button:focus-visible\s*\{/);
@@ -301,7 +284,7 @@ test("forced-colors combined with prefers-reduced-motion styles indeterminate pr
 });
 
 test("typography rules use rem units instead of hardcoded px font sizes", () => {
-  const uncommented = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const uncommented = stripCssComments(css);
 
   const fontSizeDecls = uncommented.match(/\bfont-size\s*:\s*[^;{}]+/gi) ?? [];
   assert.ok(fontSizeDecls.length > 0, "Expected font-size declarations in popup.css");
@@ -360,7 +343,7 @@ test("body keeps a fixed 420px width and 580px height cap so the popup sizes to 
 });
 
 test("popup CSS avoids viewport units, which collapse an auto-sized extension popup", () => {
-  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const withoutComments = stripCssComments(css);
   assert.doesNotMatch(withoutComments, /\d(?:vw|vh|vmin|vmax|dvh|svh|lvh|dvw|svw|lvw)\b/i);
 });
 
