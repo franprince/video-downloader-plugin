@@ -2,11 +2,18 @@
 
 const MULTIPLE = Symbol("multiple");
 
-// Which items the popup and badge show: site matches (path A) win over sniffed
-// streams (path B), and a master playlist hides the media playlists it lists.
+function isActiveSite(item) {
+  return item.source === "site" && (item.status !== "failed" || !!item.drm || !!item.info?.drm);
+}
+
+// Which items the popup and badge show: active site matches (path A) win over
+// sniffed streams (path B), failed non-DRM sites fall back to streams when any
+// exist, and a master playlist hides the media playlists it lists.
 export function visibleItems(items) {
   const sites = items.filter((i) => i.source === "site");
-  if (sites.length > 0) return sites;
+  if (sites.length > 0 && (sites.some(isActiveSite) || !items.some((i) => i.source === "stream"))) {
+    return sites;
+  }
 
   const childOwner = new Map();
   for (const other of items) {
@@ -258,7 +265,7 @@ export class TabStore {
   hasSite(tabId) {
     const tab = this._tabs.get(tabId);
     if (!tab) return false;
-    for (const item of tab.items.values()) if (item.source === "site") return true;
+    for (const item of tab.items.values()) if (isActiveSite(item)) return true;
     return false;
   }
 
@@ -268,6 +275,18 @@ export class TabStore {
 
   visibleAllItems() {
     return [...this._tabs.keys()].flatMap((tabId) => this.items(tabId).map((item) => [tabId, item]));
+  }
+
+  // What to probe again after the helper reconnects: the visible items, plus failed (non-DRM) site
+  // items that a stream now hides, since their failure may only have been the helper being down.
+  reprobeCandidates() {
+    return [...this._tabs.entries()].flatMap(([tabId, tab]) => {
+      const visible = this.items(tabId);
+      const hiddenFailedSites = [...tab.items.values()].filter(
+        (item) => item.source === "site" && !isActiveSite(item) && !visible.includes(item),
+      );
+      return [...visible, ...hiddenFailedSites].map((item) => [tabId, item]);
+    });
   }
 
   takeDeferredVisibleStreams(tabId) {

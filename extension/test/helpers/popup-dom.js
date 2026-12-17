@@ -75,6 +75,7 @@ export function createFakeDom() {
       this.listeners = new Map();
       this.srcSetAfterErrorListener = false;
       this.writeCounts = { setAttribute: 0, textContent: 0 };
+      this.focusCalls = [];
     }
 
     get children() {
@@ -206,11 +207,12 @@ export function createFakeDom() {
       return this.dispatch("click");
     }
 
-    focus() {
+    focus(...args) {
       for (let cur = this; cur; cur = cur.parentNode) {
         if (cur.hidden) return;
       }
       this.doc.activeElement = this;
+      this.focusCalls.push(args.length > 0 ? args[0] : undefined);
     }
 
     contains(target) {
@@ -257,8 +259,17 @@ export function createFakeDom() {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
     },
-    dispatch(type, event = {}) {
+    dispatch(type, props = {}) {
+      const event = {
+        target: null,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...props,
+      };
       for (const fn of docListeners.get(type) || []) fn(event);
+      return event;
     },
   };
 
@@ -317,9 +328,23 @@ export function createFakeDom() {
 export async function mountPopup({ IntersectionObserver: intersectionObserver = undefined } = {}) {
   const dom = createFakeDom();
   const sent = [];
-  const messageListeners = [];
+  const ports = [];
+  const connectAttempts = [];
+  const winListeners = new Map();
+  let connectBehavior = null;
+
+  const win = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of winListeners.get(type) || []) fn(event);
+    },
+  };
 
   globalThis.document = dom.doc;
+  globalThis.window = win;
   globalThis.location = { search: "?tab=7" };
   if (intersectionObserver === undefined) {
     delete globalThis.IntersectionObserver;
@@ -329,17 +354,43 @@ export async function mountPopup({ IntersectionObserver: intersectionObserver = 
   globalThis.chrome = {
     tabs: { query: async () => [{ id: 7 }] },
     runtime: {
-      connect() {
-        return {
+      connect(connectInfo) {
+        connectAttempts.push(connectInfo);
+        if (connectBehavior) connectBehavior(connectInfo);
+        const record = {
+          name: connectInfo?.name,
+          sent: [],
+          messageListeners: [],
+          disconnectListeners: [],
+          disconnected: false,
+          throwOnPostMessage: false,
+          port: null,
+        };
+        record.port = {
+          name: connectInfo?.name,
           postMessage(msg) {
+            if (record.disconnected || record.throwOnPostMessage) {
+              throw new Error("Attempting to use a disconnected port object");
+            }
+            record.sent.push(msg);
             sent.push(msg);
+          },
+          disconnect() {
+            record.disconnected = true;
           },
           onMessage: {
             addListener(fn) {
-              messageListeners.push(fn);
+              record.messageListeners.push(fn);
+            },
+          },
+          onDisconnect: {
+            addListener(fn) {
+              record.disconnectListeners.push(fn);
             },
           },
         };
+        ports.push(record);
+        return record.port;
       },
     },
   };
@@ -348,19 +399,51 @@ export async function mountPopup({ IntersectionObserver: intersectionObserver = 
   // Flush microtasks for init() to connect and subscribe.
   await Promise.resolve();
 
+  function latestPort() {
+    return ports[ports.length - 1];
+  }
+
+  function emitMessageOnPort(target, msg) {
+    if (!target) return;
+    for (const fn of [...target.messageListeners]) fn(msg);
+  }
+
   function emitState({ helper = { status: "ok" }, items = [], downloads = [] }) {
     const msg = { type: "state", helper, items, downloads };
-    for (const fn of messageListeners) fn(msg);
+    emitMessageOnPort(latestPort(), msg);
   }
 
   function emitProgress({ downloadId, percent, speed }) {
     const msg = { type: "progress", downloadId, percent, speed };
-    for (const fn of messageListeners) fn(msg);
+    emitMessageOnPort(latestPort(), msg);
   }
 
   function emitMessage(msg) {
-    for (const fn of messageListeners) fn(msg);
+    emitMessageOnPort(latestPort(), msg);
   }
 
-  return { ...dom, sent, emitState, emitProgress, emitMessage, module };
+  function disconnectPort(target = latestPort()) {
+    if (!target) return;
+    target.disconnected = true;
+    for (const fn of [...target.disconnectListeners]) fn();
+  }
+
+  function setConnectBehavior(fn) {
+    connectBehavior = fn;
+  }
+
+  return {
+    ...dom,
+    window: win,
+    sent,
+    ports,
+    connectAttempts,
+    emitState,
+    emitProgress,
+    emitMessage,
+    emitMessageOnPort,
+    disconnectPort,
+    setConnectBehavior,
+    module,
+  };
 }

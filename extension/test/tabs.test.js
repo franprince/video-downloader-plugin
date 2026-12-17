@@ -623,4 +623,123 @@ test("resetRoute clears prior-route site items and stale streams while updatePag
   assert.equal(store.canAddStream(1, MASTER), true);
 });
 
+test("non-DRM failed site falls back to deduplicated streams while preserving master-playlist hiding", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  stream(store, MEDIA, 1);
+  store.setProbe(1, MASTER, { ok: true, info: info({ childUrls: [MEDIA] }) });
+
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => i.url), [siteUrl]);
+
+  store.setProbe(1, siteUrl, { ok: false, error: "Extractor failed", drm: false });
+  assert.equal(store.hasSite(1), false);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+});
+
+test("non-DRM failed site stays visible when zero streams exist and switches when a stream arrives", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/1";
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  store.setProbe(1, siteUrl, { ok: false, error: "Unsupported", drm: false });
+  assert.equal(store.hasSite(1), false);
+  assert.deepEqual(store.items(1).map((i) => [i.url, i.status, i.error, i.drm]), [
+    [siteUrl, "failed", "Unsupported", false],
+  ]);
+
+  changed.length = 0;
+  stream(store, MASTER, 1);
+  assert.deepEqual(changed, [1]);
+  assert.deepEqual(store.items(1).map((i) => i.url), [MASTER]);
+
+  // Subsequent stream updates continue emitting onChange once site has failed non-DRM.
+  changed.length = 0;
+  store.setItemMeta(1, MASTER, { thumbnail: "https://cdn/thumb.jpg" });
+  store.setProbe(1, MASTER, { ok: false, error: "timeout", drm: false });
+  store.setProbing(1, MASTER);
+  store.setProbe(1, MASTER, { ok: true, info: info() });
+  assert.deepEqual(changed, [1, 1, 1, 1]);
+});
+
+test("DRM site failure keeps site visible, suppresses streams, and skips stream onChange", () => {
+  const store = new TabStore();
+  const siteUrl = "https://vimeo.com/drm";
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  store.setDeferred(1, MASTER, true);
+  store.setProbe(1, siteUrl, { ok: false, error: "DRM protected", drm: true });
+
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => [i.url, i.drm]), [[siteUrl, true]]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+
+  changed.length = 0;
+  stream(store, MEDIA, 1);
+  store.setItemMeta(1, MEDIA, { thumbnail: "https://cdn/thumb.jpg" });
+  assert.deepEqual(changed, []);
+
+  // Ready site with info.drm: true also suppresses streams.
+  const readyDrmUrl = "https://vimeo.com/ready-drm";
+  store.addSite(2, { url: readyDrmUrl, pageUrl: readyDrmUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 2);
+  store.setProbe(2, readyDrmUrl, { ok: true, info: info({ drm: true }) });
+  assert.equal(store.hasSite(2), true);
+  assert.deepEqual(store.items(2).map((i) => i.url), [readyDrmUrl]);
+
+  // Direct visibleItems check for info.drm: true even on a failed site item.
+  const failedWithInfoDrm = { source: "site", url: siteUrl, status: "failed", drm: false, info: { drm: true } };
+  const s = { source: "stream", url: MASTER, info: null };
+  assert.deepEqual(visibleItems([failedWithInfoDrm, s]).map((i) => i.url), [siteUrl]);
+});
+
+test("multi-site tab falls back to streams only after every site item fails non-DRM", () => {
+  const store = new TabStore();
+  const siteA = "https://vimeo.com/a";
+  const siteB = "https://vimeo.com/b";
+
+  // Tab 1: one non-DRM failed site + one probing/ready site -> stays on sites.
+  store.addSite(1, { url: siteA, pageUrl: siteA, referer: null, extractor: "Vimeo" });
+  store.addSite(1, { url: siteB, pageUrl: siteB, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  store.setDeferred(1, MASTER, true);
+
+  store.setProbe(1, siteA, { ok: false, error: "failed", drm: false });
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => i.url), [siteA, siteB]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(1), []);
+
+  store.setProbe(1, siteB, { ok: true, info: info() });
+  assert.equal(store.hasSite(1), true);
+  assert.deepEqual(store.items(1).map((i) => i.url), [siteA, siteB]);
+
+  // Tab 2: both sites fail non-DRM -> falls back to streams and claims deferred stream once.
+  store.addSite(2, { url: siteA, pageUrl: siteA, referer: null, extractor: "Vimeo" });
+  store.addSite(2, { url: siteB, pageUrl: siteB, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 2);
+  store.setDeferred(2, MASTER, true);
+  store.setProbe(2, siteA, { ok: false, error: "failed", drm: false });
+  store.setProbe(2, siteB, { ok: false, error: "failed", drm: false });
+  assert.equal(store.hasSite(2), false);
+  assert.deepEqual(store.items(2).map((i) => i.url), [MASTER]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(2).map((i) => i.url), [MASTER]);
+  assert.deepEqual(store.takeDeferredVisibleStreams(2), []);
+
+  // Tab 3: one non-DRM failure + one DRM failure -> stays on sites.
+  store.addSite(3, { url: siteA, pageUrl: siteA, referer: null, extractor: "Vimeo" });
+  store.addSite(3, { url: siteB, pageUrl: siteB, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 3);
+  store.setProbe(3, siteA, { ok: false, error: "failed", drm: false });
+  store.setProbe(3, siteB, { ok: false, error: "DRM protected", drm: true });
+  assert.equal(store.hasSite(3), true);
+  assert.deepEqual(store.items(3).map((i) => i.url), [siteA, siteB]);
+});
+
 
