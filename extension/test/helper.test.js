@@ -227,7 +227,7 @@ test("transient disconnect after healthy hello auto-reconnects with backoff and 
   assert.equal(pendingTimers()[0].delay, 1000);
 });
 
-test("exhausted automatic reconnects transition to stopped with ./install.sh instead of missing", async () => {
+test("exhausted automatic reconnects transition to stopped with no install hint, not missing", async () => {
   const { client, ports, setError, pendingTimers, runNextTimer } = await started();
   const observed = [];
   client.onStatus((s) => observed.push(s));
@@ -253,7 +253,7 @@ test("exhausted automatic reconnects transition to stopped with ./install.sh ins
   ports[3].drop();
   assert.equal(pendingTimers().length, 0);
   assert.equal(client.status.status, "stopped");
-  assert.equal(client.status.fix, "./install.sh");
+  assert.equal(client.status.fix, null);
   assert.equal(client.status.message, "The helper stopped unexpectedly (Native host has exited).");
   assert.equal(observed.some((s) => s.status === "missing" || s.status === "connecting"), false);
   assert.equal(observed.filter((s) => s.status === "reconnecting").every((s) => s.fix === null), true);

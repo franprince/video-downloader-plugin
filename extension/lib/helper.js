@@ -164,7 +164,8 @@ export class HelperClient {
     this._setStatus({
       status: "stopped",
       message: crashMessage,
-      fix: "./install.sh",
+      // It ran, so reinstalling won't help; the banner keeps Try again.
+      fix: null,
     });
   }
 

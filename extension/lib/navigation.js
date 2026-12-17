@@ -124,9 +124,7 @@ export function createNavigationController({
     }
     setLastUrl(tabId, frameId, url);
     // Through the probe controller, so streams waiting on this frame's old site are released.
-    if (probeController?.onRouteTransition) return probeController.onRouteTransition(d);
-    tabs?.resetFrame?.(tabId, frameId);
-    return checkSite?.(tabId, frameId, url);
+    return probeController.onRouteTransition(d);
   }
 
   function handleSameDocument(d) {
@@ -154,20 +152,11 @@ export function createNavigationController({
       resetTabUrls(tabId, url);
       thumbnailCache?.clear(tabId);
       matchScheduler?.cancelTab(tabId);
-      if (probeController?.onRouteTransition) {
-        return probeController.onRouteTransition(d);
-      }
-      probeController?.cancelTab(tabId);
-      tabs?.resetRoute?.(tabId);
-      return Promise.resolve(checkSite?.(tabId, frameId, url));
+      return probeController.onRouteTransition(d);
     }
 
     setLastUrl(tabId, frameId, url);
-    if (probeController?.onRouteTransition) {
-      return probeController.onRouteTransition(d);
-    }
-    tabs?.resetFrame?.(tabId, frameId);
-    return Promise.resolve(checkSite?.(tabId, frameId, url));
+    return probeController.onRouteTransition(d);
   }
 
   function onHistoryStateUpdated(d) {

@@ -359,7 +359,17 @@ function syncErrorOverflowsBatch() {
   return pendingLayout;
 }
 
-function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperReady = true, helperDisabledTitle = null }) {
+function buildErrorActions({
+  key,
+  idPrefix,
+  titleId,
+  message,
+  onRetry,
+  helperReady = true,
+  helperDisabledTitle = null,
+  retryDisabled = false,
+  retryDisabledTitle = null,
+}) {
   const expanded = expandedErrors.has(key);
   const errorId = `${idPrefix}-error`;
   const errorEl = errorText(message, {
@@ -378,13 +388,15 @@ function buildErrorActions({ key, idPrefix, titleId, message, onRetry, helperRea
     },
   );
   toggleBtn.hidden = !expanded;
+  const isRetryDisabled = !helperReady || retryDisabled;
+  const disabledTitle = !helperReady ? helperDisabledTitle : retryDisabledTitle;
   const retryBtn = scopedButton(
     "Retry",
     "secondary",
-    helperReady ? onRetry : null,
+    isRetryDisabled ? null : onRetry,
     `${idPrefix}-retry`,
     titleId,
-    helperReady ? {} : { disabled: true, title: helperDisabledTitle },
+    isRetryDisabled ? { disabled: true, title: disabledTitle } : {},
   );
   return {
     actions: [errorEl, el("div", { className: "error-actions" }, toggleBtn, retryBtn)],
@@ -402,15 +414,21 @@ function progressLabelTarget(download) {
   return typeof download.request?.url === "string" ? download.request.url.trim() : "";
 }
 
-function progressBar({ label, percent, indeterminate = false }) {
+function progressBar({
+  label,
+  percent,
+  indeterminate = false,
+  indeterminateText = "Merging…",
+  indeterminateValueText = "Merging",
+}) {
   if (indeterminate) {
     const fill = el("div", { className: "fill", "aria-hidden": "true" });
-    const pct = el("span", { className: "pct" }, "Merging…");
+    const pct = el("span", { className: "pct" }, indeterminateText);
     const bar = el("div", {
       className: "bar indeterminate",
       role: "progressbar",
       "aria-label": label,
-      "aria-valuetext": "Merging",
+      "aria-valuetext": indeterminateValueText,
     }, fill, pct);
     return { bar, fill, pct };
   }
@@ -532,7 +550,7 @@ function itemActions(item, ctx) {
   return result;
 }
 
-function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null }) {
+function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helperDisabledTitle = null, activeItemKeys = null }) {
   const cancelError = cancelErrors.get(d.downloadId) || null;
   const cancelErrorEl = cancelError
     ? el("span", { className: "error cancel-error", title: cancelError }, cancelError)
@@ -578,6 +596,8 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         label,
         percent: d.percent,
         indeterminate: d.cancellingFrom === "merging",
+        indeterminateText: "Cancelling…",
+        indeterminateValueText: "Cancelling",
       });
       const cancellingBtn = scopedButton(
         "Cancelling…",
@@ -619,7 +639,9 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         refs: {},
       };
     }
-    default:
+    default: {
+      const retryDisabled = Boolean(d.itemKey && activeItemKeys?.has(d.itemKey));
+      const retryDisabledTitle = retryDisabled ? "Already downloading" : null;
       return buildErrorActions({
         key,
         idPrefix,
@@ -628,11 +650,15 @@ function downloadActions(d, { key, idPrefix, titleId, helperReady = true, helper
         onRetry: () => {
           if (pendingRetries.has(d.downloadId)) return;
           pendingRetries.add(d.downloadId);
+          if (d.itemKey) recentDownloadClicks.set(d.itemKey, Date.now());
           if (!send({ type: "retry", downloadId: d.downloadId })) pendingRetries.delete(d.downloadId);
         },
         helperReady,
         helperDisabledTitle,
+        retryDisabled,
+        retryDisabledTitle,
       });
+    }
   }
 }
 
@@ -682,7 +708,15 @@ function sameSnapshotValue(a, b) {
   return true;
 }
 
-function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle) {
+function snapshotDownload(
+  d,
+  revealError,
+  cancelError,
+  helperReady,
+  helperDisabledTitle,
+  retryDisabled,
+  retryDisabledTitle,
+) {
   return {
     kind: "download",
     state: d.state,
@@ -697,6 +731,8 @@ function snapshotDownload(d, revealError, cancelError, helperReady, helperDisabl
     cancelError,
     helperReady,
     helperDisabledTitle,
+    retryDisabled,
+    retryDisabledTitle,
   };
 }
 
@@ -743,7 +779,7 @@ function buildRowEntry({ key, snapshot, buildActions, cardProps, extra }) {
   };
 }
 
-function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
+function rowView(row, { helperReady = true, helperDisabledTitle = null, activeItemKeys = null } = {}) {
   if (row.rowKind === "download") {
     const d = row.download;
     const key = `download:${d.downloadId}`;
@@ -752,7 +788,17 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
     if (d.state !== "error") expandedErrors.delete(key);
     const revealError = revealErrors.get(d.downloadId) || null;
     const cancelError = cancelErrors.get(d.downloadId) || null;
-    const snapshot = snapshotDownload(d, revealError, cancelError, helperReady, helperDisabledTitle);
+    const retryDisabled = d.state === "error" && Boolean(d.itemKey && activeItemKeys?.has(d.itemKey));
+    const retryDisabledTitle = retryDisabled ? "Already downloading" : null;
+    const snapshot = snapshotDownload(
+      d,
+      revealError,
+      cancelError,
+      helperReady,
+      helperDisabledTitle,
+      retryDisabled,
+      retryDisabledTitle,
+    );
     return {
       key,
       itemKey: d.itemKey ?? null,
@@ -764,7 +810,7 @@ function rowView(row, { helperReady = true, helperDisabledTitle = null } = {}) {
           key,
           snapshot,
           buildActions: ({ idPrefix, titleId }) =>
-            downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle }),
+            downloadActions(d, { key, idPrefix, titleId, helperReady, helperDisabledTitle, activeItemKeys }),
           cardProps: {
             thumbnail: d.thumbnail,
             duration: d.duration,
@@ -1121,10 +1167,18 @@ function render(state) {
     pendingThumbnails.clear();
     clearThumbnailObservations();
   }
-  const sectionPlans = buildSections(state.items, state.downloads).map((section) => ({
+  const sections = buildSections(state.items, state.downloads);
+  const activeItemKeys = new Set();
+  for (const section of sections) {
+    if (section.id !== "active") continue;
+    for (const row of section.rows) {
+      if (row.download?.itemKey) activeItemKeys.add(row.download.itemKey);
+    }
+  }
+  const sectionPlans = sections.map((section) => ({
     section,
     view: sectionView(section),
-    rowViews: section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle })),
+    rowViews: section.rows.map((row) => rowView(row, { helperReady, helperDisabledTitle, activeItemKeys })),
   }));
   const allRowViews = sectionPlans.flatMap((plan) => plan.rowViews);
   const keepRows = new Set(allRowViews.map((v) => v.key));
@@ -1300,7 +1354,6 @@ function handlePopupClose() {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("pagehide", handlePopupClose);
-  window.addEventListener("unload", handlePopupClose);
 }
 
 async function resolveInitialTabId() {

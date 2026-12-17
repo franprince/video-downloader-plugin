@@ -207,10 +207,6 @@ test("formatBannerMessage matches missing, stopped, and deps copy", () => {
     "The helper stopped unexpectedly. Reconnecting…",
   );
   assert.equal(
-    formatBannerMessage({ status: "stopped", message: "The helper stopped unexpectedly (Native host has exited).", fix: "./install.sh" }),
-    "The helper stopped unexpectedly (Native host has exited). To reinstall, run this in the brave-video-downloader folder:",
-  );
-  assert.equal(
     formatBannerMessage({ status: "deps", message: "Missing: ffmpeg" }),
     "Missing: ffmpeg. Install with:",
   );
@@ -281,12 +277,20 @@ test("announces helper reconnecting assertively once, suppresses duplicate card 
     { politeness: "polite", text: CONNECTING_MESSAGE },
   ]);
 
-  // Exhausted retries transition reconnecting -> stopped with ./install.sh assertively.
+  // A later retry that fails for another reason is the same outage: no second alert.
+  const reconnectingOtherReason = makeState({
+    helper: { ...reconnectingCrash.helper, message: "The helper stopped unexpectedly (Error when communicating with the native messaging host)." },
+    items: reconnectingCrash.items,
+    downloads: reconnectingCrash.downloads,
+  });
+  assert.deepEqual(diffAnnouncements(reconnectingCrash, reconnectingOtherReason), []);
+
+  // Exhausted retries transition reconnecting -> stopped assertively, with no install hint.
   const stoppedWithFix = makeState({
     helper: {
       status: "stopped",
       message: "The helper stopped unexpectedly (Native host has exited).",
-      fix: "./install.sh",
+      fix: null,
     },
     items: reconnectingCrash.items,
     downloads: reconnectingCrash.downloads,
@@ -294,7 +298,7 @@ test("announces helper reconnecting assertively once, suppresses duplicate card 
   assert.deepEqual(diffAnnouncements(reconnectingCrash, stoppedWithFix), [
     {
       politeness: "assertive",
-      text: "The helper stopped unexpectedly (Native host has exited). To reinstall, run ./install.sh in the brave-video-downloader folder.",
+      text: "The helper stopped unexpectedly (Native host has exited).",
     },
   ]);
 

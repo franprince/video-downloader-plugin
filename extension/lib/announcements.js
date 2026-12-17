@@ -27,9 +27,7 @@ export function formatBannerMessage(helper) {
     return `${base} Reconnecting…`;
   }
   if (helper.status === "stopped") {
-    const base = (helper.message || "").trim() || "The helper stopped unexpectedly.";
-    const fix = (helper.fix || "").trim();
-    return fix ? `${base} To reinstall, run this in the brave-video-downloader folder:` : base;
+    return (helper.message || "").trim() || "The helper stopped unexpectedly.";
   }
   return `${helper.message}. Install with:`;
 }
@@ -46,8 +44,7 @@ function formatHelperAnnouncement(helper) {
     return `${base} Reconnecting…`;
   }
   if (helper.status === "stopped") {
-    const base = message || "The helper stopped unexpectedly.";
-    return fix ? `${base} To reinstall, run ${fix} in the brave-video-downloader folder.` : base;
+    return message || "The helper stopped unexpectedly.";
   }
   if (message && fix) return `${message}. Install with: ${fix}`;
   return message || "Missing required dependencies.";
@@ -98,6 +95,8 @@ function formatDownloadTransition(download) {
 
 function sameHelperError(prevHelper, nextHelper) {
   if (!prevHelper || !nextHelper) return false;
+  // One alert per crash: later retries may report a different reason, but they're the same outage.
+  if (prevHelper.status === "reconnecting" && nextHelper.status === "reconnecting") return true;
   return (
     prevHelper.status === nextHelper.status &&
     prevHelper.message === nextHelper.message &&
