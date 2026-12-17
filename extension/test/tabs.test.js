@@ -873,3 +873,61 @@ test("files a <video> element loads itself are never taken for a chunk series", 
   }
   assert.equal(store.items(1).length, 4);
 });
+
+test("resetFrame with frameId 0 clears only main-frame site items and drops empty tabs", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const mainUrl = "https://blog.example.com/post";
+  const embedUrl = "https://player.vimeo.com/video/1";
+
+  store.addSite(1, { url: mainUrl, pageUrl: mainUrl, referer: null, extractor: "Generic", frameId: 0 });
+  store.addSite(1, { url: embedUrl, pageUrl: mainUrl, referer: mainUrl, extractor: "Vimeo", frameId: 5 });
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  // Clearing frame 0 removes only mainUrl while keeping embedUrl and streams.
+  store.resetFrame(1, 0);
+  assert.deepEqual(changed, [1]);
+  assert.equal(store.get(1, mainUrl), undefined);
+  assert.ok(store.get(1, embedUrl));
+  assert.ok(store.get(1, MASTER));
+
+  // Second reset of frame 0 is a no-op.
+  store.resetFrame(1, 0);
+  assert.deepEqual(changed, [1]);
+
+  // Clearing frame 0 when it is the only item drops the empty tab entry.
+  store.addSite(2, { url: mainUrl, pageUrl: mainUrl, referer: null, extractor: "Generic" });
+  changed.length = 0;
+  store.resetFrame(2, 0);
+  assert.deepEqual(changed, [2]);
+  assert.equal(store._tabs.has(2), false);
+});
+
+test("hidden stream playlist removal skips onChange while visible stream playlist removal deletes empty tab and emits onChange", () => {
+  const store = new TabStore();
+  const changed = [];
+  store.onChange((tabId) => changed.push(tabId));
+
+  const siteUrl = "https://vimeo.com/1";
+  store.addSite(1, { url: siteUrl, pageUrl: siteUrl, referer: null, extractor: "Vimeo" });
+  stream(store, MASTER, 1);
+  changed.length = 0;
+
+  // Hidden stream removed as playlist does not emit onChange and leaves the active site intact.
+  store.setProbe(1, MASTER, { ok: true, info: info({ isPlaylist: true }) });
+  assert.deepEqual(changed, []);
+  assert.equal(store.get(1, MASTER), undefined);
+  assert.ok(store.get(1, siteUrl));
+  assert.equal(store._tabs.has(1), true);
+
+  // Visible stream removed as playlist deletes the empty tab entry and emits onChange once.
+  stream(store, MEDIA, 2);
+  changed.length = 0;
+  store.setProbe(2, MEDIA, { ok: true, info: info({ isPlaylist: true }) });
+  assert.deepEqual(changed, [2]);
+  assert.equal(store.get(2, MEDIA), undefined);
+  assert.equal(store._tabs.has(2), false);
+});
