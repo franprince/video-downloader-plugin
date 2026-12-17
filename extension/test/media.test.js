@@ -192,3 +192,10 @@ test("LL-HLS blocking playlist reloads are not listed; the playlist itself is", 
   assert.equal(classifyRequest(req("https://x/live/720p.m3u8?_HLS_skip=YES")), null);
   assert.equal(classifyRequest(req("https://x/live/master.m3u8?token=abc")).kind, "hls");
 });
+
+test("a file loaded by a <video> element is marked as such; one fetched by script is not", () => {
+  const base = { method: "GET", statusCode: 200, requestHeaders: [], responseHeaders: [
+    { name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "5000000" }] };
+  assert.equal(classifyRequest({ ...base, url: "https://x/lesson-1.mp4", type: "media" }).mediaElement, true);
+  assert.equal(classifyRequest({ ...base, url: "https://x/12.mp4", type: "xmlhttprequest" }).mediaElement, undefined);
+});

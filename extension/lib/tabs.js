@@ -123,6 +123,11 @@ export class TabStore {
     }
   }
 
+  // A tab with no items is dropped, unless it remembers chunk series or evictions for this page.
+  _dropIfEmpty(tabId, tab) {
+    if (tab.items.size === 0 && !tab.series?.size && !tab.evictions) this._tabs.delete(tabId);
+  }
+
   _streamCount(tab) {
     let count = 0;
     for (const entry of tab.items.values()) {
@@ -150,20 +155,22 @@ export class TabStore {
   }
 
   // Numbered chunks (".../720p/12.m4v", "00013.mp4") look like whole files one at a time; three
-  // URLs on a tab that differ only by their last number are taken as a series of chunks.
+  // URLs on a tab that differ only by their last number are taken as a series of chunks. Files a
+  // <video> element loads itself (lesson-1.mp4, lesson-2.mp4, …) are never chunks: players fetch
+  // chunks by script.
   _seriesState(tab, item) {
-    if (item.source !== "stream" || item.kind !== "file") return null;
+    if (item.source !== "stream" || item.kind !== "file" || item.mediaElement) return null;
     const pattern = seriesPattern(item.url);
     if (!pattern) return null;
     return { pattern, entry: tab?.series?.get(pattern) ?? null };
   }
 
-  _canAdd(tabId, key, source, kind) {
+  _canAdd(tabId, key, source, kind, mediaElement = false) {
     const existing = this._tabs.get(tabId);
     if (existing?.items.has(key)) return false;
     if (source === "stream") {
       if (this._maxStreams <= 0) return false;
-      if (kind === "file" && this._seriesState(existing, { source, kind, url: key })?.entry?.confirmed) return false;
+      if (this._seriesState(existing, { source, kind, url: key, mediaElement })?.entry?.confirmed) return false;
       if (existing && this._streamCount(existing) >= this._maxStreams) {
         return this._evictionKey(existing, kind) !== null;
       }
@@ -171,8 +178,8 @@ export class TabStore {
     return true;
   }
 
-  canAddStream(tabId, url, kind) {
-    return this._canAdd(tabId, url, "stream", kind);
+  canAddStream(tabId, url, kind, mediaElement = false) {
+    return this._canAdd(tabId, url, "stream", kind, mediaElement);
   }
 
   _add(tabId, item) {
@@ -216,8 +223,11 @@ export class TabStore {
   }
 
   // `title` is the tab title when the stream was found: an SPA can change it later.
-  addStream(tabId, { kind, url, size, headers, pageUrl, title }) {
-    return this._add(tabId, baseItem({ key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "" }));
+  addStream(tabId, { kind, url, size, headers, pageUrl, title, mediaElement = false }) {
+    return this._add(tabId, baseItem({
+      key: url, source: "stream", kind, url, size, pageUrl, headers: headers || {}, title: title || "",
+      ...(mediaElement ? { mediaElement: true } : {}),
+    }));
   }
 
   addSite(tabId, { url, pageUrl, referer, extractor, title, frameId = 0 } = {}) {
@@ -255,7 +265,7 @@ export class TabStore {
     if (!item) return;
     if (ok && info.isPlaylist) {
       tab.items.delete(key);
-      if (tab.items.size === 0) this._tabs.delete(tabId);
+      this._dropIfEmpty(tabId, tab);
     } else if (ok) {
       Object.assign(item, { status: "ready", info, error: null, drm: false, deferred: false });
       if (item.source === "site") {
@@ -312,7 +322,7 @@ export class TabStore {
         removed = true;
       }
     }
-    if (tab.items.size === 0) this._tabs.delete(tabId);
+    this._dropIfEmpty(tabId, tab);
     if (removed) this._changed(tabId);
   }
 
@@ -327,7 +337,7 @@ export class TabStore {
         removed = true;
       }
     }
-    if (tab.items.size === 0) this._tabs.delete(tabId);
+    this._dropIfEmpty(tabId, tab);
     if (removed) this._changed(tabId);
   }
 
