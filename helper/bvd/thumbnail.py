@@ -1,15 +1,23 @@
 """SSRF-guarded thumbnail fetcher: DNS-pinned, cookieless, redirect-validated, size-capped."""
 
 import base64
-import string
 import http.client
-import ssl
+import string
 import threading
+import time  # noqa: F401 - preserved for tests patching bvd.thumbnail.time.monotonic
 import urllib.error
 import urllib.parse
 
-from .http_fetch import _get_default_https_context, _PinnedHTTPConnection, _PinnedHTTPSConnection
-from .http_pool import _KeepAliveConnectionPool, _connection_header_tokens
+from .http_fetch import (
+    PinnedConnectionPool,
+    _can_reuse_connection,
+    _close_connection,
+    _connection_header_tokens,
+    _get_default_https_context,
+    _is_idle_socket_alive,  # noqa: F401 - preserved for tests patching bvd.thumbnail._is_idle_socket_alive
+    _PinnedHTTPConnection,
+    _PinnedHTTPSConnection,
+)
 from .netguard import validate_public_url
 
 ALLOWED_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
@@ -23,12 +31,7 @@ _READ_CHUNK_BYTES = 16 * 1024
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _ACCEPT_HEADER = "image/webp,image/png,image/jpeg,image/gif"
 
-_POOL_IDLE_TIMEOUT = 30.0
-_POOL_MAX_PER_HOST = 8
-_POOL_MAX_TOTAL = 32
-
-_PoolKey = tuple[str, str, int, int]
-_PinnedConn = _PinnedHTTPConnection | _PinnedHTTPSConnection
+_ThumbnailConnectionPool = PinnedConnectionPool
 
 
 def _user_agent() -> str:
@@ -65,76 +68,12 @@ def _get_request_headers() -> tuple[tuple[str, str], ...]:
         return headers
 
 
-def _close_connection(conn: _PinnedConn | None) -> None:
-    if conn is None:
-        return
-    try:
-        conn.close()
-    except OSError:
-        pass
-
-
-class _ThumbnailConnectionPool:
-    def __init__(
-        self,
-        *,
-        max_per_host: int = _POOL_MAX_PER_HOST,
-        max_total: int = _POOL_MAX_TOTAL,
-        idle_timeout: float = _POOL_IDLE_TIMEOUT,
-    ) -> None:
-        self._pool: _KeepAliveConnectionPool[_PoolKey, _PinnedConn] = _KeepAliveConnectionPool(
-            max_per_host=max_per_host,
-            max_total=max_total,
-            idle_timeout=idle_timeout,
-            close_conn=_close_connection,
-        )
-
-    @staticmethod
-    def _key(scheme: str, host: str, port: int, ssl_context: ssl.SSLContext | None) -> _PoolKey:
-        return (scheme, host.lower(), port, id(ssl_context))
-
-    def acquire(
-        self,
-        scheme: str,
-        host: str,
-        port: int,
-        ssl_context: ssl.SSLContext | None,
-        allowed_addrs: tuple[str, ...],
-    ) -> _PinnedConn | None:
-        return self._pool.acquire(self._key(scheme, host, port, ssl_context), allowed_addrs)
-
-    def release(
-        self,
-        scheme: str,
-        host: str,
-        port: int,
-        ssl_context: ssl.SSLContext | None,
-        conn: _PinnedConn,
-    ) -> None:
-        self._pool.release(self._key(scheme, host, port, ssl_context), conn)
-
-    def close_all(self) -> None:
-        self._pool.close_all()
-
-
 _THUMBNAIL_POOL = _ThumbnailConnectionPool()
 
 
 def close_thumbnail_pool() -> None:
     """Close all idle pooled thumbnail connections."""
     _THUMBNAIL_POOL.close_all()
-
-
-def _can_reuse_connection(conn: _PinnedConn | None, resp: http.client.HTTPResponse) -> bool:
-    if conn is None or conn.sock is None or conn.connected_addr is None:
-        return False
-    if resp.will_close or not resp.isclosed():
-        return False
-    if not resp.chunked and resp.length not in (None, 0):
-        return False
-    if "close" in _connection_header_tokens(resp.headers):
-        return False
-    return True
 
 
 def _parse_allowed_content_type(raw_header: str | None) -> str:
@@ -204,10 +143,11 @@ def fetch_thumbnail(
                     conn.endheaders()
                     resp = conn.getresponse()
                     break
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as e:
                     _close_connection(conn)
                     conn = None
-                    if reused:
+                    # Retry a stale pooled socket once, but not a timeout: that would double the wait.
+                    if reused and not isinstance(e, TimeoutError):
                         reused = False
                         continue
                     raise

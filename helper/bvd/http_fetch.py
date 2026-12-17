@@ -1,16 +1,21 @@
-"""Shared DNS-pinned, SSRF-guarded urllib HTTP(S) transport."""
+"""Shared DNS-pinned, SSRF-guarded HTTP(S) transport and keep-alive connection pool."""
 
-from collections.abc import Iterable
 import http.client
-import http.cookiejar
 import ssl
 import sys
 import threading
-import urllib.request
 
-from .netguard import ConnectCancelled, connect_pinned_with_addr, validate_public_url
+from .http_pool import (
+    _KeepAliveConnectionPool,
+    _close_connection,
+    _connection_header_tokens,
+    _is_idle_socket_alive,  # noqa: F401 - re-exported for thumbnail/tests
+)
+from .netguard import ConnectCancelled, connect_pinned_with_addr
 
-_DEFAULT_STRIP_REDIRECT_HEADERS = frozenset({"host"})
+_POOL_IDLE_TIMEOUT = 30.0
+_POOL_MAX_PER_HOST = 8
+_POOL_MAX_TOTAL = 32
 
 
 class FetchCancelled(Exception):
@@ -61,18 +66,65 @@ class _PinnedHTTPSConnection(_PinnedConnectionMixin, http.client.HTTPSConnection
             self._cancel_state.register_socket(self.sock)
 
 
-def _pinned_addrs_for(req) -> tuple[str, ...]:
-    return getattr(req, "_bvd_pinned_addrs", None) or validate_public_url(req.full_url)
+_PoolKey = tuple[str, str, int, int]
+_PinnedConn = _PinnedHTTPConnection | _PinnedHTTPSConnection
 
 
-class _PinnedHTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return self.do_open(
-            _PinnedHTTPConnection,
-            req,
-            pinned_addrs=_pinned_addrs_for(req),
-            cancel_state=getattr(req, "_bvd_cancel_state", None),
+def _can_reuse_connection(conn: _PinnedConn | None, resp: http.client.HTTPResponse) -> bool:
+    if conn is None or conn.sock is None or conn.connected_addr is None:
+        return False
+    if resp.will_close or not resp.isclosed():
+        return False
+    if not resp.chunked and resp.length not in (None, 0):
+        return False
+    if "close" in _connection_header_tokens(resp.headers):
+        return False
+    return True
+
+
+class PinnedConnectionPool:
+    """Thread-safe DNS-pinned HTTP/1.1 keep-alive connection pool with per-host and total LRU limits."""
+
+    def __init__(
+        self,
+        *,
+        max_per_host: int = _POOL_MAX_PER_HOST,
+        max_total: int = _POOL_MAX_TOTAL,
+        idle_timeout: float = _POOL_IDLE_TIMEOUT,
+    ) -> None:
+        self._pool: _KeepAliveConnectionPool[_PoolKey, _PinnedConn] = _KeepAliveConnectionPool(
+            max_per_host=max_per_host,
+            max_total=max_total,
+            idle_timeout=idle_timeout,
+            close_conn=_close_connection,
         )
+
+    @staticmethod
+    def _key(scheme: str, host: str, port: int, ssl_context: ssl.SSLContext | None) -> _PoolKey:
+        return (scheme, host.lower(), port, id(ssl_context))
+
+    def acquire(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        ssl_context: ssl.SSLContext | None,
+        allowed_addrs: tuple[str, ...],
+    ) -> _PinnedConn | None:
+        return self._pool.acquire(self._key(scheme, host, port, ssl_context), allowed_addrs)
+
+    def release(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        ssl_context: ssl.SSLContext | None,
+        conn: _PinnedConn,
+    ) -> None:
+        self._pool.release(self._key(scheme, host, port, ssl_context), conn)
+
+    def close_all(self) -> None:
+        self._pool.close_all()
 
 
 _DEFAULT_HTTPS_CONTEXT: ssl.SSLContext | None = None
@@ -90,96 +142,3 @@ def _get_default_https_context() -> ssl.SSLContext:
             context = http.client._create_https_context(http.client.HTTPSConnection._http_vsn)
             _DEFAULT_HTTPS_CONTEXT = context
         return context
-
-
-class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, debuglevel=0, context=None):
-        urllib.request.AbstractHTTPHandler.__init__(self, debuglevel)
-        self._context = context
-
-    def https_open(self, req):
-        context = self._context if self._context is not None else _get_default_https_context()
-        return self.do_open(
-            _PinnedHTTPSConnection,
-            req,
-            context=context,
-            pinned_addrs=_pinned_addrs_for(req),
-            cancel_state=getattr(req, "_bvd_cancel_state", None),
-        )
-
-
-class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(
-        self,
-        *,
-        strip_headers: Iterable[str] = _DEFAULT_STRIP_REDIRECT_HEADERS,
-        strip_unredirected_headers: bool = False,
-        default_max_redirects: int | None = None,
-    ):
-        self._strip_headers = frozenset(h.lower() for h in strip_headers)
-        self._strip_unredirected_headers = strip_unredirected_headers
-        self._default_max_redirects = default_max_redirects
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        cancel_state = getattr(req, "_bvd_cancel_state", None)
-        if cancel_state is not None and cancel_state.is_cancelled():
-            fp.close()
-            raise FetchCancelled("HLS fetch cancelled")
-        max_hops = getattr(req, "_bvd_max_redirects", self._default_max_redirects)
-        hops = None
-        if max_hops is not None:
-            hops = getattr(req, "_bvd_redirect_hops", 0) + 1
-            if hops > max_hops:
-                fp.close()
-                raise ValueError(f"too many redirects (limit {max_hops})")
-        try:
-            addrs = validate_public_url(newurl)
-        except ValueError:
-            fp.close()
-            raise
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            for k in list(new_req.headers):
-                if k.lower() in self._strip_headers:
-                    del new_req.headers[k]
-            if self._strip_unredirected_headers:
-                for k in list(new_req.unredirected_hdrs):
-                    if k.lower() in self._strip_headers:
-                        del new_req.unredirected_hdrs[k]
-            new_req._bvd_pinned_addrs = addrs
-            if cancel_state is not None:
-                new_req._bvd_cancel_state = cancel_state
-            if max_hops is not None:
-                new_req._bvd_redirect_hops = hops
-                new_req._bvd_max_redirects = max_hops
-        return new_req
-
-
-def build_pinned_opener(
-    cookie_jar: http.cookiejar.CookieJar | None = None,
-    *,
-    user_agent: str | None = None,
-    strip_redirect_headers: Iterable[str] = _DEFAULT_STRIP_REDIRECT_HEADERS,
-    strip_unredirected_headers: bool = False,
-    max_redirects: int | None = None,
-) -> urllib.request.OpenerDirector:
-    """Build a DNS-pinned, SSRF-guarded urllib OpenerDirector."""
-    opener = urllib.request.OpenerDirector()
-    handlers: list[urllib.request.BaseHandler] = [
-        _PinnedHTTPHandler(),
-        _PinnedHTTPSHandler(),
-        _PublicRedirectHandler(
-            strip_headers=strip_redirect_headers,
-            strip_unredirected_headers=strip_unredirected_headers,
-            default_max_redirects=max_redirects,
-        ),
-        urllib.request.HTTPDefaultErrorHandler(),
-        urllib.request.HTTPErrorProcessor(),
-    ]
-    if cookie_jar is not None:
-        handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
-    for handler in handlers:
-        opener.add_handler(handler)
-    if user_agent is not None:
-        opener.addheaders = [("User-Agent", user_agent)]
-    return opener

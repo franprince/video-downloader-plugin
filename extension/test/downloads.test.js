@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DownloadStore, resolveDownloadHeight } from "../lib/downloads.js";
+import { tick } from "./helpers/async.js";
 
 class FakeStorage {
   constructor(data = {}) { this.data = structuredClone(data); }
@@ -26,8 +27,6 @@ function setup(data) {
   return { store, storage, create };
 }
 
-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
-
 test("create then progress, merging, done", async () => {
   const { store, storage, create } = setup();
   const d = create();
@@ -50,7 +49,7 @@ test("create then progress, merging, done", async () => {
   store.apply({ event: "done", downloadId: "d1", path: "/home/fran/Descargas/My clip.mp4" });
   assert.equal(store.get("d1").state, "done");
   assert.equal(store.get("d1").percent, 100);
-  await flush();
+  await tick();
   assert.deepEqual(storage.data.downloads.map((x) => [x.downloadId, x.path]), [["d1", "/home/fran/Descargas/My clip.mp4"]]);
   assert.equal("tag" in storage.data.downloads[0], false);
   assert.equal("eta" in storage.data.downloads[0], false);
@@ -62,7 +61,7 @@ test("error persisted with message", async () => {
   store.apply({ event: "error", downloadId: "d1", message: "HTTP Error 403" });
   assert.equal(store.get("d1").state, "error");
   assert.equal(store.get("d1").error, "HTTP Error 403");
-  await flush();
+  await tick();
   assert.equal(storage.data.downloads[0].error, "HTTP Error 403");
 });
 
@@ -79,7 +78,7 @@ test("dismiss removes and persists", async () => {
   create();
   store.apply({ event: "done", downloadId: "d1", path: "/x.mp4" });
   store.dismiss("d1");
-  await flush();
+  await tick();
   assert.deepEqual(store.list(), []);
   assert.deepEqual(storage.data.downloads, []);
 });
@@ -93,13 +92,13 @@ test("clearFinished removes done and error downloads, persists empty list, and p
   store.apply({ event: "merging", downloadId: "d2" });
   store.apply({ event: "done", downloadId: "d3", path: "/x3.mp4" });
   store.apply({ event: "error", downloadId: "d4", message: "boom" });
-  await flush();
+  await tick();
   assert.equal(storage.data.downloads.length, 2);
 
   let changes = 0;
   store.onChange(() => changes++);
   store.clearFinished();
-  await flush();
+  await tick();
 
   assert.equal(changes, 1);
   assert.deepEqual(store.list().map((d) => [d.downloadId, d.state]), [
@@ -119,7 +118,7 @@ test("keeps last 20 finished", async () => {
     create();
     store.apply({ event: "done", downloadId: `d${i}`, path: `/x${i}.mp4` });
   }
-  await flush();
+  await tick();
   assert.equal(storage.data.downloads.length, 20);
   assert.equal(store.list().length, 20);
   assert.equal(store.list()[0].downloadId, "d25");
@@ -137,7 +136,7 @@ test("load restores finished", async () => {
   const first = setup();
   first.create();
   first.store.apply({ event: "done", downloadId: "d1", path: "/x.mp4" });
-  await flush();
+  await tick();
   const second = new DownloadStore({ storage: first.storage });
   await second.load();
   assert.equal(second.get("d1").path, "/x.mp4");
@@ -247,7 +246,7 @@ test("cookies are never kept in the stored request", async () => {
   const d = create({ cookies: [{ name: "sid", value: "secret" }] });
   assert.equal("cookies" in d.request, false);
   assert.equal(d.request.url, ITEM.url);
-  await flush();
+  await tick();
   assert.equal(JSON.stringify(storage.data).includes("secret"), false);
 });
 
@@ -287,7 +286,7 @@ test("default download stores top probed height while keeping request.height nul
   assert.equal(store.get("d-default").request.height, null);
 
   store.apply({ event: "error", downloadId: "d-default", message: "network timeout" });
-  await flush();
+  await tick();
   assert.equal(store.get("d-default").height, 2160);
   assert.equal(store.get("d-default").request.height, null);
   assert.equal(storage.data.downloads[0].height, 2160);
@@ -308,7 +307,7 @@ test("default download stores top probed height while keeping request.height nul
   assert.equal(retried.request.height, null);
 
   store.apply({ event: "done", downloadId: "d-retry", path: "/downloads/4K Demo.mp4" });
-  await flush();
+  await tick();
   assert.equal(storage.data.downloads[0].height, 2160);
   assert.equal(storage.data.downloads[0].request.height, null);
 });
@@ -340,7 +339,7 @@ test("replace atomically removes old download, inserts replacement, strips cooki
   const { store, storage, create } = setup();
   create(); // d1
   store.apply({ event: "error", downloadId: "d1", message: "HTTP Error 403" });
-  await flush();
+  await tick();
   assert.deepEqual(storage.data.downloads.map((d) => d.downloadId), ["d1"]);
 
   const changes = [];
@@ -357,7 +356,7 @@ test("replace atomically removes old download, inserts replacement, strips cooki
       cookies: [{ name: "sid", value: "secret" }],
     },
   });
-  await flush();
+  await tick();
 
   assert.equal(changes.length, 1);
   assert.equal(changes[0], undefined);
@@ -391,7 +390,7 @@ test("replace with unknown oldDownloadId inserts new download without persisting
     height: null,
     request: { downloadId: "d1", url: ITEM.url, kind: "site" },
   });
-  await flush();
+  await tick();
 
   assert.equal(changes.length, 1);
   assert.equal(changes[0], undefined);
@@ -471,7 +470,7 @@ test("late progress and merging events are ignored while cancelling, while termi
   assert.equal(store.get("d3"), undefined);
 
   assert.equal(changes.length, 3);
-  await flush();
+  await tick();
   assert.deepEqual(
     storage.data.downloads.map((x) => [x.downloadId, x.state]),
     [["d2", "error"], ["d1", "done"]],

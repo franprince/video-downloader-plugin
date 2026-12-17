@@ -1,29 +1,11 @@
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { extractBlock, readPopupCss } from "./helpers/css.js";
 
-const rawCss = readFileSync(new URL("../popup/popup.css", import.meta.url), "utf8");
-const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, "");
+const css = readPopupCss({ stripComments: true });
 
 const WCAG_AA_NORMAL_TEXT = 4.5;
 const WCAG_AA_NON_TEXT = 3.0;
-
-function extractBlock(source, headerRegex) {
-  const match = headerRegex.exec(source);
-  assert.ok(match, `Expected CSS block matching ${headerRegex}`);
-  const openBraceIndex = source.indexOf("{", match.index);
-  assert.notEqual(openBraceIndex, -1, `Expected opening brace for ${headerRegex}`);
-
-  let depth = 0;
-  for (let i = openBraceIndex; i < source.length; i++) {
-    if (source[i] === "{") depth++;
-    else if (source[i] === "}") {
-      depth--;
-      if (depth === 0) return source.slice(openBraceIndex + 1, i);
-    }
-  }
-  assert.fail(`Unclosed CSS block matching ${headerRegex}`);
-}
 
 function parseRootTokens(source) {
   const rootBlock = extractBlock(source, /(?:^|\n)\s*:root\s*\{/);
