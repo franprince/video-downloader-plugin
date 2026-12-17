@@ -106,7 +106,7 @@ class TerminateProcessGroupTest(unittest.TestCase):
         proc.poll.return_value = None
         proc.wait.return_value = 0
 
-        def fake_killpg(pgid, sig):
+        def fake_killpg(_pgid, sig):
             if sig == 0:
                 raise ProcessLookupError
 
