@@ -25,12 +25,12 @@ from .filenames import sanitize_title, unique_path
 from .netguard import validate_public_url
 from .probe import is_drm_error, short_error
 from .procgroup import (
-    _GROUP_POLL_INTERVAL,
     escalate_kill,
+    escalate_kill_all,
     is_process_group_alive,
+    release_process_group,
     signal_process_group,
     track_process_group,
-    release_process_group,
 )
 from .progress import ProgressTracker
 from .proxy import SSRFGuardProxy, proxy_env, redact_proxy_credentials
@@ -137,23 +137,7 @@ class DownloadManager:
                         to_signal.append(download.process)
         for process in to_signal:
             signal_process_group(process, signal.SIGTERM)
-        deadline = time.monotonic() + _KILL_GRACE_SECONDS
-        for process in processes:
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=remaining)
-        alive = [p for p in processes if p.poll() is None or is_process_group_alive(p)]
-        while alive:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(_GROUP_POLL_INTERVAL, remaining))
-            alive = [p for p in alive if p.poll() is None or is_process_group_alive(p)]
-        for process in alive:
-            signal_process_group(process, signal.SIGKILL)
-        for process in processes:
-            process.wait()
+        escalate_kill_all(processes, _KILL_GRACE_SECONDS, wait_after_kill=True)
         if join:
             self.join_threads()
 
