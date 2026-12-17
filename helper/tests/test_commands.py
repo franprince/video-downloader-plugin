@@ -444,6 +444,53 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(extra, {"User-Agent": "UA/1"})
         self.assertIsNone(ref)
 
+    def test_sanitize_referer_handles_none_and_invalid_target_urls(self):
+        # target_url=None skips target checks and preserves path/query while stripping userinfo/fragment.
+        self.assertEqual(
+            sanitize_referer("https://user:pass@example.com:443/watch?v=1#frag", None),
+            "https://example.com/watch?v=1",
+        )
+        # Empty, non-string, malformed, or non-HTTP(S) target_url values return None.
+        for bad_target in (
+            "",
+            123,
+            "not-a-url",
+            "http://[::1",
+            "https://example.com:badport/video.mp4",
+            "file:///etc/passwd",
+            "ftp://example.com/video.mp4",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(target_url=bad_target):
+                self.assertIsNone(sanitize_referer("https://example.com/page?a=1", bad_target))
+
+    def test_dual_invalid_urls_never_match_as_same_origin(self):
+        captured = {
+            "Referer": "https://origin-a.test/private/watch?token=secret",
+            "Origin": "https://origin-a.test",
+            "User-Agent": "UA/1",
+        }
+        invalid_pairs = (
+            ("", ""),
+            ("not-a-url", "not-a-url"),
+            ("http://[::1", "http://[::1"),
+            ("file:///tmp/a.m3u8", "file:///tmp/a.m3u8"),
+            ("ftp://example.com/a", "ftp://example.com/a"),
+        )
+        for first_url, second_url in invalid_pairs:
+            with self.subTest(first_url=first_url, second_url=second_url):
+                self.assertEqual(
+                    sanitize_headers_for_target(captured, first_url, second_url),
+                    {"User-Agent": "UA/1"},
+                )
+                extra, ref = validate_headers(
+                    captured,
+                    target_url=second_url,
+                    source_url=first_url,
+                )
+                self.assertEqual(extra, {"User-Agent": "UA/1"})
+                self.assertIsNone(ref)
+
 
 class FfmpegGuardPluginTest(unittest.TestCase):
     def setUp(self):
