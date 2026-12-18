@@ -541,3 +541,152 @@ test("failed thumbnails are unobserved and do not re-fetch on re-render or scrol
   assert.equal(io.observeCalls.length, observeCountAfterFail);
   assert.deepEqual(lazyEnv.sent.slice(sentAfterFail).filter((m) => m.type === "fetch_thumbnail"), []);
 });
+
+test("mid-flight helper crash with null reply before reconnecting state recovers thumbnails and preserves resolved ones", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+  const loadedItem = makeReadyItem(0);
+  const crashedItem = makeReadyItem(1);
+  const items = [loadedItem, crashedItem];
+
+  lazyEnv.emitState({ helper: { status: "ok" }, items, downloads: [] });
+  const io = instances[0];
+  const [card0, card1] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+
+  // Both cards become visible and request thumbnails.
+  const sentInitial = lazyEnv.sent.length;
+  io.trigger([
+    { target: card0, isIntersecting: true },
+    { target: card1, isIntersecting: true },
+  ]);
+  assert.deepEqual(
+    lazyEnv.sent.slice(sentInitial).filter((m) => m.type === "fetch_thumbnail").map((m) => m.url),
+    [loadedItem.thumbnail, crashedItem.thumbnail],
+  );
+
+  // Card 0 finishes loading before the crash.
+  lazyEnv.emitMessage({ type: "thumbnail", url: loadedItem.thumbnail, dataUrl: SAMPLE_PNG_1 });
+  assert.equal(card0.querySelector(".thumb")?.querySelector("img")?.getAttribute("src"), SAMPLE_PNG_1);
+
+  // Crash ordering A: null reply for card 1 arrives BEFORE helper status transitions to reconnecting.
+  lazyEnv.emitMessage({ type: "thumbnail", url: crashedItem.thumbnail, dataUrl: null });
+  lazyEnv.emitState({
+    helper: { status: "reconnecting", message: "The helper stopped unexpectedly.", fix: null },
+    items,
+    downloads: [],
+  });
+  assert.equal(io.observed.size, 0);
+
+  // Helper recovers to ok: card 1 is re-observed, while already-resolved card 0 is not re-fetched.
+  const sentOnRecovery = lazyEnv.sent.length;
+  lazyEnv.emitState({
+    helper: { status: "ok" },
+    items: [makeReadyItem(0, { title: "Video 0 Rebuilt" }), crashedItem],
+    downloads: [],
+  });
+  const [rebuiltCard0, recoveredCard1] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+  assert.equal(rebuiltCard0.querySelector(".thumb")?.querySelector("img")?.getAttribute("src"), SAMPLE_PNG_1);
+  assert.equal(io.observed.has(rebuiltCard0), false, "resolved thumbnail should remain cached without re-observing");
+  assert.equal(io.observed.has(recoveredCard1), true, "outage-failed thumbnail should be re-observed on recovery");
+
+  io.trigger([{ target: recoveredCard1, isIntersecting: true }]);
+  assert.deepEqual(
+    lazyEnv.sent.slice(sentOnRecovery).filter((m) => m.type === "fetch_thumbnail"),
+    [{ type: "fetch_thumbnail", url: crashedItem.thumbnail }],
+  );
+
+  // Valid thumbnail reply after recovery mounts the <img>.
+  lazyEnv.emitMessage({ type: "thumbnail", url: crashedItem.thumbnail, dataUrl: SAMPLE_PNG_2 });
+  assert.equal(recoveredCard1.querySelector(".thumb")?.querySelector("img")?.getAttribute("src"), SAMPLE_PNG_2);
+});
+
+test("mid-flight helper crash with reconnecting state before null reply ignores outage failure and recovers", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+  const loadedItem = makeReadyItem(0);
+  const crashedItem = makeReadyItem(1);
+  const items = [loadedItem, crashedItem];
+
+  lazyEnv.emitState({ helper: { status: "ok" }, items, downloads: [] });
+  const io = instances[0];
+  const [card0, card1] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+
+  io.trigger([
+    { target: card0, isIntersecting: true },
+    { target: card1, isIntersecting: true },
+  ]);
+  lazyEnv.emitMessage({ type: "thumbnail", url: loadedItem.thumbnail, dataUrl: SAMPLE_PNG_1 });
+
+  // Crash ordering B: reconnecting state arrives BEFORE the null reply for card 1 (and even a stale null for card 0).
+  lazyEnv.emitState({
+    helper: { status: "reconnecting", message: "The helper stopped unexpectedly.", fix: null },
+    items,
+    downloads: [],
+  });
+  lazyEnv.emitMessage({ type: "thumbnail", url: crashedItem.thumbnail, dataUrl: null });
+  lazyEnv.emitMessage({ type: "thumbnail", url: loadedItem.thumbnail, dataUrl: null });
+
+  // Helper recovers to ok: card 1 retries and renders, while card 0 keeps its resolved thumbnail.
+  const sentOnRecovery = lazyEnv.sent.length;
+  lazyEnv.emitState({
+    helper: { status: "ok" },
+    items: [makeReadyItem(0, { title: "Video 0 Rebuilt" }), crashedItem],
+    downloads: [],
+  });
+  const [rebuiltCard0, recoveredCard1] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+  assert.equal(rebuiltCard0.querySelector(".thumb")?.querySelector("img")?.getAttribute("src"), SAMPLE_PNG_1);
+  assert.equal(io.observed.has(rebuiltCard0), false);
+  assert.equal(io.observed.has(recoveredCard1), true);
+
+  io.trigger([{ target: recoveredCard1, isIntersecting: true }]);
+  assert.deepEqual(
+    lazyEnv.sent.slice(sentOnRecovery).filter((m) => m.type === "fetch_thumbnail"),
+    [{ type: "fetch_thumbnail", url: crashedItem.thumbnail }],
+  );
+
+  lazyEnv.emitMessage({ type: "thumbnail", url: crashedItem.thumbnail, dataUrl: SAMPLE_PNG_3 });
+  assert.equal(recoveredCard1.querySelector(".thumb")?.querySelector("img")?.getAttribute("src"), SAMPLE_PNG_3);
+});
+
+test("permanently broken thumbnail retries at most once after helper outage and stays suppressed while healthy", async () => {
+  const { FakeIntersectionObserver, instances } = createFakeIntersectionObserver();
+  const lazyEnv = await mountPopup({ IntersectionObserver: FakeIntersectionObserver });
+  const brokenItem = makeReadyItem(0);
+
+  lazyEnv.emitState({ helper: { status: "ok" }, items: [brokenItem], downloads: [] });
+  const io = instances[0];
+  const [card0] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+
+  // Fails with 404 while helper is healthy.
+  io.trigger([{ target: card0, isIntersecting: true }]);
+  lazyEnv.emitMessage({ type: "thumbnail", url: brokenItem.thumbnail, dataUrl: null });
+
+  // Suppressed while helper remains healthy.
+  const sentWhileHealthy = lazyEnv.sent.length;
+  lazyEnv.emitState({ helper: { status: "ok" }, items: [makeReadyItem(0, { title: "Healthy Re-render" })], downloads: [] });
+  assert.deepEqual(lazyEnv.sent.slice(sentWhileHealthy).filter((m) => m.type === "fetch_thumbnail"), []);
+
+  // Outage clears failedThumbnails; recovery retries once.
+  lazyEnv.emitState({
+    helper: { status: "reconnecting", message: "The helper stopped unexpectedly.", fix: null },
+    items: [brokenItem],
+    downloads: [],
+  });
+  const sentOnRecovery = lazyEnv.sent.length;
+  lazyEnv.emitState({ helper: { status: "ok" }, items: [brokenItem], downloads: [] });
+  const [recoveredCard0] = Array.from(lazyEnv.list.querySelectorAll("li.card"));
+  assert.equal(io.observed.has(recoveredCard0), true);
+  io.trigger([{ target: recoveredCard0, isIntersecting: true }]);
+  assert.deepEqual(
+    lazyEnv.sent.slice(sentOnRecovery).filter((m) => m.type === "fetch_thumbnail"),
+    [{ type: "fetch_thumbnail", url: brokenItem.thumbnail }],
+  );
+
+  // Fails again while healthy: re-added to failedThumbnails and suppressed on subsequent renders.
+  lazyEnv.emitMessage({ type: "thumbnail", url: brokenItem.thumbnail, dataUrl: null });
+  const sentAfterSecondFail = lazyEnv.sent.length;
+  const observeCountAfterSecondFail = io.observeCalls.length;
+  lazyEnv.emitState({ helper: { status: "ok" }, items: [makeReadyItem(0, { title: "After Second Fail" })], downloads: [] });
+  assert.equal(io.observeCalls.length, observeCountAfterSecondFail);
+  assert.deepEqual(lazyEnv.sent.slice(sentAfterSecondFail).filter((m) => m.type === "fetch_thumbnail"), []);
+});
