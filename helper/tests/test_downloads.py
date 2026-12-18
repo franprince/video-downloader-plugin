@@ -1015,7 +1015,7 @@ class PlaceFileTest(unittest.TestCase):
                 src.write_bytes(payload)
                 os.chmod(src, 0o644)
 
-                def link_exdev_then_unsupported(link_src, link_dst):
+                def link_exdev_then_unsupported(link_src, _link_dst):
                     if Path(link_src).parent == self.src_dir:
                         raise OSError(errno.EXDEV, "Invalid cross-device link")
                     raise OSError(err, "hard links unsupported")
@@ -1091,7 +1091,7 @@ class PlaceFileTest(unittest.TestCase):
                 src.write_bytes(payload)
                 os.chmod(src, 0o644)
 
-                def link_side_effect(link_src, link_dst):
+                def link_side_effect(link_src, _link_dst):
                     if cross_fs and Path(link_src).parent == self.src_dir:
                         raise OSError(errno.EXDEV, "EXDEV")
                     raise OSError(errno.EPERM, "Operation not permitted")
@@ -1145,12 +1145,12 @@ class PlaceFileTest(unittest.TestCase):
                 src = self.src_dir / f"enospc-{cross_fs}.mp4"
                 src.write_bytes(b"keep-me-intact")
 
-                def link_side_effect(link_src, link_dst):
+                def link_side_effect(link_src, _link_dst):
                     if cross_fs and Path(link_src).parent == self.src_dir:
                         raise OSError(errno.EXDEV, "EXDEV")
                     raise OSError(errno.EPERM, "EPERM")
 
-                def fail_mid_copy(in_f, out_f, *args, **kwargs):
+                def fail_mid_copy(in_f, out_f, *_args, **_kwargs):
                     out_f.write(in_f.read(4))
                     raise OSError(errno.ENOSPC, "No space left on device")
 
@@ -1194,7 +1194,7 @@ class PlaceFileTest(unittest.TestCase):
         src3 = self.src_dir / "eacces-xfs-rename.mp4"
         src3.write_bytes(b"src3")
 
-        def link_xfs_eperm(link_src, link_dst):
+        def link_xfs_eperm(link_src, _link_dst):
             if Path(link_src).parent == self.src_dir:
                 raise OSError(errno.EXDEV, "EXDEV")
             raise OSError(errno.EPERM, "EPERM")
@@ -1370,7 +1370,7 @@ class PlaceFileTest(unittest.TestCase):
                     barrier.wait()
                     return real_copyfileobj(in_f, out_f, *args, **kwargs)
 
-                def link_side_effect(link_src, link_dst):
+                def link_side_effect(link_src, _link_dst):
                     if mode == "xfs_renameat2" and Path(link_src).parent == self.src_dir:
                         raise OSError(errno.EXDEV, "EXDEV")
                     raise OSError(errno.EPERM, "EPERM")

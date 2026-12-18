@@ -973,7 +973,7 @@ test("handleFetchThumbnailRequest uses LRU eviction and retains repeatedly acces
   const helperCalls = [];
   const helper = {
     status: { status: "ok" },
-    request(type, fields) {
+    request(_type, fields) {
       helperCalls.push(fields.url);
       return Promise.resolve({ ok: true, dataUrl: sampleData });
     },
@@ -1491,7 +1491,7 @@ test("createPopupPortConnector still acts on clicks queued by a popup closed bef
   const handled = [];
   const onConnect = createPopupPortConnector({
     popups,
-    handlePopup: (port, msg) => handled.push(msg),
+    handlePopup: (_port, msg) => handled.push(msg),
     ready,
   });
 
@@ -1524,7 +1524,7 @@ test("createPopupPortConnector settles even if ready barrier rejects so popup me
   const handled = [];
   const onConnect = createPopupPortConnector({
     popups,
-    handlePopup: (port, msg) => handled.push(msg),
+    handlePopup: (_port, msg) => handled.push(msg),
     ready: Promise.reject(new Error("storage failed")),
   });
 
