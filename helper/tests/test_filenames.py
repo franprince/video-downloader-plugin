@@ -42,6 +42,25 @@ class UniquePathTest(unittest.TestCase):
         (self.d / "Clip (1).mp4").write_bytes(b"")
         self.assertEqual(unique_path(self.d, "Clip"), self.d / "Clip (2).mp4")
 
+    def test_unique_path_skips_dangling_symlink(self):
+        (self.d / "Clip.mp4").symlink_to(self.d / "missing-target.mp4")
+        self.assertEqual(unique_path(self.d, "Clip"), self.d / "Clip (1).mp4")
+
+    def test_unique_path_skips_symlink_loop(self):
+        (self.d / "Clip.mp4").symlink_to("Clip.mp4")
+        (self.d / "Clip (1).mp4").symlink_to("Clip (2).mp4")
+        (self.d / "Clip (2).mp4").symlink_to("Clip (1).mp4")
+        self.assertEqual(unique_path(self.d, "Clip"), self.d / "Clip (3).mp4")
+
+    def test_unique_path_skips_mixed_regular_and_symlinks(self):
+        real_target = self.d / "other.mp4"
+        real_target.write_bytes(b"real")
+        (self.d / "Clip.mp4").write_bytes(b"regular")
+        (self.d / "Clip (1).mp4").symlink_to(self.d / "does-not-exist.mp4")
+        (self.d / "Clip (2).mp4").symlink_to("Clip (2).mp4")
+        (self.d / "Clip (3).mp4").symlink_to(real_target)
+        self.assertEqual(unique_path(self.d, "Clip"), self.d / "Clip (4).mp4")
+
 
 if __name__ == "__main__":
     unittest.main()
