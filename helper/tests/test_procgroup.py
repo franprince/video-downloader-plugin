@@ -319,10 +319,8 @@ class EscalateKillAllTest(unittest.TestCase):
         finally:
             for proc in procs:
                 if proc.poll() is None:
-                    try:
+                    with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                     proc.wait()
                 proc.communicate()
 
@@ -357,16 +355,12 @@ class EscalateKillAllTest(unittest.TestCase):
             self.assertEqual(sigkills, {p.pid for p in procs})
         finally:
             for child_pid in child_pids:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             for proc in procs:
                 if proc.poll() is None:
-                    try:
+                    with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                     proc.wait()
                 proc.communicate()
 
