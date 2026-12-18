@@ -479,33 +479,86 @@ def _copy_exclusive(src: Path, directory: Path, stem: str) -> Path:
     return target
 
 
+_PROBE_ATTEMPTS = 8
+
+
 def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
     """Copy src into a unique hidden staging file in directory, then atomically place it."""
     fd, partial_name = tempfile.mkstemp(dir=directory, prefix=".bvd-partial-", suffix=".tmp")
     partial = Path(partial_name)
+    probe_created: Path | None = None
     need_copy_fallback = False
     try:
         os.close(fd)
-        shutil.copyfile(src, partial)
-        # Some filesystems (FAT, some network mounts) refuse chmod; the copy is still good.
-        with contextlib.suppress(OSError):
-            shutil.copymode(src, partial)
-        while True:
-            target = unique_path(directory, stem)
+        placement_mode: str | None = None
+        hardlink_unsupported = False
+        for attempt in range(_PROBE_ATTEMPTS):
+            suffix = ".probe" if attempt == 0 else f".{attempt}.probe"
+            probe = partial.with_name(f"{partial.name}{suffix}")
             try:
-                os.link(partial, target)
+                os.link(partial, probe)
             except FileExistsError:
                 continue
             except OSError as e:
                 if e.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
                     raise
+                hardlink_unsupported = True
+                break
+            probe_created = probe
+            probe.unlink(missing_ok=True)
+            probe_created = None
+            placement_mode = "link"
+            break
+
+        if hardlink_unsupported:
+            for attempt in range(_PROBE_ATTEMPTS):
+                suffix = ".probe" if attempt == 0 else f".{attempt}.probe"
+                probe = partial.with_name(f"{partial.name}{suffix}")
+                try:
+                    _rename_noreplace(partial, probe)
+                except FileExistsError:
+                    continue
+                except OSError as e:
+                    if e.errno not in _RENAME_NOREPLACE_UNSUPPORTED_ERRNOS:
+                        raise
+                    break
+                partial = probe
+                placement_mode = "renameat2"
+                break
+
+        if placement_mode is None:
+            need_copy_fallback = True
+        else:
+            shutil.copyfile(src, partial)
+            # Some filesystems (FAT, some network mounts) refuse chmod; the copy is still good.
+            with contextlib.suppress(OSError):
+                shutil.copymode(src, partial)
+            if placement_mode == "link":
+                while True:
+                    target = unique_path(directory, stem)
+                    try:
+                        os.link(partial, target)
+                    except FileExistsError:
+                        continue
+                    except OSError as e:
+                        if e.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
+                            raise
+                        placed = _place_with_renameat2(partial, directory, stem)
+                        if placed is not None:
+                            target = placed
+                        else:
+                            need_copy_fallback = True
+                    break
+            else:
                 placed = _place_with_renameat2(partial, directory, stem)
                 if placed is not None:
                     target = placed
                 else:
                     need_copy_fallback = True
-            break
     finally:
+        if probe_created is not None:
+            with contextlib.suppress(OSError):
+                probe_created.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
     if need_copy_fallback:
         target = _copy_exclusive(src, directory, stem)
