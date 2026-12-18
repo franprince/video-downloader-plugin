@@ -1283,6 +1283,59 @@ class HostTest(unittest.TestCase):
             proc.stdin.close()
             proc.stdout.close()
 
+    def test_sigterm_during_eof_cleanup_completes_teardown(self):
+        pidfile = Path(self._tmp.name) / "ytdlp_eof_sigterm.pid"
+        self.env.update({
+            "FAKE_YTDLP_MODE": "dl-slow-sigterm",
+            "FAKE_YTDLP_SIGTERM_DELAY": "0.8",
+            "FAKE_YTDLP_PIDFILE": str(pidfile),
+        })
+        proc = subprocess.Popen([str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.stderr, env=self.env)
+        ytdlp_pid = None
+        try:
+            write_message(proc.stdin, {
+                "id": 1, "type": "download", "downloadId": "d1",
+                "url": "https://93.184.216.34/1", "kind": "site", "headers": {},
+                "cookies": [{"name": "session", "value": "secret-token", "domain": ".example.com", "path": "/"}],
+                "useCookies": True, "title": "Clip", "height": None,
+            })
+            while (frame := read_message(proc.stdout)) is not None and frame.get("event") not in ("progress", "error"):
+                pass
+            self.assertEqual((frame or {}).get("event"), "progress", frame)
+            ytdlp_pid = int(pidfile.read_text())
+
+            work = Path(self.env["XDG_CACHE_HOME"]) / "brave-video-downloader" / "work"
+            self.assertTrue(list(work.rglob("cookies-*.txt")), "expected cookie file before shutdown")
+
+            # Close stdin to enter Host.run()'s finally -> cancel_all() (~0.8s), then send SIGTERM.
+            proc.stdin.close()
+            time.sleep(0.15)
+            proc.send_signal(signal.SIGTERM)
+
+            exit_code = proc.wait(timeout=10)
+            self.assertEqual(exit_code, 0)
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(ytdlp_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("yt-dlp still running after EOF followed by SIGTERM")
+
+            self.assertEqual(list(work.iterdir()) if work.exists() else [], [])
+            self.assertEqual(list(work.rglob("cookies-*.txt")) if work.exists() else [], [])
+        finally:
+            if ytdlp_pid is not None:
+                with suppress(ProcessLookupError):
+                    os.kill(ytdlp_pid, signal.SIGKILL)
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()
