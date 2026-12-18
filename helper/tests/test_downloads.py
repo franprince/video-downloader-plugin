@@ -1150,11 +1150,13 @@ class PlaceFileTest(unittest.TestCase):
                     out_f.write(in_f.read(4))
                     raise OSError(errno.ENOSPC, "No space left on device")
 
-                with mock.patch("bvd.downloads.os.link", side_effect=link_side_effect), \
-                     mock.patch("bvd.downloads._RENAMEAT2", None), \
-                     mock.patch("bvd.downloads.shutil.copyfileobj", side_effect=fail_mid_copy):
-                    with self.assertRaises(OSError) as ctx:
-                        place_file(src, dl, "FullDisk")
+                with (
+                    mock.patch("bvd.downloads.os.link", side_effect=link_side_effect),
+                    mock.patch("bvd.downloads._RENAMEAT2", None),
+                    mock.patch("bvd.downloads.shutil.copyfileobj", side_effect=fail_mid_copy),
+                    self.assertRaises(OSError) as ctx,
+                ):
+                    place_file(src, dl, "FullDisk")
 
                 self.assertEqual(ctx.exception.errno, errno.ENOSPC)
                 self.assertTrue(src.exists())
@@ -1165,10 +1167,12 @@ class PlaceFileTest(unittest.TestCase):
         # Same-FS os.link EACCES
         src1 = self.src_dir / "eacces-link.mp4"
         src1.write_bytes(b"src1")
-        with mock.patch("bvd.downloads.os.link", side_effect=PermissionError(errno.EACCES, "Permission denied")), \
-             mock.patch("bvd.downloads._rename_noreplace") as rename_spy:
-            with self.assertRaises(PermissionError) as ctx:
-                place_file(src1, self.dl, "Denied1")
+        with (
+            mock.patch("bvd.downloads.os.link", side_effect=PermissionError(errno.EACCES, "Permission denied")),
+            mock.patch("bvd.downloads._rename_noreplace") as rename_spy,
+            self.assertRaises(PermissionError) as ctx,
+        ):
+            place_file(src1, self.dl, "Denied1")
         self.assertEqual(ctx.exception.errno, errno.EACCES)
         rename_spy.assert_not_called()
         self.assertTrue(src1.exists())
@@ -1176,12 +1180,16 @@ class PlaceFileTest(unittest.TestCase):
         # Same-FS renameat2 EACCES
         src2 = self.src_dir / "eacces-rename.mp4"
         src2.write_bytes(b"src2")
-        with mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EPERM, "EPERM")), \
-             mock.patch("bvd.downloads._rename_noreplace",
-                        side_effect=PermissionError(errno.EACCES, "Permission denied")), \
-             mock.patch("bvd.downloads._copy_exclusive") as copy_spy:
-            with self.assertRaises(PermissionError) as ctx:
-                place_file(src2, self.dl, "Denied2")
+        with (
+            mock.patch("bvd.downloads.os.link", side_effect=OSError(errno.EPERM, "EPERM")),
+            mock.patch(
+                "bvd.downloads._rename_noreplace",
+                side_effect=PermissionError(errno.EACCES, "Permission denied"),
+            ),
+            mock.patch("bvd.downloads._copy_exclusive") as copy_spy,
+            self.assertRaises(PermissionError) as ctx,
+        ):
+            place_file(src2, self.dl, "Denied2")
         self.assertEqual(ctx.exception.errno, errno.EACCES)
         copy_spy.assert_not_called()
         self.assertTrue(src2.exists())
@@ -1195,12 +1203,16 @@ class PlaceFileTest(unittest.TestCase):
                 raise OSError(errno.EXDEV, "EXDEV")
             raise OSError(errno.EPERM, "EPERM")
 
-        with mock.patch("bvd.downloads.os.link", side_effect=link_xfs_eperm), \
-             mock.patch("bvd.downloads._rename_noreplace",
-                        side_effect=PermissionError(errno.EACCES, "Permission denied")), \
-             mock.patch("bvd.downloads._copy_exclusive") as copy_spy:
-            with self.assertRaises(PermissionError) as ctx:
-                place_file(src3, self.dl, "Denied3")
+        with (
+            mock.patch("bvd.downloads.os.link", side_effect=link_xfs_eperm),
+            mock.patch(
+                "bvd.downloads._rename_noreplace",
+                side_effect=PermissionError(errno.EACCES, "Permission denied"),
+            ),
+            mock.patch("bvd.downloads._copy_exclusive") as copy_spy,
+            self.assertRaises(PermissionError) as ctx,
+        ):
+            place_file(src3, self.dl, "Denied3")
         self.assertEqual(ctx.exception.errno, errno.EACCES)
         copy_spy.assert_not_called()
         self.assertTrue(src3.exists())

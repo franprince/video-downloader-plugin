@@ -134,7 +134,7 @@ class _BilibiliRangesPP(PostProcessor):
                     candidate = future.result()
                     if candidate:
                         grouped[format_index].append(candidate)
-            for fmt, candidates in zip(eligible_formats, grouped):
+            for fmt, candidates in zip(eligible_formats, grouped, strict=True):
                 if not candidates:
                     continue
                 # Backup URLs refer to the same file; reject inconsistent mirrors.
