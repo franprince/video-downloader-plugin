@@ -410,6 +410,15 @@ _RENAME_NOREPLACE_UNSUPPORTED_ERRNOS = frozenset({
     errno.EOPNOTSUPP,
     errno.ENOTSUP,
 })
+_MAX_PLACE_ATTEMPTS = 1000
+
+
+def _placement_retry_exhausted(directory: Path, stem: str) -> FileExistsError:
+    return FileExistsError(
+        errno.EEXIST,
+        f"Could not place file after {_MAX_PLACE_ATTEMPTS} attempts",
+        str(directory / f"{stem}.mp4"),
+    )
 
 
 def _load_renameat2():
@@ -438,7 +447,7 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
 
 def _place_with_renameat2(src: Path, directory: Path, stem: str) -> Path | None:
     """Atomically rename src into directory using RENAME_NOREPLACE, or return None if unsupported."""
-    while True:
+    for _ in range(_MAX_PLACE_ATTEMPTS):
         target = unique_path(directory, stem)
         try:
             _rename_noreplace(src, target)
@@ -449,18 +458,21 @@ def _place_with_renameat2(src: Path, directory: Path, stem: str) -> Path | None:
                 return None
             raise
         return target
+    raise _placement_retry_exhausted(directory, stem)
 
 
 def _copy_exclusive(src: Path, directory: Path, stem: str) -> Path:
     """Claim a unique target with O_CREAT | O_EXCL and copy src bytes into it."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    while True:
+    for _ in range(_MAX_PLACE_ATTEMPTS):
         target = unique_path(directory, stem)
         try:
             fd = os.open(target, flags, 0o666)
         except FileExistsError:
             continue
         break
+    else:
+        raise _placement_retry_exhausted(directory, stem)
     out_f = None
     try:
         out_f = os.fdopen(fd, "wb")
@@ -479,33 +491,95 @@ def _copy_exclusive(src: Path, directory: Path, stem: str) -> Path:
     return target
 
 
+_PROBE_ATTEMPTS = 8
+
+
 def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
     """Copy src into a unique hidden staging file in directory, then atomically place it."""
     fd, partial_name = tempfile.mkstemp(dir=directory, prefix=".bvd-partial-", suffix=".tmp")
     partial = Path(partial_name)
+    probe_created: Path | None = None
     need_copy_fallback = False
     try:
         os.close(fd)
-        shutil.copyfile(src, partial)
-        # Some filesystems (FAT, some network mounts) refuse chmod; the copy is still good.
-        with contextlib.suppress(OSError):
-            shutil.copymode(src, partial)
-        while True:
-            target = unique_path(directory, stem)
+        placement_mode: str | None = None
+        hardlink_unsupported = False
+        for attempt in range(_PROBE_ATTEMPTS):
+            suffix = ".probe" if attempt == 0 else f".{attempt}.probe"
+            probe = partial.with_name(f"{partial.name}{suffix}")
             try:
-                os.link(partial, target)
+                os.link(partial, probe)
             except FileExistsError:
                 continue
             except OSError as e:
                 if e.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
                     raise
+                hardlink_unsupported = True
+                break
+            probe_created = probe
+            probe.unlink(missing_ok=True)
+            probe_created = None
+            placement_mode = "link"
+            break
+        else:
+            # Every probe name was taken by someone else: that proves nothing about hard-link
+            # support, so keep the atomic path (its own loop falls back on unsupported errors).
+            placement_mode = "link"
+
+        if hardlink_unsupported:
+            for attempt in range(_PROBE_ATTEMPTS):
+                suffix = ".probe" if attempt == 0 else f".{attempt}.probe"
+                probe = partial.with_name(f"{partial.name}{suffix}")
+                try:
+                    _rename_noreplace(partial, probe)
+                except FileExistsError:
+                    continue
+                except OSError as e:
+                    if e.errno not in _RENAME_NOREPLACE_UNSUPPORTED_ERRNOS:
+                        raise
+                    break
+                partial = probe
+                placement_mode = "renameat2"
+                break
+            else:
+                # Name collisions are not evidence that renameat2 is unsupported; keep it atomic.
+                placement_mode = "renameat2"
+
+        if placement_mode is None:
+            need_copy_fallback = True
+        else:
+            shutil.copyfile(src, partial)
+            # Some filesystems (FAT, some network mounts) refuse chmod; the copy is still good.
+            with contextlib.suppress(OSError):
+                shutil.copymode(src, partial)
+            if placement_mode == "link":
+                for _ in range(_MAX_PLACE_ATTEMPTS):
+                    target = unique_path(directory, stem)
+                    try:
+                        os.link(partial, target)
+                    except FileExistsError:
+                        continue
+                    except OSError as e:
+                        if e.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
+                            raise
+                        placed = _place_with_renameat2(partial, directory, stem)
+                        if placed is not None:
+                            target = placed
+                        else:
+                            need_copy_fallback = True
+                    break
+                else:
+                    raise _placement_retry_exhausted(directory, stem)
+            else:
                 placed = _place_with_renameat2(partial, directory, stem)
                 if placed is not None:
                     target = placed
                 else:
                     need_copy_fallback = True
-            break
     finally:
+        if probe_created is not None:
+            with contextlib.suppress(OSError):
+                probe_created.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
     if need_copy_fallback:
         target = _copy_exclusive(src, directory, stem)
@@ -520,7 +594,7 @@ def place_file(src: Path, directory: Path, stem: str) -> Path:
     SMB, FUSE), falls back to Linux renameat2(RENAME_NOREPLACE), and finally to an exclusive-create
     (O_CREAT | O_EXCL) copy when renameat2 is also unsupported.
     """
-    while True:
+    for _ in range(_MAX_PLACE_ATTEMPTS):
         target = unique_path(directory, stem)
         try:
             os.link(src, target)
@@ -535,6 +609,8 @@ def place_file(src: Path, directory: Path, stem: str) -> Path:
             break
         src.unlink(missing_ok=True)
         return target
+    else:
+        raise _placement_retry_exhausted(directory, stem)
 
     try:
         placed = _place_with_renameat2(src, directory, stem)

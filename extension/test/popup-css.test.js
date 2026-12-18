@@ -393,8 +393,9 @@ test(".primary hover style keeps base accent background for aria-disabled=\"true
   assert.match(primaryAriaDisabledHover, /\bbackground\s*:\s*var\(--accent\)/i);
 });
 
-test("main and quality menus declare bottom scroll offsets so card edges and focus rings stay unclipped", () => {
+test("main and quality menus declare scroll offsets so card edges and focus rings stay unclipped", () => {
   const mainBlock = extractBlock(css, /(?:^|\n)\s*main\s*\{/);
+  assert.ok(parsePx(mainBlock, "scroll-padding-top") >= 8);
   assert.ok(parsePx(mainBlock, "scroll-padding-bottom") >= 8);
 
   const menuBlock = extractBlock(css, /(?:^|\n)\s*\.menu\s*\{/);
