@@ -290,10 +290,12 @@ function handleThumbnailResponse({ url, dataUrl }) {
   pendingThumbnails.delete(url);
   const safeData = safeThumbnailDataUrl(dataUrl);
   if (!safeData) {
-    failedThumbnails.add(url);
-    resolvedThumbnails.delete(url);
-    for (const entry of rendered.values()) {
-      if (entry.thumbUrl === url) unobserveThumbnail(entry.element);
+    if (currentHelperReady) {
+      failedThumbnails.add(url);
+      resolvedThumbnails.delete(url);
+      for (const entry of rendered.values()) {
+        if (entry.thumbUrl === url) unobserveThumbnail(entry.element);
+      }
     }
     return;
   }
@@ -1233,6 +1235,7 @@ function render(state, { extraAnnouncements = [] } = {}) {
   if (!helperReady) {
     menuController.close();
     pendingThumbnails.clear();
+    failedThumbnails.clear();
     clearThumbnailObservations();
   }
   const sections = buildSections(state.items, state.downloads);
