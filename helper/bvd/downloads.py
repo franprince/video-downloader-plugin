@@ -410,6 +410,15 @@ _RENAME_NOREPLACE_UNSUPPORTED_ERRNOS = frozenset({
     errno.EOPNOTSUPP,
     errno.ENOTSUP,
 })
+_MAX_PLACE_ATTEMPTS = 1000
+
+
+def _placement_retry_exhausted(directory: Path, stem: str) -> FileExistsError:
+    return FileExistsError(
+        errno.EEXIST,
+        f"Could not place file after {_MAX_PLACE_ATTEMPTS} attempts",
+        str(directory / f"{stem}.mp4"),
+    )
 
 
 def _load_renameat2():
@@ -438,7 +447,7 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
 
 def _place_with_renameat2(src: Path, directory: Path, stem: str) -> Path | None:
     """Atomically rename src into directory using RENAME_NOREPLACE, or return None if unsupported."""
-    while True:
+    for _ in range(_MAX_PLACE_ATTEMPTS):
         target = unique_path(directory, stem)
         try:
             _rename_noreplace(src, target)
@@ -449,18 +458,21 @@ def _place_with_renameat2(src: Path, directory: Path, stem: str) -> Path | None:
                 return None
             raise
         return target
+    raise _placement_retry_exhausted(directory, stem)
 
 
 def _copy_exclusive(src: Path, directory: Path, stem: str) -> Path:
     """Claim a unique target with O_CREAT | O_EXCL and copy src bytes into it."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    while True:
+    for _ in range(_MAX_PLACE_ATTEMPTS):
         target = unique_path(directory, stem)
         try:
             fd = os.open(target, flags, 0o666)
         except FileExistsError:
             continue
         break
+    else:
+        raise _placement_retry_exhausted(directory, stem)
     out_f = None
     try:
         out_f = os.fdopen(fd, "wb")
@@ -541,7 +553,7 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
             with contextlib.suppress(OSError):
                 shutil.copymode(src, partial)
             if placement_mode == "link":
-                while True:
+                for _ in range(_MAX_PLACE_ATTEMPTS):
                     target = unique_path(directory, stem)
                     try:
                         os.link(partial, target)
@@ -556,6 +568,8 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
                         else:
                             need_copy_fallback = True
                     break
+                else:
+                    raise _placement_retry_exhausted(directory, stem)
             else:
                 placed = _place_with_renameat2(partial, directory, stem)
                 if placed is not None:
@@ -580,7 +594,7 @@ def place_file(src: Path, directory: Path, stem: str) -> Path:
     SMB, FUSE), falls back to Linux renameat2(RENAME_NOREPLACE), and finally to an exclusive-create
     (O_CREAT | O_EXCL) copy when renameat2 is also unsupported.
     """
-    while True:
+    for _ in range(_MAX_PLACE_ATTEMPTS):
         target = unique_path(directory, stem)
         try:
             os.link(src, target)
@@ -595,6 +609,8 @@ def place_file(src: Path, directory: Path, stem: str) -> Path:
             break
         src.unlink(missing_ok=True)
         return target
+    else:
+        raise _placement_retry_exhausted(directory, stem)
 
     try:
         placed = _place_with_renameat2(src, directory, stem)
