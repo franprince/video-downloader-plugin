@@ -2,6 +2,7 @@ name: Koma CI
 on:
   pull_request:
     branches: [develop, main]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
 
@@ -15,8 +16,17 @@ concurrency:
 jobs:
   verify:
     name: Koma tests
-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
-    runs-on: ubuntu-24.04
+    if: >-
+      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
+      && (github.event.label.name == 'stitch-ci' || (github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true && github.actor == github.repository_owner)) && github.base_ref == 'develop'
+      && github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'labeled'
+      && github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true
+      && github.actor == github.repository_owner && github.base_ref == 'develop'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (startsWith(github.head_ref, 'stitch/') || startsWith(github.head_ref, 'claude/stitch-'))
+      && format('stitch-pc-{0}', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
