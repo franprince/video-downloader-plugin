@@ -3157,6 +3157,159 @@ test("a click while the port is down reconnects and sends the click on the new p
   }
 });
 
+test("Download, quality menu, and Retry clicks recover after port disconnect without a state reply and preserve post-reconnect deduplication", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { list, ports, emitState, disconnectPort, setConnectBehavior, window: win } = await mountPopup();
+  try {
+    const itemA = makeItem("v1", { heights: [1080, 720] });
+    const itemB = makeItem("v2", { heights: [1080, 720] });
+    const failedDl = makeDownload("dl-fail", { itemKey: "failed-item", state: "error", error: "HTTP 500" });
+    emitState({ items: [itemA, itemB], downloads: [failedDl] });
+
+    const getRetryBtn = () =>
+      Array.from(getCards(list)[2].querySelectorAll("button")).find((b) => b.textContent === "Retry");
+
+    // 1. Download click followed immediately by port disconnect during backoff (no state reply).
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.deepEqual(ports[0].sent.at(-1), { type: "download", tabId: 7, key: "v1", height: null });
+    disconnectPort(ports[0]);
+
+    // Clicking Download again during backoff reconnects and sends on the new port.
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "download", tabId: 7, key: "v1", height: null },
+    ]);
+
+    // A second click right after the click-triggered reconnect is still blocked until state arrives.
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports[1].sent.length, 2);
+
+    // Exhaust all 10 automatic reconnect attempts without any intervening state reply.
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[1]);
+    for (let i = 0; i < 15; i++) t.mock.timers.tick(2000);
+    setConnectBehavior(null);
+
+    // Download button still recovers after entering disconnected state and re-arms the guard.
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports.length, 3);
+    assert.deepEqual(ports[2].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "download", tabId: 7, key: "v1", height: null },
+    ]);
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports[2].sent.length, 2);
+
+    // 2. Quality menu click followed immediately by port disconnect, both during backoff and after all 10 reconnect attempts fail.
+    getCards(list)[1].querySelector("button.caret").click();
+    getCards(list)[1].querySelectorAll('[role="menuitem"]')[1].click();
+    assert.deepEqual(ports[2].sent.at(-1), { type: "download", tabId: 7, key: "v2", height: 720 });
+    disconnectPort(ports[2]);
+
+    getCards(list)[1].querySelector("button.caret").click();
+    getCards(list)[1].querySelectorAll('[role="menuitem"]')[1].click();
+    assert.equal(ports.length, 4);
+    assert.deepEqual(ports[3].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "download", tabId: 7, key: "v2", height: 720 },
+    ]);
+    // Second click on the same item right after reconnect is blocked until state arrives.
+    getCards(list)[1].querySelector("button.primary").click();
+    assert.equal(ports[3].sent.length, 2);
+
+    // Exhaust all 10 automatic reconnect attempts without any intervening state reply.
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[3]);
+    for (let i = 0; i < 15; i++) t.mock.timers.tick(2000);
+    setConnectBehavior(null);
+
+    // Quality menu click still recovers after entering disconnected state.
+    getCards(list)[1].querySelector("button.caret").click();
+    getCards(list)[1].querySelectorAll('[role="menuitem"]')[1].click();
+    assert.equal(ports.length, 5);
+    assert.deepEqual(ports[4].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "download", tabId: 7, key: "v2", height: 720 },
+    ]);
+    // Immediate repeat click is blocked until state arrives.
+    getCards(list)[1].querySelector("button.caret").click();
+    getCards(list)[1].querySelectorAll('[role="menuitem"]')[1].click();
+    assert.equal(ports[4].sent.length, 2);
+
+    // 3. Retry click followed immediately by port disconnect during backoff and after all 10 reconnect attempts fail.
+    getRetryBtn().click();
+    assert.deepEqual(ports[4].sent.at(-1), { type: "retry", downloadId: "dl-fail" });
+    disconnectPort(ports[4]);
+
+    getRetryBtn().click();
+    assert.equal(ports.length, 6);
+    assert.deepEqual(ports[5].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "retry", downloadId: "dl-fail" },
+    ]);
+    // Second Retry click right after reconnect is blocked until state arrives.
+    getRetryBtn().click();
+    assert.equal(ports[5].sent.length, 2);
+
+    // Exhaust all 10 automatic reconnect attempts without any intervening state reply.
+    setConnectBehavior(() => {
+      throw new Error("Service worker unavailable");
+    });
+    disconnectPort(ports[5]);
+    for (let i = 0; i < 15; i++) t.mock.timers.tick(2000);
+    setConnectBehavior(null);
+
+    getRetryBtn().click();
+    assert.equal(ports.length, 7);
+    assert.deepEqual(ports[6].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "retry", downloadId: "dl-fail" },
+    ]);
+    // Immediate repeat Retry click is blocked until state arrives.
+    getRetryBtn().click();
+    assert.equal(ports[6].sent.length, 2);
+
+    // 4. Synchronous reconnect inside send() (when postMessage throws) preserves click guards on the new port.
+    emitState({ items: [itemA, itemB], downloads: [failedDl] });
+    ports[6].throwOnPostMessage = true;
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports.length, 8);
+    assert.deepEqual(ports[7].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "download", tabId: 7, key: "v1", height: null },
+    ]);
+    getCards(list)[0].querySelector("button.primary").click();
+    assert.equal(ports[7].sent.length, 2);
+
+    ports[7].throwOnPostMessage = true;
+    getRetryBtn().click();
+    assert.equal(ports.length, 9);
+    assert.deepEqual(ports[8].sent, [
+      { type: "subscribe", tabId: 7 },
+      { type: "retry", downloadId: "dl-fail" },
+    ]);
+    getRetryBtn().click();
+    assert.equal(ports[8].sent.length, 2);
+
+    // State update clears the guards again so subsequent clicks succeed.
+    emitState({ items: [itemA, itemB], downloads: [failedDl] });
+    getCards(list)[0].querySelector("button.primary").click();
+    getRetryBtn().click();
+    assert.deepEqual(ports[8].sent.slice(-2), [
+      { type: "download", tabId: 7, key: "v1", height: null },
+      { type: "retry", downloadId: "dl-fail" },
+    ]);
+  } finally {
+    win.dispatch("pagehide");
+  }
+});
+
 test("the second click of a double-click on Download does not cancel the download it just started", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const { doc, list, sent, emitState } = await mountPopup();
