@@ -1266,6 +1266,77 @@ class PlaceFileTest(unittest.TestCase):
         self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
         self.assertFalse(src.exists())
 
+    def test_exdev_exhausted_link_probes_still_place_atomically(self):
+        from bvd import downloads
+
+        src = self.src_dir / "probe-exhausted.mp4"
+        src.write_bytes(b"probe-exhausted-payload")
+        real_link = os.link
+        foreign_probes: list[Path] = []
+
+        def link_with_all_probes_taken(link_src, link_dst):
+            if Path(link_src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if Path(link_dst).name.endswith(".probe"):
+                Path(link_dst).write_bytes(b"foreign-probe")
+                foreign_probes.append(Path(link_dst))
+                raise FileExistsError(errno.EEXIST, "File exists", str(link_dst))
+            return real_link(link_src, link_dst)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=link_with_all_probes_taken), \
+             mock.patch("bvd.downloads._copy_exclusive", wraps=downloads._copy_exclusive) as copy_spy:
+            placed = place_file(src, self.dl, "Clip")
+
+        copy_spy.assert_not_called()
+        self.assertEqual(len(foreign_probes), downloads._PROBE_ATTEMPTS)
+        for probe in foreign_probes:
+            self.assertEqual(probe.read_bytes(), b"foreign-probe")
+            probe.unlink()
+        self.assertEqual(placed, self.dl / "Clip.mp4")
+        self.assertEqual(placed.read_bytes(), b"probe-exhausted-payload")
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertFalse(src.exists())
+
+    def test_exdev_exhausted_renameat2_probes_still_place_atomically(self):
+        from bvd import downloads
+
+        src = self.src_dir / "rename-probe-exhausted.mp4"
+        src.write_bytes(b"rename-probe-exhausted-payload")
+        foreign_probes: list[Path] = []
+        placed_targets: list[Path] = []
+
+        def link_exdev_then_eperm(link_src, _link_dst):
+            if Path(link_src).parent == self.src_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        def fake_rename_noreplace(r_src, r_dst):
+            r_dst = Path(r_dst)
+            if r_dst.name.endswith(".probe"):
+                r_dst.write_bytes(b"foreign-probe")
+                foreign_probes.append(r_dst)
+                raise FileExistsError(errno.EEXIST, "File exists", str(r_dst))
+            if r_dst.exists():
+                raise FileExistsError(errno.EEXIST, "File exists", str(r_dst))
+            os.rename(r_src, r_dst)
+            placed_targets.append(r_dst)
+
+        with mock.patch("bvd.downloads.os.link", side_effect=link_exdev_then_eperm), \
+             mock.patch("bvd.downloads._rename_noreplace", side_effect=fake_rename_noreplace), \
+             mock.patch("bvd.downloads._copy_exclusive", wraps=downloads._copy_exclusive) as copy_spy:
+            placed = place_file(src, self.dl, "Clip")
+
+        copy_spy.assert_not_called()
+        self.assertEqual(len(foreign_probes), downloads._PROBE_ATTEMPTS)
+        for probe in foreign_probes:
+            self.assertEqual(probe.read_bytes(), b"foreign-probe")
+            probe.unlink()
+        self.assertEqual(placed_targets, [self.dl / "Clip.mp4"])
+        self.assertEqual(placed, self.dl / "Clip.mp4")
+        self.assertEqual(placed.read_bytes(), b"rename-probe-exhausted-payload")
+        self.assertEqual(list(self.dl.glob(".bvd-partial-*")), [])
+        self.assertFalse(src.exists())
+
     def test_concurrent_non_hardlink_same_stem_preserves_bytes_and_distinct_paths(self):
         from bvd.downloads import _rename_noreplace
 

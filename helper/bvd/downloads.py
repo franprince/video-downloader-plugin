@@ -509,6 +509,10 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
             probe_created = None
             placement_mode = "link"
             break
+        else:
+            # Every probe name was taken by someone else: that proves nothing about hard-link
+            # support, so keep the atomic path (its own loop falls back on unsupported errors).
+            placement_mode = "link"
 
         if hardlink_unsupported:
             for attempt in range(_PROBE_ATTEMPTS):
@@ -525,6 +529,9 @@ def _place_across_filesystems(src: Path, directory: Path, stem: str) -> Path:
                 partial = probe
                 placement_mode = "renameat2"
                 break
+            else:
+                # Name collisions are not evidence that renameat2 is unsupported; keep it atomic.
+                placement_mode = "renameat2"
 
         if placement_mode is None:
             need_copy_fallback = True
