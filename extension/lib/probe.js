@@ -31,7 +31,7 @@ export function createProbeController({
 }) {
   const navGenerations = new Map(); // tabId -> Map<frameId, number>
   const pendingMainRoutes = new Map(); // tabId -> navGen
-  const tabResetGenerations = new Map(); // tabId -> monotonic reset count
+  const pendingStreamLookups = new Map(); // tabId -> Set<object>
   let nextNavGen = 1;
   const scheduler = new ProbeScheduler({
     maxConcurrentPerTab,
@@ -137,17 +137,16 @@ export function createProbeController({
 
   function cancelTab(tabId, options) {
     if (!options?.source && options?.frameId == null) {
-      tabResetGenerations.set(tabId, (tabResetGenerations.get(tabId) ?? 0) + 1);
+      pendingStreamLookups.delete(tabId);
       navGenerations.delete(tabId);
       pendingMainRoutes.delete(tabId);
     }
     scheduler.cancelTab(tabId, options);
   }
 
-  // The tab is gone: drop what's kept per tab (cancelTab ran first; a stream lookup still in
-  // flight for it fails its tab lookup anyway).
+  // The tab is gone: drop per-tab state and invalidate any in-flight stream lookups for it.
   function forgetTab(tabId) {
-    tabResetGenerations.delete(tabId);
+    pendingStreamLookups.delete(tabId);
     navGenerations.delete(tabId);
     pendingMainRoutes.delete(tabId);
   }
@@ -156,10 +155,26 @@ export function createProbeController({
     if (!urlValidated && isLocalOrPrivateUrl(media.url)) return;
     if (!tabs.canAddStream(tabId, media.url, media.kind, media.mediaElement)) return;
     // A helper restart (clear()) doesn't make the tab's metadata stale, and the browser never
-    // requests a stream again, so only a reset of the tab itself drops it.
-    const resetGen = tabResetGenerations.get(tabId) ?? 0;
-    const tab = await getTab(tabId).catch(() => null);
-    if (isUnloadedTab(tab) || (tabResetGenerations.get(tabId) ?? 0) !== resetGen) {
+    // requests a stream again, so only a reset or removal of the tab itself drops it.
+    let lookups = pendingStreamLookups.get(tabId);
+    if (!lookups) {
+      lookups = new Set();
+      pendingStreamLookups.set(tabId, lookups);
+    }
+    const token = {};
+    lookups.add(token);
+    let tab;
+    let active;
+    try {
+      tab = await getTab(tabId).catch(() => null);
+      active = pendingStreamLookups.get(tabId)?.has(token) ?? false;
+    } finally {
+      lookups.delete(token);
+      if (lookups.size === 0 && pendingStreamLookups.get(tabId) === lookups) {
+        pendingStreamLookups.delete(tabId);
+      }
+    }
+    if (!active || isUnloadedTab(tab)) {
       return;
     }
     const defer = shouldDeferStreams(tabId);
