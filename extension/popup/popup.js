@@ -73,10 +73,16 @@ function clearPortReconnectTimer() {
   }
 }
 
+function clearPendingPortRequests() {
+  pendingThumbnails.clear();
+  pendingDownloads.clear();
+  pendingRetries.clear();
+}
+
 function disconnectCurrentPort() {
   const stale = port;
   port = null;
-  pendingThumbnails.clear();
+  clearPendingPortRequests();
   if (stale && typeof stale.disconnect === "function") {
     try {
       stale.disconnect();
@@ -90,6 +96,7 @@ function disconnectCurrentPort() {
 function enterPortDisconnected() {
   if (portStatus === "disconnected") return;
   portStatus = "disconnected";
+  clearPendingPortRequests();
   const disconnectAnnouncement = [{ politeness: "assertive", text: PORT_DISCONNECTED_MESSAGE }];
   if (prevState) {
     render(prevState, { extraAnnouncements: disconnectAnnouncement });
@@ -97,7 +104,6 @@ function enterPortDisconnected() {
   }
   const focusCtx = captureFocusContext();
   menuController.close();
-  pendingThumbnails.clear();
   clearThumbnailObservations();
   renderBanner(null);
   list.hidden = true;
@@ -290,10 +296,12 @@ function handleThumbnailResponse({ url, dataUrl }) {
   pendingThumbnails.delete(url);
   const safeData = safeThumbnailDataUrl(dataUrl);
   if (!safeData) {
-    failedThumbnails.add(url);
-    resolvedThumbnails.delete(url);
-    for (const entry of rendered.values()) {
-      if (entry.thumbUrl === url) unobserveThumbnail(entry.element);
+    if (currentHelperReady) {
+      failedThumbnails.add(url);
+      resolvedThumbnails.delete(url);
+      for (const entry of rendered.values()) {
+        if (entry.thumbUrl === url) unobserveThumbnail(entry.element);
+      }
     }
     return;
   }
@@ -518,11 +526,11 @@ function buildItemActions(item, { key, title, idPrefix, titleId, helperReady = t
   const heights = info.heights || [];
   const download = (height) => {
     if (pendingDownloads.has(item.key)) return;
-    pendingDownloads.add(item.key);
     recentDownloadClicks.set(item.key, Date.now());
     const restoreFocus = menuController.isOpen(item.key);
     menuController.close({ restoreFocus });
-    if (!send({ type: "download", tabId, key: item.key, height })) pendingDownloads.delete(item.key);
+    // Mark it pending only once sent: a reconnect inside send() clears the pending sets.
+    if (send({ type: "download", tabId, key: item.key, height })) pendingDownloads.add(item.key);
   };
   const labelTarget = typeof title === "string" ? title.trim() : "";
   const qualitiesLabel = labelTarget ? `Other qualities for ${labelTarget}` : "Other qualities";
@@ -691,9 +699,9 @@ function downloadActions(
         message: d.error,
         onRetry: () => {
           if (pendingRetries.has(d.downloadId)) return;
-          pendingRetries.add(d.downloadId);
           if (d.itemKey) recentDownloadClicks.set(d.itemKey, Date.now());
-          if (!send({ type: "retry", downloadId: d.downloadId })) pendingRetries.delete(d.downloadId);
+          // Mark it pending only once sent: a reconnect inside send() clears the pending sets.
+          if (send({ type: "retry", downloadId: d.downloadId })) pendingRetries.add(d.downloadId);
         },
         helperReady,
         helperDisabledTitle,
@@ -1233,6 +1241,7 @@ function render(state, { extraAnnouncements = [] } = {}) {
   if (!helperReady) {
     menuController.close();
     pendingThumbnails.clear();
+    failedThumbnails.clear();
     clearThumbnailObservations();
   }
   const sections = buildSections(state.items, state.downloads);
@@ -1400,7 +1409,7 @@ function connectPort() {
   if (popupClosing || tabId === undefined) return false;
   clearPortReconnectTimer();
   if (port) return true;
-  pendingThumbnails.clear();
+  clearPendingPortRequests();
   let currentPort;
   try {
     currentPort = chrome.runtime.connect({ name: "popup" });
@@ -1418,7 +1427,7 @@ function connectPort() {
     if (currentPort !== port) return;
     port = null;
     if (portStatus === "connected") portStatus = "reconnecting";
-    pendingThumbnails.clear();
+    clearPendingPortRequests();
     schedulePortReconnect();
   });
   if (!postToCurrentPort({ type: "subscribe", tabId })) {

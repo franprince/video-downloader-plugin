@@ -168,20 +168,29 @@ class Host:
                     log.error("ignoring a message that isn't a JSON object")
         finally:
             # Also runs on SIGTERM (see main), so no yt-dlp outlives the helper.
-            # Stop yt-dlp for downloads and probes first, then give a file being placed a short
-            # wait: Brave may kill the helper about 2 s after closing the pipe.
-            self._manager.cancel_all(join=False)
-            self._shutdown_probes()
-            self._manager.join_threads()
-            close_hls_pool()
-            self._proxy.close()
-            self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
-            close_thumbnail_pool()
-            self._reveal_pool.shutdown(wait=True, cancel_futures=True)
-            self._match_pool.shutdown(wait=True, cancel_futures=True)
-            self._hello_pool.shutdown(wait=True, cancel_futures=True)
-            self._shutdown_writer()
-            shutil.rmtree(self._work_dir, ignore_errors=True)
+            # Mask SIGTERM while tearing down (including on stdin EOF or framing error) so a
+            # follow-up SIGTERM from the browser cannot abort cleanup before work_dir is removed.
+            prev_sigterm = None
+            if threading.current_thread() is threading.main_thread():
+                prev_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                # Stop yt-dlp for downloads and probes first, then give a file being placed a short
+                # wait: Brave may kill the helper about 2 s after closing the pipe.
+                self._manager.cancel_all(join=False)
+                self._shutdown_probes()
+                self._manager.join_threads()
+                close_hls_pool()
+                self._proxy.close()
+                self._thumbnail_pool.shutdown(wait=True, cancel_futures=True)
+                close_thumbnail_pool()
+                self._reveal_pool.shutdown(wait=True, cancel_futures=True)
+                self._match_pool.shutdown(wait=True, cancel_futures=True)
+                self._hello_pool.shutdown(wait=True, cancel_futures=True)
+                self._shutdown_writer()
+                shutil.rmtree(self._work_dir, ignore_errors=True)
+            finally:
+                if prev_sigterm is not None and prev_sigterm is not _handle_sigterm:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
         return 0
 
     def _writer_loop(self) -> None:
