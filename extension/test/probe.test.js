@@ -2059,3 +2059,153 @@ test("flushDeferredStreams batches onChange once for multiple previously failed 
   assert.equal(tabs.get(1, STREAM_1).status, "ready");
   assert.equal(tabs.get(1, STREAM_2).status, "ready");
 });
+
+test("resolving getTab right before navigationController.onTabRemoved on a fresh tab leaves zero zombie entries", async () => {
+  const tabLookup = deferred();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    getTab: () => tabLookup.promise,
+  });
+  const navigationController = createNavigationController({
+    tabs,
+    probeController: controller,
+  });
+
+  const changes = [];
+  tabs.onChange((tabId) => changes.push(tabId));
+
+  const foundPromise = controller.onStreamFound(7, { kind: "hls", url: STREAM_1, size: null }, {});
+  // Resolve getTab immediately before onTabRemoved runs synchronously on the same turn.
+  tabLookup.resolve({ url: OTHER_PAGE, title: "Fresh Tab" });
+  navigationController.onTabRemoved(7);
+  await foundPromise;
+
+  assert.deepEqual(tabs.tabIds(), []);
+  assert.deepEqual(tabs.items(7), []);
+  assert.equal(tabs.get(7, STREAM_1), undefined);
+  assert.deepEqual(changes, []);
+  assert.deepEqual(thumbnails, []);
+  assert.deepEqual(probeCalls, []);
+});
+
+test("direct forgetTab invalidates an in-flight onStreamFound lookup without cancelTab", async () => {
+  const tabLookup = deferred();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    getTab: () => tabLookup.promise,
+  });
+
+  const foundPromise = controller.onStreamFound(3, { kind: "hls", url: STREAM_1, size: null }, {});
+  controller.forgetTab(3);
+  tabLookup.resolve({ url: OTHER_PAGE, title: "Closed Tab" });
+  await foundPromise;
+
+  assert.deepEqual(tabs.tabIds(), []);
+  assert.equal(tabs.get(3, STREAM_1), undefined);
+  assert.deepEqual(thumbnails, []);
+  assert.deepEqual(probeCalls, []);
+});
+
+test("post-reset onStreamFound on the same tabId succeeds even when the stale lookup settles first", async () => {
+  const lookupA = deferred();
+  const lookupB = deferred();
+  let callCount = 0;
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    getTab: () => (++callCount === 1 ? lookupA.promise : lookupB.promise),
+  });
+
+  const foundA = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  controller.cancelTab(1);
+  const foundB = controller.onStreamFound(1, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  // Stale lookup A resolves first: it must bail out without deleting lookup B's active Set.
+  lookupA.resolve({ url: OTHER_PAGE, title: "Old Page" });
+  await foundA;
+
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  assert.deepEqual(thumbnails, []);
+  assert.deepEqual(probeCalls, []);
+
+  // Post-reset lookup B resolves next and is added and probed normally.
+  lookupB.resolve({ url: OTHER_PAGE, title: "New Page" });
+  await foundB;
+
+  assert.equal(tabs.get(1, STREAM_1), undefined);
+  assert.ok(tabs.get(1, STREAM_2));
+  assert.equal(tabs.get(1, STREAM_2).status, "ready");
+  assert.deepEqual(thumbnails, [[1, STREAM_2]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_2]);
+});
+
+test("helper restart preserves in-flight onStreamFound lookup while subsequent forgetTab still invalidates it", async () => {
+  const lookupKept = deferred();
+  const lookupDropped = deferred();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    getTab: (tabId) => (tabId === 1 ? lookupKept.promise : lookupDropped.promise),
+  });
+
+  const foundKept = controller.onStreamFound(1, { kind: "hls", url: STREAM_1, size: null }, {});
+  const foundDropped = controller.onStreamFound(2, { kind: "hls", url: STREAM_2, size: null }, {});
+
+  controller.clear();
+  controller.forgetTab(2);
+
+  lookupKept.resolve({ url: OTHER_PAGE, title: "Tab 1" });
+  lookupDropped.resolve({ url: OTHER_PAGE, title: "Tab 2" });
+  await Promise.all([foundKept, foundDropped]);
+
+  assert.ok(tabs.get(1, STREAM_1));
+  assert.equal(tabs.get(1, STREAM_1).status, "ready");
+  assert.equal(tabs.get(2, STREAM_2), undefined);
+  assert.deepEqual(thumbnails, [[1, STREAM_1]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+});
+
+test("repeated tab removals, rejected getTab, and unloaded tabs leave no stale lookup state", async () => {
+  const lookups = new Map();
+  const { tabs, controller, thumbnails, probeCalls } = makeHarness({
+    tabUrl: OTHER_PAGE,
+    getTab: (tabId) => {
+      const d = deferred();
+      lookups.set(tabId, d);
+      return d.promise;
+    },
+  });
+  const navigationController = createNavigationController({
+    tabs,
+    probeController: controller,
+  });
+
+  // Repeated fresh-tab removals racing with resolved getTab lookups.
+  for (let tabId = 10; tabId < 20; tabId++) {
+    const p = controller.onStreamFound(tabId, { kind: "hls", url: `https://cdn.example.com/t${tabId}.m3u8`, size: null }, {});
+    lookups.get(tabId).resolve({ url: OTHER_PAGE, title: `Tab ${tabId}` });
+    navigationController.onTabRemoved(tabId);
+    await p;
+  }
+
+  // Rejected getTab and unloaded (discarded) tab both clean up without adding streams.
+  const rejectedPromise = controller.onStreamFound(30, { kind: "hls", url: STREAM_1, size: null }, {});
+  lookups.get(30).reject(new Error("No tab with id: 30"));
+  await rejectedPromise;
+
+  const unloadedPromise = controller.onStreamFound(31, { kind: "hls", url: STREAM_2, size: null }, {});
+  lookups.get(31).resolve({ url: OTHER_PAGE, title: "Discarded", discarded: true });
+  await unloadedPromise;
+
+  assert.deepEqual(tabs.tabIds(), []);
+  assert.deepEqual(thumbnails, []);
+  assert.deepEqual(probeCalls, []);
+
+  // Reusing a previously removed/rejected tabId works cleanly afterwards.
+  const reusedPromise = controller.onStreamFound(10, { kind: "hls", url: STREAM_1, size: null }, {});
+  lookups.get(10).resolve({ url: OTHER_PAGE, title: "Reused Tab 10" });
+  await reusedPromise;
+
+  assert.deepEqual(tabs.tabIds(), [10]);
+  assert.equal(tabs.get(10, STREAM_1).status, "ready");
+  assert.deepEqual(thumbnails, [[10, STREAM_1]]);
+  assert.deepEqual(probeCalls.map((p) => p.url), [STREAM_1]);
+});
