@@ -2,13 +2,11 @@
 
 import http.cookiejar
 import http.server
-import json
 import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from bvd.commands import build_probe_cmd
@@ -34,12 +32,6 @@ PLAYLIST = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLI
 
 def _cookie_names(header: str | None) -> set[str]:
     return {part for part in (header or "").split("; ") if part}
-
-
-def _cookie_header(jar: http.cookiejar.CookieJar, url: str) -> str | None:
-    req = urllib.request.Request(url)
-    jar.add_cookie_header(req)
-    return req.get_header("Cookie")
 
 
 class HostOnlyCookiePluginTest(unittest.TestCase):
