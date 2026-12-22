@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
-import { classifyNavigation, createNavigationController } from "../lib/navigation.js";
+import { classifyNavigation, createNavigationController, isActiveTabEvent } from "../lib/navigation.js";
 import { createProbeController } from "../lib/probe.js";
 import { TabStore } from "../lib/tabs.js";
 import { deferred, tick } from "./helpers/async.js";
@@ -902,4 +902,131 @@ test("superseded main-frame onCommitted does not flush deferred streams after se
   assert.equal(tabs.get(2, STREAM_OLD), undefined);
   assert.equal(thumbnailCalls.length, 0);
   assert.equal(probeCalls.length, 0);
+});
+
+// ---------------------------------------------------------------- isActiveTabEvent
+
+test("isActiveTabEvent accepts active and omitted documentLifecycle with non-negative tabId and rejects non-active or invalid events", () => {
+  // Active and omitted documentLifecycle with valid non-negative tabIds
+  assert.equal(isActiveTabEvent({ tabId: 0 }), true);
+  assert.equal(isActiveTabEvent({ tabId: 7 }), true);
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: undefined }), true);
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: "active" }), true);
+  assert.equal(isActiveTabEvent({ tabId: 0, documentLifecycle: "active" }), true);
+
+  // Non-active documentLifecycles
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: "prerender" }), false);
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: "cached" }), false);
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: "pending_deletion" }), false);
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: null }), false);
+  assert.equal(isActiveTabEvent({ tabId: 7, documentLifecycle: "" }), false);
+
+  // Negative or invalid tabIds
+  assert.equal(isActiveTabEvent({ tabId: -1 }), false);
+  assert.equal(isActiveTabEvent({ tabId: -1, documentLifecycle: "active" }), false);
+  assert.equal(isActiveTabEvent({ tabId: -42, documentLifecycle: "prerender" }), false);
+  assert.equal(isActiveTabEvent({ tabId: undefined }), false);
+  assert.equal(isActiveTabEvent({ tabId: null }), false);
+  assert.equal(isActiveTabEvent({ tabId: "7" }), false);
+  assert.equal(isActiveTabEvent({ tabId: Number.NaN }), false);
+  assert.equal(isActiveTabEvent({ tabId: Number.POSITIVE_INFINITY }), false);
+  assert.equal(isActiveTabEvent({ tabId: Number.NEGATIVE_INFINITY }), false);
+
+  // Missing or non-object event details
+  assert.equal(isActiveTabEvent(null), false);
+  assert.equal(isActiveTabEvent(undefined), false);
+  assert.equal(isActiveTabEvent("invalid"), false);
+});
+
+test("createNavigationController ignores non-active documentLifecycles and negative tabIds across onCommitted, onHistoryStateUpdated, and onReferenceFragmentUpdated", async () => {
+  const {
+    tabs,
+    probeController,
+    navigationController,
+    matchScheduler,
+    clearedThumbnails,
+    matchCalls,
+    probeCalls,
+    setTabUrl,
+  } = makeNavigationHarness({
+    initialTabUrl: ARTICLE,
+    matchImpl: async (url) => {
+      if (url === EMBED_1 || url === VIDEO_A || url === VIDEO_B) return "Vimeo";
+      return null;
+    },
+  });
+
+  // Active main-frame page loads with a sniffed HLS stream.
+  await navigationController.onCommitted({ tabId: 7, frameId: 0, url: ARTICLE, documentLifecycle: "active" });
+  await probeController.onStreamFound(7, { kind: "hls", url: STREAM_OLD, size: null }, {});
+  await tick();
+
+  assert.deepEqual(tabs.items(7).map((i) => i.url), [STREAM_OLD]);
+  assert.equal(navigationController.getLastUrl(7, 0), ARTICLE);
+  const genBefore = matchScheduler.generation(7);
+  const matchCountBefore = matchCalls.length;
+  const probeCountBefore = probeCalls.length;
+  clearedThumbnails.length = 0;
+
+  const handlers = ["onCommitted", "onHistoryStateUpdated", "onReferenceFragmentUpdated"];
+  const nonActiveLifecycles = ["prerender", "cached", "pending_deletion"];
+
+  // Non-active lifecycles on active tab (both main-frame and non-zero frameId) must be ignored.
+  for (const lifecycle of nonActiveLifecycles) {
+    for (const handler of handlers) {
+      for (const frameId of [0, 12]) {
+        const result = navigationController[handler]({
+          tabId: 7,
+          frameId,
+          url: EMBED_1,
+          documentLifecycle: lifecycle,
+        });
+        assert.ok(result instanceof Promise);
+        await result;
+      }
+    }
+  }
+
+  // Negative tabId events (active, omitted, and non-active lifecycles) must be ignored.
+  for (const handler of handlers) {
+    for (const event of [
+      { tabId: -1, frameId: 0, url: EMBED_1 },
+      { tabId: -1, frameId: 0, url: EMBED_1, documentLifecycle: "active" },
+      { tabId: -1, frameId: 12, url: EMBED_1, documentLifecycle: "prerender" },
+    ]) {
+      const result = navigationController[handler](event);
+      assert.ok(result instanceof Promise);
+      await result;
+    }
+  }
+
+  // Active tab state, lastUrls, matchScheduler, thumbnailCache, and probeController remain untouched.
+  assert.deepEqual(tabs.items(7).map((i) => i.url), [STREAM_OLD]);
+  assert.equal(tabs.get(7, EMBED_1), undefined);
+  assert.equal(navigationController.getLastUrl(7, 0), ARTICLE);
+  assert.equal(navigationController.getLastUrl(7, 12), null);
+  assert.equal(navigationController.getLastUrl(-1, 0), null);
+  assert.equal(navigationController.getLastUrl(-1, 12), null);
+  assert.equal(matchScheduler.generation(7), genBefore);
+  assert.equal(matchCalls.length, matchCountBefore);
+  assert.equal(probeCalls.length, probeCountBefore);
+  assert.deepEqual(clearedThumbnails, []);
+
+  // When the prerendered page is activated, Chromium emits onCommitted with frameId 0 and documentLifecycle "active".
+  setTabUrl(VIDEO_A);
+  await navigationController.onCommitted({ tabId: 7, frameId: 0, url: VIDEO_A, documentLifecycle: "active" });
+  assert.equal(navigationController.getLastUrl(7, 0), VIDEO_A);
+  assert.ok(tabs.get(7, VIDEO_A));
+  assert.equal(tabs.get(7, STREAM_OLD), undefined);
+
+  // Subsequent active and omitted-lifecycle same-document transitions still work.
+  setTabUrl(VIDEO_B);
+  await navigationController.onHistoryStateUpdated({ tabId: 7, frameId: 0, url: VIDEO_B, documentLifecycle: "active" });
+  assert.equal(navigationController.getLastUrl(7, 0), VIDEO_B);
+  assert.ok(tabs.get(7, VIDEO_B));
+
+  const hashRoute = "https://spa.example/#/video/9";
+  setTabUrl(hashRoute);
+  await navigationController.onReferenceFragmentUpdated({ tabId: 7, frameId: 0, url: hashRoute });
+  assert.equal(navigationController.getLastUrl(7, 0), hashRoute);
 });
