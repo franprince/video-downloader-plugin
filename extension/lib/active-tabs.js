@@ -61,6 +61,28 @@ export function createActiveTabTracker({ queryTabs = null } = {}) {
     }
   }
 
+  function onTabReplaced(addedTabId, removedTabId) {
+    if (removedTabId == null || removedTabId === addedTabId) return;
+    const hasValidAddedTab = typeof addedTabId === "number" && Number.isFinite(addedTabId) && addedTabId >= 0;
+    let wasActive = false;
+    for (const [windowId, activeTabId] of activeByWindow) {
+      if (activeTabId === removedTabId) {
+        if (hasValidAddedTab) {
+          activeByWindow.set(windowId, addedTabId);
+        } else {
+          activeByWindow.delete(windowId);
+        }
+        wasActive = true;
+      }
+    }
+    if (wasActive) {
+      notifyDemote(removedTabId);
+      if (hasValidAddedTab) {
+        notifyPromote(addedTabId);
+      }
+    }
+  }
+
   function replaceActiveTabs(tabs = []) {
     const prevActive = new Set(activeByWindow.values());
     activeByWindow.clear();
@@ -89,6 +111,7 @@ export function createActiveTabTracker({ queryTabs = null } = {}) {
     subscribe,
     onTabActivated,
     onTabRemoved,
+    onTabReplaced,
     replaceActiveTabs,
     syncActiveTabs,
   };
