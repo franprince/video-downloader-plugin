@@ -1037,11 +1037,15 @@ test("createNavigationController ignores non-active documentLifecycles and negat
 
 // ---------------------------------------------------------------- tab replacement cleanup
 
-test("replaced tab cleanup clears TabStore, activeTabs, cookieStoreCache, badge, thumbnailCache, and lastUrls for removedTabId while leaving addedTabId untouched", async () => {
+test("replaced tab cleanup transfers activeTabs status to addedTabId while clearing TabStore, cookieStoreCache, badge, thumbnailCache, and lastUrls for removedTabId", async () => {
   const tabs = new TabStore();
+  const promoted = [];
   const demoted = [];
   const activeTabs = createActiveTabTracker();
-  activeTabs.subscribe({ onDemote: (tabId) => demoted.push(tabId) });
+  activeTabs.subscribe({
+    onPromote: (tabId) => promoted.push(tabId),
+    onDemote: (tabId) => demoted.push(tabId),
+  });
 
   let cookieStoreFetches = 0;
   let cookieStores = [{ id: "store-0", tabIds: [42, 99] }];
@@ -1109,16 +1113,14 @@ test("replaced tab cleanup clears TabStore, activeTabs, cookieStoreCache, badge,
     checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
   });
 
-  function cleanupTab(tabId) {
+  function cleanupTabResources(tabId) {
     badge.clear(tabId);
     cookieStoreCache.clear(tabId);
-    activeTabs.onTabRemoved(tabId);
     navigationController.onTabRemoved(tabId);
   }
 
-  // Populate state for both removedTabId (42) and addedTabId (99).
+  // Populate state for active removedTabId (42) and prerendered addedTabId (99).
   activeTabs.onTabActivated({ tabId: 42, windowId: 1 });
-  activeTabs.onTabActivated({ tabId: 99, windowId: 2 });
   await navigationController.onCommitted({ tabId: 42, frameId: 0, url: VIDEO_A });
   await navigationController.onCommitted({ tabId: 42, frameId: 5, url: EMBED_1 });
   await navigationController.onCommitted({ tabId: 99, frameId: 0, url: VIDEO_B });
@@ -1129,15 +1131,20 @@ test("replaced tab cleanup clears TabStore, activeTabs, cookieStoreCache, badge,
   await badge.update(42, 2);
   await badge.update(99, 1);
 
+  assert.equal(activeTabs.isActiveTab(42), true);
+  assert.equal(activeTabs.isActiveTab(99), false);
   assert.equal(tabs.items(42).length, 2);
   assert.equal(tabs.items(99).length, 1);
+  promoted.length = 0;
+  demoted.length = 0;
   badgeCalls.length = 0;
   thumbnailFetches.length = 0;
   cookieStoreFetches = 0;
   cookieStores = [{ id: "store-0", tabIds: [99] }];
 
   // Replace tab 42 with tab 99.
-  cleanupTab(42);
+  activeTabs.onTabReplaced(99, 42);
+  cleanupTabResources(42);
 
   // TabStore and lastUrls cleared for 42, intact for 99.
   assert.equal(tabs._tabs.has(42), false);
@@ -1147,10 +1154,11 @@ test("replaced tab cleanup clears TabStore, activeTabs, cookieStoreCache, badge,
   assert.equal(tabs.items(99).length, 1);
   assert.equal(navigationController.getLastUrl(99, 0), VIDEO_B);
 
-  // activeTabs demoted 42, kept 99 active.
+  // activeTabs demoted 42 and transferred active status to 99.
   assert.equal(activeTabs.isActiveTab(42), false);
   assert.equal(activeTabs.isActiveTab(99), true);
   assert.deepEqual(demoted, [42]);
+  assert.deepEqual(promoted, [99]);
 
   // cookieStoreCache cleared 42 (triggers refresh and returns null), kept 99 cached.
   assert.equal(await cookieStoreCache.get(99), "store-0");
@@ -1410,7 +1418,7 @@ test("extension/background.js registers chrome.tabs.onReplaced and cleans up rem
     assert.equal(events.onRemoved.listeners.length, 1);
     assert.equal(events.onReplaced.listeners.length, 1);
 
-    const { tabs, navigationController, helper } = globalThis.bvd;
+    const { tabs, navigationController, matchScheduler, helper } = globalThis.bvd;
     assert.equal(helper.status.status, "ok");
 
     // Populate tab 42 and tab 99 through the real background.js listeners.
@@ -1432,6 +1440,17 @@ test("extension/background.js registers chrome.tabs.onReplaced and cleans up rem
     assert.equal(navigationController.getLastUrl(99, 0), VIDEO_B);
 
     const onReplaced = events.onReplaced.listeners[0];
+    const priorityTransitions = [];
+    const origPromote = matchScheduler.promoteTab.bind(matchScheduler);
+    const origDemote = matchScheduler.demoteTab.bind(matchScheduler);
+    matchScheduler.promoteTab = (tabId) => {
+      priorityTransitions.push(["promote", tabId]);
+      return origPromote(tabId);
+    };
+    matchScheduler.demoteTab = (tabId) => {
+      priorityTransitions.push(["demote", tabId]);
+      return origDemote(tabId);
+    };
 
     // Guarded edge cases: nullish removedTabId and self-referential replacement must be no-ops.
     onReplaced(42, 42);
@@ -1439,6 +1458,7 @@ test("extension/background.js registers chrome.tabs.onReplaced and cleans up rem
     onReplaced(99, undefined);
     await tick();
 
+    assert.deepEqual(priorityTransitions, []);
     assert.equal(tabs.items(42).length, 1);
     assert.equal(tabs.items(99).length, 1);
     assert.equal(navigationController.getLastUrl(42, 0), VIDEO_A);
@@ -1448,6 +1468,11 @@ test("extension/background.js registers chrome.tabs.onReplaced and cleans up rem
     liveTabs.delete(42);
     onReplaced(99, 42);
     await tick();
+
+    assert.deepEqual(priorityTransitions, [
+      ["demote", 42],
+      ["promote", 99],
+    ]);
 
     const cancelMsg = postedToHelper.find((m) => m.type === "cancel_probe");
     assert.ok(cancelMsg, "expected cancel_probe for replaced tab 42");

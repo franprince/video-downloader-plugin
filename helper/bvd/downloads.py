@@ -171,7 +171,10 @@ class DownloadManager:
             if not ok and not download.cancelled and "subtitles" in output.lower():
                 # A failed subtitle download (e.g. YouTube HTTP 429) shouldn't cost the video.
                 ok, output = self._attempt(download, cookie_path, subs=False)
-            if download.cancelled:
+            with self._lock:
+                cancelled = download.cancelled
+                user_cancelled = download.user_cancelled
+            if user_cancelled or (not ok and cancelled):
                 self._send(download, {"event": "cancelled"})
             elif not ok:
                 self._send(download, {"event": "error", "message": DRM_MESSAGE if is_drm_error(output) else output})
