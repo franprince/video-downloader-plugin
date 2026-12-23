@@ -157,18 +157,21 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => {
   navigationController.onReferenceFragmentUpdated(d);
 });
 
-function cleanupTab(tabId) {
+function cleanupTabResources(tabId) {
   badge.clear(tabId);
   cookieStoreCache.clear(tabId);
-  activeTabs.onTabRemoved(tabId);
   navigationController.onTabRemoved(tabId);
 }
 
-chrome.tabs.onRemoved.addListener(cleanupTab);
+chrome.tabs.onRemoved.addListener((tabId) => {
+  activeTabs.onTabRemoved(tabId);
+  cleanupTabResources(tabId);
+});
 
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   if (removedTabId == null || removedTabId === addedTabId) return;
-  cleanupTab(removedTabId);
+  activeTabs.onTabReplaced(addedTabId, removedTabId);
+  cleanupTabResources(removedTabId);
 });
 
 // ---------------------------------------------------------------- probing
