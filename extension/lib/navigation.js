@@ -81,6 +81,17 @@ export function classifyNavigation(prevUrl, nextUrl) {
   return "cosmetic";
 }
 
+/**
+ * Returns true when a webNavigation/webRequest event belongs to an active tab document.
+ * Omitted documentLifecycle is treated as active for compatibility with synthetic callers.
+ */
+export function isActiveTabEvent(d) {
+  if (!d || typeof d !== "object") return false;
+  if (typeof d.tabId !== "number" || !Number.isFinite(d.tabId) || d.tabId < 0) return false;
+  if (d.documentLifecycle !== undefined && d.documentLifecycle !== "active") return false;
+  return true;
+}
+
 export function createNavigationController({
   tabs,
   thumbnailCache,
@@ -129,6 +140,7 @@ export function createNavigationController({
   }
 
   function onCommitted(d) {
+    if (!isActiveTabEvent(d)) return Promise.resolve();
     const { tabId, frameId = 0, url } = d;
     if (frameId === 0) {
       resetTabUrls(tabId, url);
@@ -143,6 +155,7 @@ export function createNavigationController({
   }
 
   function handleSameDocument(d) {
+    if (!isActiveTabEvent(d)) return Promise.resolve();
     const { tabId, frameId = 0, url } = d;
     if (!url) return Promise.resolve();
 

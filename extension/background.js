@@ -8,7 +8,7 @@ import { DownloadStore, selectDownloadStorage } from "./lib/downloads.js";
 import { HOST_NAME, HelperClient } from "./lib/helper.js";
 import { MAX_MATCH_CACHE, MatchScheduler, createSiteMatcher } from "./lib/matches.js";
 import { classifyRequest } from "./lib/media.js";
-import { createNavigationController } from "./lib/navigation.js";
+import { createNavigationController, isActiveTabEvent } from "./lib/navigation.js";
 import { createTabThumbnailCache, pickThumbnail, readPageMeta } from "./lib/pagemeta.js";
 import {
   broadcastProgress,
@@ -69,7 +69,7 @@ const requestHeaders = new Map(); // requestId -> request headers, until the res
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (d) => {
-    if (d.tabId < 0 || d.method !== "GET") return;
+    if (!isActiveTabEvent(d) || d.method !== "GET") return;
     const kept = (d.requestHeaders || []).filter((h) => TRACKED_REQUEST_HEADERS.has(h.name.toLowerCase()));
     if (!kept.length) {
       requestHeaders.delete(d.requestId);
@@ -88,7 +88,7 @@ chrome.webRequest.onErrorOccurred.addListener(forgetRequest, STREAM_REQUEST_FILT
 
 chrome.webRequest.onHeadersReceived.addListener(
   (d) => {
-    if (d.tabId < 0 || d.method !== "GET" || (d.statusCode !== 200 && d.statusCode !== 206)) return;
+    if (!isActiveTabEvent(d) || d.method !== "GET" || (d.statusCode !== 200 && d.statusCode !== 206)) return;
     const parsedUrl = parseHttpUrl(d.url);
     if (!parsedUrl || isLocalOrPrivateUrl(parsedUrl)) return;
     const sent = requestHeaders.get(d.requestId);
