@@ -157,11 +157,18 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => {
   navigationController.onReferenceFragmentUpdated(d);
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+function cleanupTab(tabId) {
   badge.clear(tabId);
   cookieStoreCache.clear(tabId);
   activeTabs.onTabRemoved(tabId);
   navigationController.onTabRemoved(tabId);
+}
+
+chrome.tabs.onRemoved.addListener(cleanupTab);
+
+chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  if (removedTabId == null || removedTabId === addedTabId) return;
+  cleanupTab(removedTabId);
 });
 
 // ---------------------------------------------------------------- probing
