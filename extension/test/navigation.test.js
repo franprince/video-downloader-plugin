@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createActiveTabTracker } from "../lib/active-tabs.js";
+import { createCookieStoreCache } from "../lib/cookie-store.js";
 import { MatchScheduler, createSiteMatcher } from "../lib/matches.js";
 import { classifyNavigation, createNavigationController, isActiveTabEvent } from "../lib/navigation.js";
+import { createTabThumbnailCache } from "../lib/pagemeta.js";
+import { createBadgeUpdater } from "../lib/popup-state.js";
 import { createProbeController } from "../lib/probe.js";
 import { TabStore } from "../lib/tabs.js";
 import { deferred, tick } from "./helpers/async.js";
@@ -1029,4 +1033,451 @@ test("createNavigationController ignores non-active documentLifecycles and negat
   setTabUrl(hashRoute);
   await navigationController.onReferenceFragmentUpdated({ tabId: 7, frameId: 0, url: hashRoute });
   assert.equal(navigationController.getLastUrl(7, 0), hashRoute);
+});
+
+// ---------------------------------------------------------------- tab replacement cleanup
+
+test("replaced tab cleanup clears TabStore, activeTabs, cookieStoreCache, badge, thumbnailCache, and lastUrls for removedTabId while leaving addedTabId untouched", async () => {
+  const tabs = new TabStore();
+  const demoted = [];
+  const activeTabs = createActiveTabTracker();
+  activeTabs.subscribe({ onDemote: (tabId) => demoted.push(tabId) });
+
+  let cookieStoreFetches = 0;
+  let cookieStores = [{ id: "store-0", tabIds: [42, 99] }];
+  const cookieStoreCache = createCookieStoreCache({
+    getAllCookieStores: async () => {
+      cookieStoreFetches += 1;
+      return cookieStores;
+    },
+  });
+
+  const badgeCalls = [];
+  const badge = createBadgeUpdater({
+    setBadgeText: (details) => {
+      badgeCalls.push(details);
+    },
+  });
+
+  const thumbnailFetches = [];
+  const thumbnailCache = createTabThumbnailCache({
+    fetchThumbnail: async (tabId) => {
+      thumbnailFetches.push(tabId);
+      return `https://cdn.example.com/thumb-${tabId}.jpg`;
+    },
+  });
+
+  const matchScheduler = new MatchScheduler({
+    runMatch: async () => "Youtube",
+  });
+
+  const tabUrls = new Map([
+    [42, VIDEO_A],
+    [99, VIDEO_B],
+  ]);
+
+  let probeController;
+  const siteMatcher = createSiteMatcher({
+    scheduler: matchScheduler,
+    tabs,
+    getTab: async (tabId) => ({ id: tabId, url: tabUrls.get(tabId), title: `Tab ${tabId}` }),
+    queryTabs: async () => [],
+    probe: (tabId, item, options) => probeController.probe(tabId, item, options),
+    activeTabs,
+  });
+
+  probeController = createProbeController({
+    tabs,
+    getTab: async (tabId) => ({ id: tabId, url: tabUrls.get(tabId), title: `Tab ${tabId}` }),
+    activeTabs,
+    addThumbnail: async (tabId, key) => {
+      const thumbnail = await thumbnailCache.get(tabId);
+      tabs.setItemMeta(tabId, key, { thumbnail });
+    },
+    collectCookies: async () => [],
+    helper: {
+      request: async () => ({ info: okInfo() }),
+    },
+    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
+  });
+
+  const navigationController = createNavigationController({
+    tabs,
+    thumbnailCache,
+    matchScheduler,
+    probeController,
+    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
+  });
+
+  function cleanupTab(tabId) {
+    badge.clear(tabId);
+    cookieStoreCache.clear(tabId);
+    activeTabs.onTabRemoved(tabId);
+    navigationController.onTabRemoved(tabId);
+  }
+
+  // Populate state for both removedTabId (42) and addedTabId (99).
+  activeTabs.onTabActivated({ tabId: 42, windowId: 1 });
+  activeTabs.onTabActivated({ tabId: 99, windowId: 2 });
+  await navigationController.onCommitted({ tabId: 42, frameId: 0, url: VIDEO_A });
+  await navigationController.onCommitted({ tabId: 42, frameId: 5, url: EMBED_1 });
+  await navigationController.onCommitted({ tabId: 99, frameId: 0, url: VIDEO_B });
+  assert.equal(await cookieStoreCache.get(42), "store-0");
+  assert.equal(await cookieStoreCache.get(99), "store-0");
+  assert.equal(await thumbnailCache.get(42), "https://cdn.example.com/thumb-42.jpg");
+  assert.equal(await thumbnailCache.get(99), "https://cdn.example.com/thumb-99.jpg");
+  await badge.update(42, 2);
+  await badge.update(99, 1);
+
+  assert.equal(tabs.items(42).length, 2);
+  assert.equal(tabs.items(99).length, 1);
+  badgeCalls.length = 0;
+  thumbnailFetches.length = 0;
+  cookieStoreFetches = 0;
+  cookieStores = [{ id: "store-0", tabIds: [99] }];
+
+  // Replace tab 42 with tab 99.
+  cleanupTab(42);
+
+  // TabStore and lastUrls cleared for 42, intact for 99.
+  assert.equal(tabs._tabs.has(42), false);
+  assert.deepEqual(tabs.items(42), []);
+  assert.equal(navigationController.getLastUrl(42, 0), null);
+  assert.equal(navigationController.getLastUrl(42, 5), null);
+  assert.equal(tabs.items(99).length, 1);
+  assert.equal(navigationController.getLastUrl(99, 0), VIDEO_B);
+
+  // activeTabs demoted 42, kept 99 active.
+  assert.equal(activeTabs.isActiveTab(42), false);
+  assert.equal(activeTabs.isActiveTab(99), true);
+  assert.deepEqual(demoted, [42]);
+
+  // cookieStoreCache cleared 42 (triggers refresh and returns null), kept 99 cached.
+  assert.equal(await cookieStoreCache.get(99), "store-0");
+  assert.equal(cookieStoreFetches, 0);
+  assert.equal(await cookieStoreCache.get(42), null);
+  assert.equal(cookieStoreFetches, 1);
+
+  // badge cleared 42 (re-emits same count), kept 99 deduplicated.
+  assert.equal(await badge.update(99, 1), false);
+  assert.equal(await badge.update(42, 2), true);
+  assert.deepEqual(badgeCalls, [{ tabId: 42, text: "2" }]);
+
+  // thumbnailCache cleared 42 (re-fetches), kept 99 cached.
+  await thumbnailCache.get(99);
+  await thumbnailCache.get(42);
+  assert.deepEqual(thumbnailFetches, [42]);
+});
+
+test("replaced tab cleanup cancels active helper probes and stops probeController.reprobeAll from querying removedTabId after helper reconnect", async () => {
+  const pendingProbes = new Map();
+  const cancelledProbeIds = [];
+  const getTabCalls = [];
+  let nextProbeId = 1;
+
+  const tabs = new TabStore();
+  const activeTabs = createActiveTabTracker();
+  const matchScheduler = new MatchScheduler({
+    runMatch: async () => "Youtube",
+  });
+
+  const liveTabs = new Map([
+    [42, { id: 42, url: VIDEO_A, title: "Old Tab", status: "complete", discarded: false }],
+    [99, { id: 99, url: VIDEO_B, title: "New Tab", status: "complete", discarded: false }],
+  ]);
+
+  const getTab = async (tabId) => {
+    getTabCalls.push(tabId);
+    const tab = liveTabs.get(tabId);
+    if (!tab) throw new Error(`No tab with id: ${tabId}`);
+    return tab;
+  };
+
+  let probeController;
+  const siteMatcher = createSiteMatcher({
+    scheduler: matchScheduler,
+    tabs,
+    getTab,
+    queryTabs: async () => [],
+    probe: (tabId, item, options) => probeController.probe(tabId, item, options),
+    activeTabs,
+  });
+
+  probeController = createProbeController({
+    tabs,
+    getTab,
+    activeTabs,
+    addThumbnail: async () => {},
+    collectCookies: async () => [],
+    helper: {
+      request(method, payload, { onId } = {}) {
+        if (method === "cancel_probe") {
+          cancelledProbeIds.push(...payload.requestIds);
+          return Promise.resolve({});
+        }
+        assert.equal(method, "probe");
+        const id = nextProbeId++;
+        if (onId) onId(id);
+        const d = deferred();
+        pendingProbes.set(id, d);
+        return d.promise;
+      },
+    },
+    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
+  });
+
+  const navigationController = createNavigationController({
+    tabs,
+    matchScheduler,
+    probeController,
+    checkSite: (tabId, frameId, url) => siteMatcher.checkSite(tabId, frameId, url),
+  });
+
+  // Start active probes on both tab 42 and tab 99.
+  const commit42 = navigationController.onCommitted({ tabId: 42, frameId: 0, url: VIDEO_A });
+  const commit99 = navigationController.onCommitted({ tabId: 99, frameId: 0, url: VIDEO_B });
+  await tick();
+  await tick();
+
+  assert.equal(pendingProbes.size, 2);
+  assert.equal(tabs.get(42, VIDEO_A).status, "probing");
+  assert.equal(tabs.get(99, VIDEO_B).status, "probing");
+
+  // Tab 42 is replaced: remove from liveTabs and run cleanup.
+  liveTabs.delete(42);
+  activeTabs.onTabRemoved(42);
+  navigationController.onTabRemoved(42);
+
+  // Active probe for tab 42 is cancelled immediately; tab 99's probe stays active.
+  assert.deepEqual(cancelledProbeIds, [1]);
+  assert.equal(tabs._tabs.has(42), false);
+  assert.equal(tabs.get(99, VIDEO_B).status, "probing");
+
+  pendingProbes.get(1).reject(new Error("Probe cancelled"));
+  await commit42;
+
+  // Simulate helper disconnect and reconnect.
+  probeController.onHelperDisconnected("Helper stopped");
+  pendingProbes.get(2).reject(new Error("Helper stopped"));
+  await commit99;
+  await tick();
+
+  getTabCalls.length = 0;
+  const reprobePromise = probeController.reprobeAll();
+  await tick();
+  await tick();
+
+  // reprobeAll queries only surviving tab 99 and never queries dead tab 42.
+  assert.deepEqual(getTabCalls, [99]);
+  assert.equal(tabs._tabs.has(42), false);
+
+  pendingProbes.get(3).resolve({ info: okInfo({ title: "New Tab" }) });
+  await reprobePromise;
+  assert.equal(tabs.get(99, VIDEO_B).status, "ready");
+});
+
+test("extension/background.js registers chrome.tabs.onReplaced and cleans up removedTabId while ignoring self-referential or nullish events", async () => {
+  const prevChrome = globalThis.chrome;
+  const prevBvd = globalThis.bvd;
+
+  const makeEvent = () => {
+    const listeners = [];
+    return {
+      listeners,
+      addListener(fn) {
+        listeners.push(fn);
+      },
+    };
+  };
+
+  const events = {
+    onActivated: makeEvent(),
+    onRemoved: makeEvent(),
+    onReplaced: makeEvent(),
+    onCommitted: makeEvent(),
+    onHistoryStateUpdated: makeEvent(),
+    onReferenceFragmentUpdated: makeEvent(),
+    onBeforeSendHeaders: makeEvent(),
+    onCompleted: makeEvent(),
+    onErrorOccurred: makeEvent(),
+    onHeadersReceived: makeEvent(),
+    onConnect: makeEvent(),
+  };
+
+  const badgeCalls = [];
+  const getTabCalls = [];
+  const postedToHelper = [];
+  const liveTabs = new Map([
+    [42, { id: 42, url: VIDEO_A, title: "Old Tab", status: "complete", discarded: false, incognito: false }],
+    [99, { id: 99, url: VIDEO_B, title: "New Tab", status: "complete", discarded: false, incognito: false }],
+  ]);
+
+  let activePort = null;
+  let disconnectPort = null;
+  const connectNative = () => {
+    const messageListeners = [];
+    const disconnectListeners = [];
+    const port = {
+      onMessage: { addListener: (fn) => messageListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+      postMessage(msg) {
+        postedToHelper.push(msg);
+        if (msg.type === "hello") {
+          queueMicrotask(() => {
+            for (const fn of messageListeners) {
+              fn({ id: msg.id, ok: true, ytDlp: "2026.10.21", ffmpeg: true, node: true });
+            }
+          });
+        } else if (msg.type === "match") {
+          queueMicrotask(() => {
+            for (const fn of messageListeners) {
+              fn({ id: msg.id, ok: true, extractor: "Youtube" });
+            }
+          });
+        } else if (msg.type === "cancel_probe") {
+          queueMicrotask(() => {
+            for (const fn of messageListeners) {
+              fn({ id: msg.id, ok: true });
+            }
+          });
+        }
+      },
+      disconnect() {},
+    };
+    activePort = port;
+    disconnectPort = () => {
+      for (const fn of disconnectListeners) fn();
+    };
+    return port;
+  };
+
+  globalThis.chrome = {
+    extension: { inIncognitoContext: false },
+    storage: {
+      local: {
+        get: async () => ({}),
+        set: async () => {},
+      },
+    },
+    runtime: {
+      connectNative,
+      lastError: null,
+      onConnect: events.onConnect,
+    },
+    webRequest: {
+      onBeforeSendHeaders: events.onBeforeSendHeaders,
+      onCompleted: events.onCompleted,
+      onErrorOccurred: events.onErrorOccurred,
+      onHeadersReceived: events.onHeadersReceived,
+    },
+    scripting: {
+      executeScript: async () => [{ result: { title: "Demo", thumbnails: [] } }],
+    },
+    tabs: {
+      query: async () => [],
+      get: async (tabId) => {
+        getTabCalls.push(tabId);
+        const tab = liveTabs.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        return tab;
+      },
+      onActivated: events.onActivated,
+      onRemoved: events.onRemoved,
+      onReplaced: events.onReplaced,
+    },
+    webNavigation: {
+      onCommitted: events.onCommitted,
+      onHistoryStateUpdated: events.onHistoryStateUpdated,
+      onReferenceFragmentUpdated: events.onReferenceFragmentUpdated,
+    },
+    cookies: {
+      getAllCookieStores: async () => [{ id: "store-0", tabIds: [...liveTabs.keys()] }],
+      getAll: async () => [],
+    },
+    action: {
+      setBadgeBackgroundColor: () => {},
+      setBadgeText: (details) => {
+        badgeCalls.push(details);
+      },
+    },
+  };
+
+  try {
+    await import(`../background.js?test=${Date.now()}-${Math.random()}`);
+    await tick();
+    await tick();
+
+    assert.equal(events.onRemoved.listeners.length, 1);
+    assert.equal(events.onReplaced.listeners.length, 1);
+
+    const { tabs, navigationController, helper } = globalThis.bvd;
+    assert.equal(helper.status.status, "ok");
+
+    // Populate tab 42 and tab 99 through the real background.js listeners.
+    events.onActivated.listeners[0]({ tabId: 42, windowId: 1 });
+    events.onActivated.listeners[0]({ tabId: 99, windowId: 2 });
+    events.onCommitted.listeners[0]({ tabId: 42, frameId: 0, url: VIDEO_A });
+    events.onCommitted.listeners[0]({ tabId: 99, frameId: 0, url: VIDEO_B });
+    await tick();
+    await tick();
+    await tick();
+
+    const probe42 = postedToHelper.find((m) => m.type === "probe" && m.url === VIDEO_A);
+    const probe99 = postedToHelper.find((m) => m.type === "probe" && m.url === VIDEO_B);
+    assert.ok(probe42, "expected active probe for tab 42");
+    assert.ok(probe99, "expected active probe for tab 99");
+    assert.equal(tabs.items(42).length, 1);
+    assert.equal(tabs.items(99).length, 1);
+    assert.equal(navigationController.getLastUrl(42, 0), VIDEO_A);
+    assert.equal(navigationController.getLastUrl(99, 0), VIDEO_B);
+
+    const onReplaced = events.onReplaced.listeners[0];
+
+    // Guarded edge cases: nullish removedTabId and self-referential replacement must be no-ops.
+    onReplaced(42, 42);
+    onReplaced(99, null);
+    onReplaced(99, undefined);
+    await tick();
+
+    assert.equal(tabs.items(42).length, 1);
+    assert.equal(tabs.items(99).length, 1);
+    assert.equal(navigationController.getLastUrl(42, 0), VIDEO_A);
+    assert.equal(postedToHelper.some((m) => m.type === "cancel_probe"), false);
+
+    // Real tab replacement: tab 42 replaced by tab 99.
+    liveTabs.delete(42);
+    onReplaced(99, 42);
+    await tick();
+
+    const cancelMsg = postedToHelper.find((m) => m.type === "cancel_probe");
+    assert.ok(cancelMsg, "expected cancel_probe for replaced tab 42");
+    assert.deepEqual(cancelMsg.requestIds, [probe42.id]);
+    assert.equal(tabs._tabs.has(42), false);
+    assert.deepEqual(tabs.items(42), []);
+    assert.equal(navigationController.getLastUrl(42, 0), null);
+
+    // Added tab 99 remains untouched.
+    assert.equal(tabs.items(99).length, 1);
+    assert.equal(navigationController.getLastUrl(99, 0), VIDEO_B);
+
+    // Helper reconnect reprobeAll does not query removed tab 42.
+    getTabCalls.length = 0;
+    disconnectPort();
+    await tick();
+    await helper.start();
+    await tick();
+    await tick();
+
+    assert.equal(getTabCalls.includes(42), false);
+    assert.ok(getTabCalls.includes(99));
+    assert.ok(activePort);
+  } finally {
+    if (globalThis.bvd?.helper) {
+      globalThis.bvd.helper._cancelReconnect?.();
+    }
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+    if (prevBvd === undefined) delete globalThis.bvd;
+    else globalThis.bvd = prevBvd;
+  }
 });
