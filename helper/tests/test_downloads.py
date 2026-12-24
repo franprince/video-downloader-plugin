@@ -511,6 +511,52 @@ class DownloadManagerTest(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "done")
         self.assertTrue(Path(events[-1]["path"]).exists())
 
+    def test_shutdown_after_attempt_succeeds_keeps_the_finished_file(self):
+        real_attempt = self.manager._attempt
+
+        def attempt_then_shutdown(download, cookie_path, subs):
+            ok, output = real_attempt(download, cookie_path, subs)
+            if ok:
+                self.manager.cancel_all(join=False)
+            return ok, output
+
+        with mock.patch.object(self.manager, "_attempt", side_effect=attempt_then_shutdown):
+            self.start("dl-ok", download_id="d-shutdown-after-attempt")
+            events = wait_for(self.events, "done")
+
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertEqual(events[-1]["path"], str(self.dl / "Clip.mp4"))
+        self.assertTrue((self.dl / "Clip.mp4").exists())
+        self.assertEqual((self.dl / "Clip.mp4").read_bytes(), b"video")
+
+    def test_cancel_after_attempt_succeeds_skips_placement_and_emits_cancelled(self):
+        from bvd import downloads as downloads_mod
+
+        real_attempt = self.manager._attempt
+
+        def attempt_then_cancel(download, cookie_path, subs):
+            ok, output = real_attempt(download, cookie_path, subs)
+            if ok:
+                self.manager.cancel("d-cancel-after-attempt")
+            return ok, output
+
+        with mock.patch.object(self.manager, "_attempt", side_effect=attempt_then_cancel), \
+             mock.patch("bvd.downloads.place_file", wraps=downloads_mod.place_file) as place_spy:
+            self.start("dl-ok", download_id="d-cancel-after-attempt")
+            events = wait_for(self.events, "cancelled")
+
+        self.assertEqual(events[-1], {"event": "cancelled", "downloadId": "d-cancel-after-attempt"})
+        place_spy.assert_not_called()
+        self.assertEqual(list(self.dl.iterdir()), [])
+
+    def test_cancel_all_on_running_download_emits_cancelled(self):
+        self.start("dl-slow", download_id="d-shutdown-running")
+        wait_for(self.events, "progress")
+        self.manager.cancel_all()
+        events = wait_for(self.events, "cancelled")
+        self.assertEqual(events[-1], {"event": "cancelled", "downloadId": "d-shutdown-running"})
+        self.assertEqual(list(self.dl.iterdir()), [])
+
     def test_cancel_all_from_other_thread_waits_for_place_file_and_cleans_partial(self):
         real_link = os.link
         real_copyfile = shutil.copyfile
