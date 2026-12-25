@@ -327,6 +327,13 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
     ephemeral_proxy: SSRFGuardProxy | None = None
     try:
         deadline = time.monotonic() + timeout
+
+        def remaining_timeout() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _Timeout
+            return remaining
+
         youtube = (req.get("extractor") or "").startswith("Youtube")
         # yt-dlp warns that account cookies can get a YouTube account flagged, so
         # YouTube goes without them unless the video needs a login.
@@ -341,7 +348,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
                     req["url"],
                     hls_headers,
                     get_cookie_jar() if use_cookies else None,
-                    timeout=deadline - time.monotonic(),
+                    timeout=remaining_timeout(),
                     pinned_addrs=req_addrs,
                     cancel_event=cancel_event,
                     same_site=is_same_site,
@@ -369,24 +376,22 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
                     "referer": referer,
                 }
                 return {"ok": True, "info": summary}
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _Timeout
-            timeout = remaining
 
+        primary_timeout = remaining_timeout()
         if proxy_url is None:
             ephemeral_proxy = SSRFGuardProxy()
         active_proxy_url = proxy_url if proxy_url is not None else ephemeral_proxy.url
 
         info, output = _ytdlp_json(
             build_probe_cmd(req, get_cookie_file() if use_cookies else None, ytdlp_cmd),
-            timeout, cancel_event, proxy_url=active_proxy_url,
+            primary_timeout, cancel_event, proxy_url=active_proxy_url,
         )
         if info is None and youtube and cookies and needs_login(output):
+            retry_timeout = remaining_timeout()
             use_cookies = True
             info, output = _ytdlp_json(
                 build_probe_cmd(req, get_cookie_file(), ytdlp_cmd),
-                timeout, cancel_event, proxy_url=active_proxy_url,
+                retry_timeout, cancel_event, proxy_url=active_proxy_url,
             )
         used = req
         used_addrs = req_addrs
@@ -394,6 +399,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
         player_url = vimeo_player_url(req["url"]) if info is None else None
         player_addrs = None
         if player_url:
+            remaining_timeout()
             try:
                 player_addrs = validate_public_url(player_url)
             except ValueError as e:
@@ -411,9 +417,10 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
             )
             player_req["headers"] = player_headers
             player_req["referer"] = player_referer
+            fallback_timeout = remaining_timeout()
             player_info, _ = _ytdlp_json(
                 build_probe_cmd(player_req, get_cookie_file() if use_cookies else None, ytdlp_cmd),
-                timeout, cancel_event, proxy_url=active_proxy_url,
+                fallback_timeout, cancel_event, proxy_url=active_proxy_url,
             )
             if player_info is not None:
                 info, used, used_addrs, used_referer = player_info, player_req, player_addrs, player_referer
@@ -435,6 +442,7 @@ def run_probe(req: dict, work_dir: Path, ytdlp_cmd: Sequence[str] = ("yt-dlp",),
                 get_cookie_jar() if use_cookies else None,
                 cancel_event=cancel_event,
                 validated_addrs=used_addrs,
+                timeout=deadline - time.monotonic(),
             )
         return {"ok": True, "info": summary}
     except _Cancelled:
@@ -455,11 +463,14 @@ def _add_hls_details(
     cookie_jar: http.cookiejar.CookieJar | None,
     cancel_event: threading.Event | None = None,
     validated_addrs: tuple[str, ...] | None = None,
+    timeout: float | None = None,
 ) -> None:
     """Read one media playlist. yt-dlp's master-playlist view misses live status and duration
     (generic HLS) and DRM that's only declared in media playlists (e.g. Vimeo's FairPlay streams)."""
     if cancel_event and cancel_event.is_set():
         raise _Cancelled
+    if timeout is not None and timeout <= 0:
+        return
     formats = info.get("formats") or []
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("height")]
     hls_video = [f for f in video if (f.get("protocol") or "").startswith("m3u8") and f.get("url")]
@@ -476,7 +487,10 @@ def _add_hls_details(
         if referer:
             headers["Referer"] = referer
         addrs = validated_addrs if (validated_addrs and url == req["url"]) else validate_public_url(url)
-        hls = hls_summary(fetch_text(url, headers, hls_cookies, pinned_addrs=addrs, cancel_event=cancel_event))
+        fetch_kwargs: dict[str, object] = {"pinned_addrs": addrs, "cancel_event": cancel_event}
+        if timeout is not None:
+            fetch_kwargs["timeout"] = min(timeout, 15)
+        hls = hls_summary(fetch_text(url, headers, hls_cookies, **fetch_kwargs))
     except FetchCancelled as e:
         raise _Cancelled from e
     except Exception as e:  # The probe result is still useful without these details.

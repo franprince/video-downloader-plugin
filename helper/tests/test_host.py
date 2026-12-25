@@ -1235,6 +1235,296 @@ class HostTest(unittest.TestCase):
             self.assertEqual(replies[1]["info"]["title"], "Shared Normal Video")
             self.assertEqual(replies[2]["info"]["title"], "Shared Normal Video")
 
+    def _wait_for_probe_waiter(self, host: Host, req_id: object, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with host._probe_cond:
+                if req_id in host._jobs_by_id:
+                    return
+            time.sleep(0.01)
+        self.fail(f"timed out waiting for probe request {req_id} to be registered")
+
+    def test_probe_dedup_stamps_per_waiter_titles_on_hls_stream(self):
+        started = threading.Event()
+        release = threading.Event()
+        hls_calls = 0
+
+        def fake_probe_hls(*_args, **_kwargs):
+            nonlocal hls_calls
+            hls_calls += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return {
+                "duration": 42,
+                "live": False,
+                "drm": False,
+                "heights": [1080, 720],
+                "childUrls": [],
+            }
+
+        url = "https://93.184.216.34/media/master-playlist.m3u8"
+        base = {
+            "type": "probe", "url": url, "kind": "stream", "streamKind": "hls",
+            "extractor": None, "cookieStoreId": "0", "incognito": False,
+            "referer": "https://example.com/", "headers": {}, "cookies": [],
+        }
+
+        with (
+            mock.patch("bvd.probe.probe_hls", side_effect=fake_probe_hls),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {**base, "id": 1, "title": "Tab One Title"})
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, {**base, "id": 2, "title": "Tab Two Title"})
+            self._wait_for_probe_waiter(h.host, 2)
+            release.set()
+
+            replies = {}
+            while len(replies) < 2:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(hls_calls, 1)
+            self.assertTrue(replies[1]["ok"])
+            self.assertTrue(replies[2]["ok"])
+            self.assertEqual(replies[1]["info"]["title"], "Tab One Title")
+            self.assertEqual(replies[2]["info"]["title"], "Tab Two Title")
+
+    def test_probe_dedup_stamps_per_waiter_titles_on_ytdlp_stream(self):
+        started = threading.Event()
+        release = threading.Event()
+        ytdlp_calls = 0
+
+        def fake_ytdlp_json(*_args, **_kwargs):
+            nonlocal ytdlp_calls
+            ytdlp_calls += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return ({
+                "title": "Generic Stream Fallback",
+                "extractor_key": "Generic",
+                "duration": 90,
+                "formats": [{"height": 720, "vcodec": "avc1", "protocol": "https", "url": "https://93.184.216.34/v.mp4"}],
+            }, "")
+
+        url = "https://93.184.216.34/media/video.mp4"
+        base = {
+            "type": "probe", "url": url, "kind": "stream", "streamKind": "file",
+            "extractor": None, "cookieStoreId": "0", "incognito": False,
+            "referer": "https://example.com/", "headers": {}, "cookies": [],
+        }
+
+        with (
+            mock.patch("bvd.probe._ytdlp_json", side_effect=fake_ytdlp_json),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {**base, "id": 1, "title": "First Tab Clip"})
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, {**base, "id": 2, "title": "Second Tab Clip"})
+            self._wait_for_probe_waiter(h.host, 2)
+            release.set()
+
+            replies = {}
+            while len(replies) < 2:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(ytdlp_calls, 1)
+            self.assertTrue(replies[1]["ok"])
+            self.assertTrue(replies[2]["ok"])
+            self.assertEqual(replies[1]["info"]["title"], "First Tab Clip")
+            self.assertEqual(replies[2]["info"]["title"], "Second Tab Clip")
+
+    def test_probe_dedup_titled_and_untitled_waiters_use_neutral_fallback(self):
+        # HLS path: untitled and empty-title waiters receive URL stem, not first waiter's title.
+        started = threading.Event()
+        release = threading.Event()
+        hls_calls = 0
+
+        def fake_probe_hls(*_args, **_kwargs):
+            nonlocal hls_calls
+            hls_calls += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return {"duration": 10, "live": False, "drm": False, "heights": [720], "childUrls": []}
+
+        hls_url = "https://93.184.216.34/streams/neutral-hls-stem.m3u8"
+        hls_base = {
+            "type": "probe", "url": hls_url, "kind": "stream", "streamKind": "hls",
+            "extractor": None, "cookieStoreId": "0", "incognito": False,
+            "referer": "https://example.com/", "headers": {}, "cookies": [],
+        }
+
+        with (
+            mock.patch("bvd.probe.probe_hls", side_effect=fake_probe_hls),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {**hls_base, "id": 1, "title": "Private Tab Title"})
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, {**hls_base, "id": 2})
+            write_message(h.c2h_out, {**hls_base, "id": 3, "title": ""})
+            self._wait_for_probe_waiter(h.host, 2)
+            self._wait_for_probe_waiter(h.host, 3)
+            release.set()
+
+            replies = {}
+            while len(replies) < 3:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(hls_calls, 1)
+            self.assertEqual(replies[1]["info"]["title"], "Private Tab Title")
+            self.assertEqual(replies[2]["info"]["title"], "neutral-hls-stem")
+            self.assertEqual(replies[3]["info"]["title"], "neutral-hls-stem")
+
+        # yt-dlp stream path: untitled waiter receives yt-dlp's neutral title, not first waiter's title.
+        started.clear()
+        release.clear()
+        ytdlp_calls = 0
+
+        def fake_ytdlp_json(*_args, **_kwargs):
+            nonlocal ytdlp_calls
+            ytdlp_calls += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return ({
+                "title": "Neutral YtDlp Title",
+                "extractor_key": "Generic",
+                "duration": 15,
+                "formats": [{"height": 480, "vcodec": "avc1", "protocol": "https", "url": "https://93.184.216.34/a.mp4"}],
+            }, "")
+
+        file_base = {
+            "type": "probe", "url": "https://93.184.216.34/streams/a.mp4",
+            "kind": "stream", "streamKind": "file", "extractor": None,
+            "cookieStoreId": "0", "incognito": False,
+            "referer": "https://example.com/", "headers": {}, "cookies": [],
+        }
+
+        with (
+            mock.patch("bvd.probe._ytdlp_json", side_effect=fake_ytdlp_json),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {**file_base, "id": 10, "title": "First Waiter Title"})
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, {**file_base, "id": 11})
+            self._wait_for_probe_waiter(h.host, 11)
+            release.set()
+
+            replies = {}
+            while len(replies) < 2:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(ytdlp_calls, 1)
+            self.assertEqual(replies[10]["info"]["title"], "First Waiter Title")
+            self.assertEqual(replies[11]["info"]["title"], "Neutral YtDlp Title")
+
+    def test_probe_dedup_cancelling_first_waiter_preserves_remaining_waiter_titles(self):
+        started = threading.Event()
+        release = threading.Event()
+        shared_info = {"title": "neutral-stem", "heights": [720]}
+        calls: list[dict] = []
+
+        def fake_run_probe(msg, *_args, **_kwargs):
+            calls.append(msg)
+            started.set()
+            release.wait(timeout=2.0)
+            return {"ok": True, "info": shared_info}
+
+        url = "https://93.184.216.34/media/neutral-stem.m3u8"
+        base = {
+            "type": "probe", "url": url, "kind": "stream", "streamKind": "hls",
+            "extractor": None, "cookieStoreId": "0", "incognito": False,
+            "referer": "https://example.com/", "headers": {}, "cookies": [],
+        }
+
+        with (
+            mock.patch("bvd.host.run_probe", side_effect=fake_run_probe),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {**base, "id": 1, "title": "Cancelled Tab Title"})
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, {**base, "id": 2, "title": "Remaining Tab Title"})
+            write_message(h.c2h_out, {**base, "id": 3})
+            self._wait_for_probe_waiter(h.host, 2)
+            self._wait_for_probe_waiter(h.host, 3)
+
+            write_message(h.c2h_out, {"id": 99, "type": "cancel_probe", "requestId": 1})
+            replies = {}
+            while 1 not in replies or 99 not in replies:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertFalse(replies[1]["ok"])
+            self.assertTrue(replies[1].get("cancelled"))
+            self.assertTrue(replies[99]["ok"])
+
+            release.set()
+            while 2 not in replies or 3 not in replies:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("title", calls[0])
+            self.assertTrue(replies[2]["ok"])
+            self.assertTrue(replies[3]["ok"])
+            self.assertEqual(replies[2]["info"]["title"], "Remaining Tab Title")
+            self.assertEqual(replies[3]["info"]["title"], "neutral-stem")
+            self.assertEqual(shared_info["title"], "neutral-stem")
+
+    def test_probe_dedup_keeps_site_probe_titles_unchanged(self):
+        started = threading.Event()
+        release = threading.Event()
+        ytdlp_calls = 0
+
+        def fake_ytdlp_json(*_args, **_kwargs):
+            nonlocal ytdlp_calls
+            ytdlp_calls += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return ({
+                "title": "Canonical Site Video Title",
+                "extractor_key": "Youtube",
+                "duration": 120,
+                "formats": [{"height": 1080, "vcodec": "avc1", "protocol": "https", "url": "https://93.184.216.34/site.mp4"}],
+            }, "")
+
+        url = "https://93.184.216.34/watch?v=123"
+        base = {
+            "type": "probe", "url": url, "kind": "site", "extractor": "Youtube",
+            "cookieStoreId": "0", "incognito": False,
+            "referer": None, "headers": {}, "cookies": [],
+        }
+
+        with (
+            mock.patch("bvd.probe._ytdlp_json", side_effect=fake_ytdlp_json),
+            self._run_host(release_events=(release,), join_timeout=5) as h,
+        ):
+            write_message(h.c2h_out, {**base, "id": 1, "title": "Tab A Title"})
+            self.assertTrue(started.wait(timeout=2.0))
+            write_message(h.c2h_out, {**base, "id": 2, "title": "Tab B Title"})
+            self._wait_for_probe_waiter(h.host, 2)
+            release.set()
+
+            replies = {}
+            while len(replies) < 2:
+                frame = read_message(h.h2c_in)
+                self.assertIsNotNone(frame)
+                replies[frame["id"]] = frame
+
+            self.assertEqual(ytdlp_calls, 1)
+            self.assertTrue(replies[1]["ok"])
+            self.assertTrue(replies[2]["ok"])
+            self.assertEqual(replies[1]["info"]["title"], "Canonical Site Video Title")
+            self.assertEqual(replies[2]["info"]["title"], "Canonical Site Video Title")
+
     def test_repeated_sigterm_during_cleanup_completes_teardown(self):
         pidfile = Path(self._tmp.name) / "ytdlp_repeat_sigterm.pid"
         self.env.update({

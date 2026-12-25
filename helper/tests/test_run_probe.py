@@ -833,6 +833,167 @@ class RunProbeTest(unittest.TestCase):
         self.assertFalse(any(arg.startswith("Origin:") for arg in fallback_cmd))
         self.assertIn("User-Agent:UA/1", fallback_cmd)
 
+    def test_youtube_login_retry_receives_remaining_budget_and_skips_when_exhausted(self):
+        now = [100.0]
+        seen_timeouts: list[float] = []
+
+        def fake_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            seen_timeouts.append(timeout)
+            if len(seen_timeouts) == 1:
+                now[0] += 3.2
+                return None, "ERROR: Sign in to confirm your age"
+            return {"title": "Clip", "extractor_key": "Youtube", "formats": []}, ""
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=fake_ytdlp):
+            reply = run_probe(req(), self.work, FAKE, timeout=5.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["info"]["useCookies"])
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertAlmostEqual(seen_timeouts[0], 5.0)
+        self.assertAlmostEqual(seen_timeouts[1], 1.8)
+
+        # When the first attempt exhausts the deadline, skip writing cookies and spawning the retry.
+        now = [200.0]
+        seen_timeouts.clear()
+
+        def exhausting_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            seen_timeouts.append(timeout)
+            now[0] += 5.0
+            return None, "ERROR: Sign in to confirm your age"
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=exhausting_ytdlp), \
+             mock.patch("bvd.probe.write_cookie_file", side_effect=AssertionError("must not write cookie file")):
+            reply = run_probe(req(), self.work, FAKE, timeout=5.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertEqual(reply, {"ok": False, "error": "Timed out while checking this video", "drm": False})
+        self.assertEqual(seen_timeouts, [5.0])
+
+    def test_vimeo_fallback_receives_remaining_budget_and_skips_when_exhausted(self):
+        vimeo_req = req(extractor="Vimeo", url="https://vimeo.com/76979871")
+        now = [100.0]
+        seen_timeouts: list[float] = []
+
+        def fake_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            seen_timeouts.append(timeout)
+            if len(seen_timeouts) == 1:
+                now[0] += 3.5
+                return None, "ERROR: Unable to extract"
+            return {"title": "Clip", "extractor_key": "Vimeo", "formats": []}, ""
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=fake_ytdlp):
+            reply = run_probe(vimeo_req, self.work, FAKE, timeout=5.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["url"], "https://player.vimeo.com/video/76979871")
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertAlmostEqual(seen_timeouts[0], 5.0)
+        self.assertAlmostEqual(seen_timeouts[1], 1.5)
+
+        # When the primary attempt exhausts the deadline, skip spawning the fallback subprocess.
+        now = [200.0]
+        seen_timeouts.clear()
+
+        def exhausting_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            seen_timeouts.append(timeout)
+            now[0] += 5.5
+            return None, "ERROR: Unable to extract"
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=exhausting_ytdlp):
+            reply = run_probe(vimeo_req, self.work, FAKE, timeout=5.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertEqual(reply, {"ok": False, "error": "Timed out while checking this video", "drm": False})
+        self.assertEqual(seen_timeouts, [5.0])
+
+    def test_add_hls_details_bounds_fetch_text_timeout_and_returns_early_when_exhausted(self):
+        from bvd.probe import _add_hls_details
+
+        hls_info = {
+            "title": "Clip",
+            "extractor_key": "Vimeo",
+            "duration": 60,
+            "formats": [
+                {"height": 720, "vcodec": "avc1", "protocol": "m3u8_native", "url": "https://c/720.m3u8"},
+            ],
+        }
+        vimeo_req = req(extractor="Vimeo", url="https://vimeo.com/1")
+
+        # Remaining budget < 15s is passed directly to fetch_text.
+        now = [100.0]
+
+        def slow_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            now[0] += 2.75
+            return hls_info, ""
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=slow_ytdlp), \
+             mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            reply = run_probe(vimeo_req, self.work, FAKE, timeout=4.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertTrue(reply["ok"])
+        fetch.assert_called_once()
+        self.assertAlmostEqual(fetch.call_args.kwargs["timeout"], 1.25)
+
+        # Remaining budget > 15s preserves the 15s cap on playlist fetches.
+        now = [200.0]
+
+        def fast_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            now[0] += 1.0
+            return hls_info, ""
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=fast_ytdlp), \
+             mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            reply = run_probe(vimeo_req, self.work, FAKE, timeout=30.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertTrue(reply["ok"])
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["timeout"], 15)
+
+        # Exhausted deadline skips fetch_text while returning the valid probe summary.
+        now = [300.0]
+
+        def deadline_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            now[0] += 4.0
+            return hls_info, ""
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=deadline_ytdlp), \
+             mock.patch("bvd.probe.fetch_text", side_effect=AssertionError("fetch_text must not run")) as fetch:
+            reply = run_probe(vimeo_req, self.work, FAKE, timeout=4.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["title"], "Clip")
+        fetch.assert_not_called()
+
+        # TimeoutError inside fetch_text is caught and returns the probe summary cleanly.
+        now = [400.0]
+
+        def half_budget_ytdlp(cmd, timeout, cancel_event=None, *, proxy_url=None):
+            now[0] += 2.0
+            return hls_info, ""
+
+        with mock.patch("bvd.probe.time.monotonic", side_effect=lambda: now[0]), \
+             mock.patch("bvd.probe._ytdlp_json", side_effect=half_budget_ytdlp), \
+             mock.patch("bvd.probe.fetch_text", side_effect=TimeoutError("timed out")) as fetch:
+            reply = run_probe(vimeo_req, self.work, FAKE, timeout=4.0, proxy_url="http://127.0.0.1:1")
+
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["info"]["title"], "Clip")
+        fetch.assert_called_once()
+        self.assertAlmostEqual(fetch.call_args.kwargs["timeout"], 2.0)
+
+        # Direct callers omitting timeout preserve default fetch_text behavior.
+        summary = {"childUrls": ["https://c/720.m3u8"], "live": False, "duration": 60, "drm": False}
+        with mock.patch("bvd.probe.fetch_text", return_value=LIVE_PLAYLIST) as fetch:
+            _add_hls_details(summary, hls_info, vimeo_req, None)
+        fetch.assert_called_once()
+        self.assertNotIn("timeout", fetch.call_args.kwargs)
+
 
 class ParseProbeStdoutTest(unittest.TestCase):
     def test_parses_video_and_filters_non_dict_formats(self):

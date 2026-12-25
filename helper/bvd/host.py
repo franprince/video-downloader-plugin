@@ -109,7 +109,7 @@ class _ProbeJob:
     def __init__(self, msg: dict, key: tuple | None):
         self.msg = msg
         self.key = key
-        self.waiters: list = [msg.get("id")]
+        self.waiters: dict[object, object] = {msg.get("id"): msg.get("title")}
         self.cancel_event = threading.Event()
         self.started = False
 
@@ -257,7 +257,7 @@ class Host:
                 rejected = True
             elif key is not None and key in self._in_flight_by_url:
                 job = self._in_flight_by_url[key]
-                job.waiters.append(req_id)
+                job.waiters[req_id] = msg.get("title")
                 self._jobs_by_id[req_id] = job
             elif self._probe_active + len(self._probe_queue) >= self._max_pending_probes:
                 rejected = True
@@ -286,8 +286,12 @@ class Host:
                     continue
                 job.started = True
                 self._probe_active += 1
+            is_stream = job.msg.get("kind") == "stream"
+            probe_msg = job.msg
+            if is_stream and "title" in probe_msg:
+                probe_msg = {k: v for k, v in probe_msg.items() if k != "title"}
             try:
-                body = self._probe(job.msg, job.cancel_event)
+                body = self._probe(probe_msg, job.cancel_event)
             except Exception as e:
                 log.exception("probe failed")
                 body = {"ok": False, "error": str(e) or type(e).__name__}
@@ -295,21 +299,24 @@ class Host:
                 self._probe_active -= 1
                 if job.key is not None and self._in_flight_by_url.get(job.key) is job:
                     del self._in_flight_by_url[job.key]
-                waiters = list(job.waiters)
+                waiters = list(job.waiters.items())
                 job.waiters.clear()
-                for wid in waiters:
+                for wid, _ in waiters:
                     if self._jobs_by_id.get(wid) is job:
                         del self._jobs_by_id[wid]
-            for wid in waiters:
-                self._send({"id": wid, "ok": True, **body})
+            raw_info = body.get("info") if is_stream and isinstance(body, dict) and body.get("ok", True) else None
+            for wid, waiter_title in waiters:
+                reply_body = body
+                if isinstance(raw_info, dict) and isinstance(waiter_title, str) and waiter_title:
+                    reply_body = {**body, "info": {**raw_info, "title": waiter_title}}
+                self._send({"id": wid, "ok": True, **reply_body})
 
     def _cancel_probe_id(self, req_id: object) -> None:
         cancelled = False
         with self._probe_cond:
             job = self._jobs_by_id.pop(req_id, None)
             if job is not None:
-                if req_id in job.waiters:
-                    job.waiters.remove(req_id)
+                job.waiters.pop(req_id, None)
                 cancelled = True
                 if not job.waiters:
                     job.cancel_event.set()
