@@ -19,7 +19,10 @@ def _start_server(
     test_case: unittest.TestCase,
     server: http.server.HTTPServer,
 ) -> http.server.HTTPServer:
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # shutdown() waits for the next poll, even after every response has completed.
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+    )
     thread.start()
     test_case.addCleanup(server.server_close)
     test_case.addCleanup(server.shutdown)
