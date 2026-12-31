@@ -520,8 +520,13 @@ class _ScriptedUpstream:
                     pass
 
     def close(self):
+        # On Linux, close alone leaves the server thread blocked in accept().
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
         self._sock.close()
         self._thread.join(timeout=2)
+        if self._thread.is_alive():
+            raise AssertionError("scripted upstream did not stop")
 
 
 class PlainHttpRelayTest(unittest.TestCase):
